@@ -108,7 +108,11 @@ sudo cat /opt/servermaker/client.txt
 sudo servermaker --status
 ```
 
-Open the indicated 3x-ui URL and use the randomly generated credentials. Import the VLESS URI into your client. For NPM, create an SSH tunnel **from your computer** using the VPS SSH user and address; e.g.:
+Open the indicated 3x-ui URL and use the randomly generated credentials. Alternatively, in `sermake` choose **2 — View 3x-ui details**, then **1 — Copy one-time panel login link**. Open the copied link from your computer within two minutes (the terminal also displays the link if OSC 52 clipboard integration is unavailable). Keep SERMAKE running until the browser signs in; Ctrl+C cancels the link. Treat the link as a temporary administrator credential and do not share it. A successfully opened browser receives the normal 3x-ui session lifetime. The link itself cannot be reused.
+
+The one-time login uses the existing managed panel's HTTPS domain, a temporary exact NPM route and a private Unix-domain socket (no newly published port). The high-entropy secret is a URL fragment, not a query parameter: the browser strips it from the visible URL, sends it in a same-origin POST, and the listener consumes it before requesting a fresh native 3x-ui login using the stored credentials and CSRF flow. A secure, HttpOnly, host-only native session cookie is delivered to the browser. The temporary route and socket are removed on completion, expiration or cancellation. There is no password, API token, or native session cookie in the URL. Normal password and 2FA checks remain enforced; if the stored password has changed or native login requires 2FA, use ordinary panel sign-in. One-time login requires verified end-to-end TLS and the unmodified managed NPM panel proxy without an access list; it does not overwrite custom proxy settings. SERMAKE checks the live local HTTPS route before displaying a link, and attempts to restore the previous NPM configuration even on error.
+
+Import the VLESS URI into your client. For NPM, create an SSH tunnel **from your computer** using the VPS SSH user and address; e.g.:
 
 ```bash
 ssh -N -L 8181:127.0.0.1:81 USER@VPS_IP
@@ -196,7 +200,7 @@ python3 -m unittest -v test_servermaker.py
 python3 -m py_compile servermaker.py test_servermaker.py
 ```
 
-Offline tests cover the simple/advanced wizard, launcher, Bash alias, progress/log redaction, menu routing, migration, cleanup safeguards, DNS ownership, and mock Cloudflare/NPM/3x-ui API results to verify host/inbound reuse, additional domain behavior, conflicting DNS, automatic IP discovery, Cloudflare SSL mode read/write/rollback behavior, permissions, container port isolation, security timer ordering, and rejection of confirmation from the original SSH session. A real Ubuntu VPS with Docker and a Cloudflare zone is required for a live integration test. Do not consider mocked tests a live deployment certification.
+Offline tests cover one-time login (HTTP handler, replay, origin, expiry, cookie attributes and proxy restoration with mocks), the simple/advanced wizard, launcher, Bash alias, progress/log redaction, menu routing, migration, cleanup safeguards, DNS ownership, and mock Cloudflare/NPM/3x-ui API results to verify host/inbound reuse, additional domain behavior, conflicting DNS, automatic IP discovery, Cloudflare SSL mode read/write/rollback behavior, permissions, container port isolation, security timer ordering, and rejection of confirmation from the original SSH session. A real Ubuntu VPS with Docker and a Cloudflare zone is required for a live integration test. Do not consider mocked tests a live deployment certification.
 
 ## Upstream references
 

@@ -1101,6 +1101,159 @@ class QuietUiAndUfwTests(unittest.TestCase):
                 self.assertIn("ordinary output",log.read_text())
 
 
+class QuickLoginTests(unittest.TestCase):
+    @staticmethod
+    def exchange(server, method, *, host="panel.example.com", origin=None, key=None):
+        # Exercise the real HTTP parser/handler and its exact response bytes
+        # without requiring socket privileges in a restricted test environment.
+        import http.client
+        import io
+        headers = {"Host": host, "Connection":"close"}
+        if origin is not None:
+            headers["Origin"] = origin
+        body = b""
+        if key is not None:
+            body = json.dumps({"key":key}).encode()
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(body))
+        wire=(f"{method} /login HTTP/1.1\r\n"+"".join(f"{k}: {v}\r\n" for k,v in headers.items())+"\r\n").encode()+body
+        class MemorySocket:
+            def __init__(self):
+                self.output = io.BytesIO()
+            def makefile(self, mode, *args):
+                return io.BytesIO(wire)
+            def sendall(self, data):
+                self.output.write(data)
+        sock=MemorySocket()
+        sm.QuickLoginHandler(sock,"",server)
+        class ResponseSocket:
+            def makefile(self, mode, *args):
+                return io.BytesIO(sock.output.getvalue())
+        res=http.client.HTTPResponse(ResponseSocket())
+        res.begin()
+        return res.status,res.getheader("Set-Cookie"),res.read().decode()
+
+    def test_http_handler_only_accepts_correct_single_use_fragment(self):
+        import hashlib
+        import threading
+        import time
+        from types import SimpleNamespace
+        s = state()
+        key = "a"*43
+        server=SimpleNamespace(panel=s["panel"],state=s,key_digest=hashlib.sha256(key.encode()).digest(),
+                               deadline=time.monotonic()+60,consumed=False,succeeded=False,finished=threading.Event())
+        with patch.object(sm,"native_browser_cookie",return_value="3x-ui=example; Secure; HttpOnly; Path=/random/") as login:
+            code,cookie,body=self.exchange(server,"GET")
+            self.assertEqual(code,200)
+            self.assertIsNone(cookie)
+            self.assertNotIn(key,body)
+            self.assertIn("history.replaceState",body)
+            self.assertEqual(self.exchange(server,"POST",origin="https://evil.example",key=key)[0],403)
+            self.assertEqual(self.exchange(server,"POST",origin="https://panel.example.com",key="b"*43)[0],410)
+            login.assert_not_called()
+            server.deadline=time.monotonic()-1
+            self.assertEqual(self.exchange(server,"POST",origin="https://panel.example.com",key=key)[0],410)
+            server.deadline=time.monotonic()+60
+            code,cookie,_=self.exchange(server,"POST",origin="https://panel.example.com",key=key)
+            self.assertEqual(code,200)
+            self.assertIn("HttpOnly",cookie)
+            self.assertTrue(server.finished.wait(2))
+            self.assertEqual(self.exchange(server,"POST",origin="https://panel.example.com",key=key)[0],410)
+            login.assert_called_once_with(s)
+
+    def test_native_signed_cookie_preserves_security_attributes(self):
+        import http.cookiejar
+        import time
+        s=state()
+        def fake_login(state, *, cookie_jar, **kw):
+            cookie_jar.set_cookie(http.cookiejar.Cookie(0,"3x-ui","signed_session_value",
+                None,False,s["panel"],False,False,s["panel_path"],True,
+                True,int(time.time())+600,False,None,None,{"HttpOnly":None},False))
+        with patch.object(sm,"xui_session",side_effect=fake_login):
+            value=sm.native_browser_cookie(s)
+            self.assertIn("3x-ui=signed_session_value;",value)
+            self.assertIn("Path=/random/; Secure; HttpOnly; SameSite=Lax",value)
+            self.assertIn("Max-Age=",value)
+            self.assertNotIn("Domain=",value)
+        with patch.object(sm,"xui_session",return_value=None):
+            with self.assertRaisesRegex(sm.Failure,"secure session"):
+                sm.native_browser_cookie(s)
+
+    def test_proxy_refuses_access_lists_and_custom_configuration(self):
+        s=state()
+        row={"id":7,"domain_names":[s["panel"]],"forward_host":"xui","forward_port":sm.PANEL_PORT,
+             "forward_scheme":"https","ssl_forced":True,"enabled":True,"access_list_id":0,
+             "locations":[],"advanced_config":sm.upstream_tls_config(s,sm.PANEL_PORT)}
+        with patch.object(sm,"npm_call",return_value=[row]):
+            self.assertEqual(sm.quick_login_proxy(s,"fake"),"/nginx/proxy-hosts/7")
+            row["access_list_id"]=1
+            with self.assertRaises(sm.Failure): sm.quick_login_proxy(s,"fake")
+            row["access_list_id"]=0
+            row["advanced_config"]+="\ncustom;"
+            with self.assertRaises(sm.Failure): sm.quick_login_proxy(s,"fake")
+
+    def test_quick_login_flow_copies_and_restores_proxy(self):
+        import urllib.parse
+        from contextlib import nullcontext
+        s=state()
+        s.update(phase="complete",backend_tls=True)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/"managed"
+            root.mkdir(mode=0o700)
+            (root/"npm/data").mkdir(parents=True,mode=0o700)
+            sock=root/"npm/data"/sm.QUICK_LOGIN_SOCKET
+            base=sm.upstream_tls_config(s,sm.PANEL_PORT)
+            temporary=sm.quick_login_config(s)
+            row={"id":7,"domain_names":[s["panel"]],"forward_host":"xui","forward_port":sm.PANEL_PORT,
+                 "forward_scheme":"https","ssl_forced":True,"enabled":True,"access_list_id":0,
+                 "locations":[],"advanced_config":base}
+            writes=[]
+            def npm(path,token,method="GET",data=None):
+                if path == "/nginx/proxy-hosts": return [row]
+                if method=="PUT":
+                    row.update(data)
+                    writes.append(data["advanced_config"])
+                return row
+            import threading
+            active={}
+            class FakeServer:
+                def __init__(self,path,handler):
+                    Path(path).touch()
+                    self.stop=threading.Event()
+                    active["server"]=self
+                def serve_forever(self): self.stop.wait(10)
+                def shutdown(self): self.stop.set()
+                def server_close(self): pass
+            def probe(*args,**kwargs):
+                return self.exchange(active["server"],"GET")[2]
+            def copy(url):
+                parts=urllib.parse.urlsplit(url)
+                self.assertEqual(parts.path,sm.quick_login_path(s))
+                self.assertNotIn(s["panel_password"],url)
+                self.assertEqual(self.exchange(active["server"],"POST",origin="https://panel.example.com",key=parts.fragment)[0],200)
+                return True
+            with patch.multiple(sm,ROOT=root,PENDING=root/"pending"),patch.object(sm,"QuickLoginServer",FakeServer),patch.object(sm,"stage",return_value=nullcontext()), \
+                patch.object(sm,"npm_auth",return_value="fake"),patch.object(sm,"npm_call",side_effect=npm), \
+                patch.object(sm,"npm_ready",return_value={"setup":True}),patch.object(sm,"compose"), \
+                patch.object(sm,"verify_panel"),patch.object(sm,"run",side_effect=probe), \
+                patch.object(sm,"copy_public_link",side_effect=copy) as copied, \
+                patch.object(sm,"native_browser_cookie",return_value="3x-ui=example; Secure; HttpOnly"):
+                sm.quick_panel_login(s)
+                copied.assert_called_once()
+            self.assertEqual(writes,[temporary,base])
+            self.assertFalse(sock.exists())
+
+    def test_details_one_time_link_option(self):
+        s=state()
+        s["phase"]="complete"
+        with patch.object(sm,"choose",return_value="1"),patch.object(sm,"quick_panel_login") as login,patch.object(sm,"prompt_input"):
+            sm.details(s,"xui")
+            login.assert_called_once_with(s)
+        with patch.object(sm,"choose",return_value="0"),patch.object(sm,"quick_panel_login") as login:
+            sm.details(s,"xui")
+            login.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

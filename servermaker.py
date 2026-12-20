@@ -3,16 +3,20 @@
 import argparse
 import base64
 import datetime
+import errno
 import contextlib
 import stat
 import fcntl
 import getpass
 import hashlib
+import hmac
 import pwd
 import shlex
 import signal
 import http.cookiejar
 import http.client
+import http.server
+import socketserver
 import unicodedata
 import ipaddress
 import json
@@ -40,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.2.2"
+VERSION = "2.2.3"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -1058,7 +1062,7 @@ def cf_token_url(zone, *, settings_only=False):
 
 def copy_public_link(url):
     # OSC 52 writes the terminal's local clipboard over SSH on compatible terminals.
-    # This link is public and contains neither the resulting token nor credentials.
+    # Callers decide whether a link is safe to copy. Never log the clipboard payload.
     if live_terminal():
         sys.stdout.write("\x1b]52;c;" + base64.b64encode(url.encode()).decode("ascii") + "\x07")
         sys.stdout.flush()
@@ -1562,10 +1566,10 @@ class LocalPanelHTTPS(urllib.request.HTTPSHandler):
                     raise
         return self.do_open(Connection, req, context=ssl.create_default_context())
 
-def xui_session(s):
+def xui_session(s, *, cookie_jar=None, ready_seconds=180, timeout=30):
     # Authenticate with an ephemeral cookie session + native CSRF, never mint a durable API token.
     handlers = [urllib.request.ProxyHandler({}), NoRedirect(),
-                urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())]
+                urllib.request.HTTPCookieProcessor(cookie_jar if cookie_jar is not None else http.cookiejar.CookieJar())]
     if s.get("backend_tls"):
         handlers.append(LocalPanelHTTPS())
         panel_base = f"https://{s['panel']}:{PANEL_PORT}"
@@ -1577,11 +1581,11 @@ def xui_session(s):
         headers = {"X-Requested-With": "XMLHttpRequest"}
         if csrf:
             headers["X-CSRF-Token"] = csrf
-        obj = request(panel_base + path, method, data, headers=headers, opener=opener)
+        obj = request(panel_base + path, method, data, headers=headers, opener=opener, timeout=timeout)
         require(obj.get("success") is True, f"3x-ui rejected {path}.")
         return obj.get("obj")
 
-    csrf = wait_for("3x-ui web", lambda: call("/csrf-token"))
+    csrf = wait_for("3x-ui web", lambda: call("/csrf-token"), seconds=ready_seconds)
     call("/login", "POST", {"username": s["panel_user"], "password": s["panel_password"]}, csrf)
     csrf = call("/csrf-token")
     return call, csrf
@@ -1869,6 +1873,272 @@ def npm_auth(s):
     require(bool(token), "NPM login failed.")
     REDACTIONS.add(token)
     return token
+
+
+# ---- One-time 3x-ui browser login (no password or session cookie in the URL) ----
+QUICK_LOGIN_TTL = 120
+QUICK_LOGIN_SOCKET = ".sermake-login.sock"
+
+
+def quick_login_path(s):
+    base = s["panel_path"]
+    require(isinstance(base, str) and re.fullmatch(r"/[A-Za-z0-9_-]+/", base),
+            "The panel URL path is not a supported managed path.")
+    return base + "sermake-login"
+
+
+def quick_login_config(s):
+    path = quick_login_path(s)
+    return upstream_tls_config(s, PANEL_PORT) + f"""
+
+# Temporary SERMAKE one-time login endpoint
+location = {path} {{
+    access_log off;
+    client_max_body_size 1k;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Origin $http_origin;
+    proxy_set_header Cookie "";
+    proxy_set_header Authorization "";
+    proxy_set_header Connection "";
+    proxy_set_header Upgrade "";
+    proxy_read_timeout 45s;
+    proxy_pass http://unix:/data/{QUICK_LOGIN_SOCKET}:/login;
+}}"""
+
+
+def quick_login_proxy(s, token):
+    rows = [r for r in npm_call("/nginx/proxy-hosts", token)
+            if s["panel"] in r.get("domain_names", [])]
+    require(len(rows) == 1, "Could not uniquely identify the managed panel proxy.")
+    row = rows[0]
+    config = upstream_tls_config(s, PANEL_PORT)
+    require(type(row.get("id")) is int and row["id"] > 0
+            and row.get("domain_names") == [s["panel"]]
+            and row.get("forward_host") == "xui" and row.get("forward_port") == PANEL_PORT
+            and row.get("forward_scheme") == "https" and row.get("ssl_forced")
+            and row.get("enabled") and row.get("access_list_id") == 0
+            and not row.get("locations")
+            and row.get("advanced_config") in (config, quick_login_config(s)),
+            "One-time login requires an unmodified managed HTTPS panel proxy without an NPM access list. Use normal sign-in.")
+    return f"/nginx/proxy-hosts/{row['id']}"
+
+
+def change_quick_login_proxy(path, token, source, target):
+    # Never overwrite unrelated/custom settings; inspect persisted state after a gateway error.
+    for attempt in range(2):
+        wait_for("NPM API readiness", npm_ready, seconds=30)
+        row = npm_call(path, token)
+        current = row.get("advanced_config")
+        if current == target:
+            return
+        require(current == source, "Panel proxy configuration changed; refusing to overwrite it.")
+        try:
+            npm_call(path, token, "PUT", {"advanced_config": target})
+        except Failure as exc:
+            if exc.http_status not in (502, 503, 504) and not re.search(r"HTTP (502|503|504)|URLError|TimeoutError", str(exc)):
+                raise
+        wait_for("NPM API readiness", npm_ready, seconds=30)
+        if npm_call(path, token).get("advanced_config") == target:
+            return
+    raise Failure("NPM did not confirm the one-time login proxy configuration.")
+
+
+def native_browser_cookie(s):
+    """Use the native login + CSRF flow, preserving normal authentication/2FA."""
+    jar = http.cookiejar.CookieJar()
+    xui_session(s, cookie_jar=jar, ready_seconds=10, timeout=10)
+    # The pinned 3x-ui version uses a signed, host-only 3x-ui session cookie.
+    matches = [c for c in jar if c.name == "3x-ui" and c.domain.lstrip(".") == s["panel"]
+               and c.path == s["panel_path"] and c.secure and not c.domain_specified]
+    require(len(matches) == 1, "Native panel login did not return a valid secure session.")
+    cookie = matches[0]
+    require(isinstance(cookie.value, str) and len(cookie.value) <= 8192
+            and re.fullmatch(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+", cookie.value),
+            "Native panel session cookie format is not supported.")
+    REDACTIONS.add(cookie.value)
+    result = f"3x-ui={cookie.value}; Path={s['panel_path']}; Secure; HttpOnly; SameSite=Lax"
+    if cookie.expires is not None:
+        age = int(cookie.expires - time.time())
+        require(age > 0, "Native panel session expired.")
+        result += f"; Max-Age={age}"
+    return result
+
+
+class QuickLoginHandler(http.server.BaseHTTPRequestHandler):
+    # No access log, request URL, token, request body or session cookie is logged.
+    def log_message(self, fmt, *args):
+        pass
+
+    def address_string(self):
+        return "local-proxy"
+
+    def respond(self, status, body=b"", *, cookie=None, page_nonce=None):
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8" if page_nonce else "text/plain; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        if page_nonce:
+            self.send_header("Content-Security-Policy",
+                             f"default-src 'none'; script-src 'nonce-{page_nonce}'; style-src 'unsafe-inline'; "
+                             "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def valid_target(self):
+        return self.path == "/login" and self.headers.get("Host") == self.server.panel
+
+    def do_GET(self):
+        if not self.valid_target():
+            return self.respond(404, b"Not found.")
+        nonce = secrets.token_urlsafe(24)
+        base = json.dumps(self.server.state["panel_path"])
+        # A URL fragment never travels to Nginx or the server on GET. Only the
+        # browser POSTs it, after removing it from the visible URL/history.
+        html = """<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SERMAKE · One-time sign-in</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#101827;color:#e5edf7;font:16px system-ui}
+main{max-width:440px;margin:20px;padding:32px;border:1px solid #334155;border-radius:20px;background:#172337}
+h1{font-size:25px}p{color:#a7b9cd;line-height:1.55}a{color:#83d9ff}</style>
+<main><strong>SERMAKE</strong><h1>One-time panel sign-in</h1>
+<p id="status">Connecting to your panel…</p><p><a id="manual" href="./">Open normal sign-in</a></p></main>
+<script nonce="NONCE">const statusText=document.getElementById('status'), base=BASE;
+const key=location.hash.slice(1);document.getElementById('manual').href=base;
+history.replaceState(null,'',location.pathname);
+if(!/^[A-Za-z0-9_-]{43}$/.test(key)){statusText.textContent='Open a new sign-in link from SERMAKE.';}
+else{fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},
+credentials:'same-origin',cache:'no-store',body:JSON.stringify({key})}).then(r=>{
+if(!r.ok)throw Error();location.replace(base);
+}).catch(()=>{statusText.textContent='This link expired, was already used, or native login requires manual authentication.';});}
+</script></html>""".replace("NONCE", nonce).replace("BASE", base)
+        self.respond(200, html.encode("utf-8"), page_nonce=nonce)
+
+    def do_POST(self):
+        srv = self.server
+        if (not self.valid_target() or self.headers.get("Origin") != "https://" + srv.panel
+                or self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json"):
+            return self.respond(403, b"Forbidden.")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 1 <= length <= 256:
+                return self.respond(400, b"Invalid request.")
+            body = json.loads(self.rfile.read(length))
+            key = body.get("key") if isinstance(body, dict) else None
+        except (ValueError, OSError):
+            return self.respond(400, b"Invalid request.")
+        if (srv.consumed or time.monotonic() >= srv.deadline or
+                not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", key)
+                or not hmac.compare_digest(hashlib.sha256(key.encode("ascii")).digest(), srv.key_digest)):
+            return self.respond(410, b"Invalid or expired link.")
+        # This Unix server is single-threaded. Consume before authenticating,
+        # including failure; a second request can never establish another session.
+        srv.consumed = True
+        try:
+            cookie = native_browser_cookie(srv.state)
+            self.respond(200, b"Signed in.", cookie=cookie)
+            srv.succeeded = True
+        except (Failure, OSError, ValueError):
+            with contextlib.suppress(OSError):
+                self.respond(403, b"Native login unavailable. Use normal sign-in.")
+        finally:
+            srv.finished.set()
+
+
+class QuickLoginServer(socketserver.UnixStreamServer):
+    def get_request(self):
+        conn, addr = super().get_request()
+        conn.settimeout(4)
+        return conn, addr
+
+    def handle_error(self, request, client_address):
+        # A disconnected/malformed client must not dump a traceback or request data.
+        log("Temporary login request did not complete.")
+
+
+def quick_login_socket():
+    private_directory(ROOT)
+    parent = ROOT / "npm/data"
+    require(parent.is_dir() and not parent.is_symlink() and not parent.parent.is_symlink(),
+            "Managed NPM data directory is unsafe or missing.")
+    path = parent / QUICK_LOGIN_SOCKET
+    if path.exists() or path.is_symlink():
+        info = path.lstat()
+        require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid(),
+                "Unexpected file at the temporary login socket path.")
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(1)
+            result = probe.connect_ex(str(path))
+        require(result == errno.ECONNREFUSED, "An existing one-time login listener or unsafe socket is present.")
+        path.unlink()
+    return path
+
+
+def quick_panel_login(s):
+    require(s.get("backend_tls") and s["phase"] == "complete" and not PENDING.exists(),
+            "Complete managed end-to-end TLS before using one-time login.")
+    host = fqdn(s["panel"])
+    path = quick_login_path(s)
+    socket_path = quick_login_socket()
+    key = secrets.token_urlsafe(32)
+    REDACTIONS.add(key)
+    server = QuickLoginServer(str(socket_path), QuickLoginHandler)
+    server.panel, server.state = host, s
+    server.key_digest = hashlib.sha256(key.encode("ascii")).digest()
+    server.deadline, server.consumed, server.succeeded = 0, False, False
+    server.finished = threading.Event()
+    # Only NPM needs access: host-side parent/ROOT are root-only; no TCP port.
+    os.chmod(socket_path, 0o666)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    token = route = None
+    base, temporary = upstream_tls_config(s, PANEL_PORT), quick_login_config(s)
+    try:
+        with stage(1, 1, "Preparing one-time HTTPS sign-in"):
+            token = npm_auth(s)
+            route = quick_login_proxy(s, token)
+            change_quick_login_proxy(route, token, base, temporary)
+            compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
+            verify_panel(s, host)
+            # Test the actual HTTPS route and the private Unix socket before
+            # showing a credential-bearing fragment to the operator.
+            response = run("curl", "--fail", "--silent", "--show-error", "--max-time", "10",
+                           "--noproxy", "*", "--resolve", f"{host}:443:127.0.0.1",
+                           f"https://{host}{path}", capture=True, quiet=True)
+            require("One-time panel sign-in" in response, "One-time login route failed its HTTPS check.")
+        server.deadline = time.monotonic() + QUICK_LOGIN_TTL
+        link = f"https://{host}{path}#{key}"
+        print("\n  " + style("One-time panel login", "green"))
+        if copy_public_link(link):
+            print("  Clipboard copy requested (OSC 52).")
+        print("  " + link)
+        print(f"  Open within {QUICK_LOGIN_TTL} seconds. This link is private; Ctrl+C cancels.")
+        with interactive_prompt():
+            while not server.finished.wait(0.25):
+                if not server.consumed and time.monotonic() >= server.deadline:
+                    break
+        if server.finished.is_set():
+            note("Browser sign-in completed." if server.succeeded else "Native login failed; use normal panel sign-in.", important=True)
+        else:
+            note("One-time link expired.")
+    finally:
+        server.shutdown()
+        worker.join(timeout=5)
+        server.server_close()
+        socket_path.unlink(missing_ok=True)
+        if route is not None:
+            try:
+                change_quick_login_proxy(route, token, temporary, base)
+                compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
+                verify_panel(s, host)
+            except (Failure, OSError):
+                note("Temporary login route could not be removed. Its private socket is closed; normal panel login remains the intended fallback.", important=True)
 
 def primary_cert(s, token):
     certs = [x for x in npm_call("/nginx/certificates", token)
@@ -2979,6 +3249,11 @@ def details(s, target):
         print(f"  ssh -N -L 8181:127.0.0.1:{NPM_PORT} -p {port} {user}@{s['public_ip']}")
         end_section()
     print("\n  " + style("Private credentials — do not share.", "yellow"))
+    if target == "xui":
+        print()
+        if choose([("1", "Copy one-time panel login link"), ("0", "Back")], default="0") == "1":
+            quick_panel_login(s)
+            prompt_input("\n  Press Enter to return to the menu...")
 
 def usage_bar(used, total):
     percent = min(100, max(0, round(100 * used / max(total, 1))))
@@ -3097,6 +3372,7 @@ def xui_menu(s):
             return
         if choice == "1":
             details(s, "xui")
+            continue
         elif choice == "2":
             # Native binary output may contain private credentials; display only, never log it.
             print(compose("exec", "-T", "xui", "/app/x-ui", "setting", "-show", capture=True))
@@ -3421,6 +3697,7 @@ def menu(release, public_ip=None):
                 host_status(s)
             elif choice == "2":
                 details(s, "xui")
+                continue
             elif choice == "3":
                 details(s, "npm")
             elif choice == "4":
