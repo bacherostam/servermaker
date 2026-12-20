@@ -8,7 +8,7 @@ Requirements:
 
 - Ubuntu 22.04, 24.04 or 26.04 LTS, amd64/arm64; root or sudo; at least 1 GiB RAM (2 GiB+ recommended), and at least 3 GiB free disk.
 - An active Cloudflare zone with nameservers delegated to Cloudflare.
-- A Cloudflare API token scoped **only to that zone** with Zone:Zone:Read and Zone:DNS:Edit. It is necessary for DNS records and certificate renewal. Do not send tokens in chat or commit them to GitHub.
+- A Cloudflare API token scoped **only to that zone** with Zone:Zone:Read and Zone:DNS:Edit. It is necessary for DNS records and certificate renewal. For orange-cloud hostnames, the installer also requires Zone:Zone Settings:Read and Zone:Zone Settings:Edit to inspect/change SSL mode (Edit is required only when a change is needed). Prefer a separate settings-scoped token: if the DNS token cannot read SSL settings, the installer prompts for a settings token that is used only in memory and never provided to NPM. Do not send tokens in chat or commit them to GitHub.
 - As this repository is private, obtain a GitHub **fine-grained Personal Access Token** with repository access restricted to `servermaker`, Contents: Read-only. GitHub token is used only to download the installer.
 - A public IPv4 is detected automatically from the VPS (multiple IPv4-only HTTPS probes, with a default-route fallback). No manual IP prompt. Provider firewall/security group must allow TCP 80/443 and your existing SSH port. Ensure those ports and local 81/2053 are free. Outbound HTTPS and DNS must work. On unusual NAT/multiple-IP hosts, use the explicit `--public-ip 1.2.3.4` override only after verifying the inbound address.
 - Accept Let's Encrypt's applicable Subscriber Agreement before requesting certificates. No public ACME HTTP challenge is needed because DNS-01 is used.
@@ -34,7 +34,7 @@ Append `--check` after the final `servermaker` if you want to inspect a fresh ho
 | SSH Fail2ban | Recommended default; preserves any existing Fail2ban setup |
 | Cloudflare token | Hidden input |
 
-The installer does not change zone-wide Cloudflare SSL mode or other unrelated DNS records. If you choose orange-cloud for the client host, independently confirm Full (strict) mode and use consistent with Cloudflare's terms. The panel remains DNS-only. Existing A/AAAA/CNAME conflicts cause an explicit stop; matching records are reused, not overwritten.
+When orange-cloud is enabled for a client hostname, the installer reads the actual zone SSL mode through the Cloudflare API. If already Full (strict), no change is made. Otherwise it asks for approval to change the **entire zone**, verifies local origin HTTPS/WebSocket with certificate validation, then sets Full (strict) (switching Automatic SSL to custom first if needed). The new value is read back before DNS is created. This may affect other proxied services in the same zone; approve only when their origins have valid certificates. For DNS-only hostnames, the SSL mode is not queried or changed. The panel remains DNS-only. Existing A/AAAA/CNAME conflicts cause an explicit stop; matching records are reused, not overwritten.
 
 ## Architecture
 
@@ -55,7 +55,7 @@ NPM admin   -> 127.0.0.1:81   (SSH tunnel)
 - The optional SSH Fail2ban jail is installed only where Fail2ban is not already present. The secure-host stage preserves the currently connected SSH port and configured SSH ports, and never changes those ports. It can optionally turn SSH password/keyboard-interactive authentication off if your public key is available. If no key is available, password authentication remains unchanged rather than locking you out.
 - UFW is enabled with deny-incoming / allow-outgoing defaults on a previously inactive UFW host. Required TCP SSH/80/443 allow rules are inserted; existing active UFW policy and rules are retained. The installer refuses an active alternate firewall manager rather than automatically combining policies.
 - Published Docker ports may bypass UFW. A dedicated `DOCKER-USER` ingress chain permits established connections and TCP 80/443 only to the ServerMaker IPv4 bridge; it does not rewrite other networks or Docker-managed chains. A systemd unit re-applies the managed rule after Docker restarts. An unsupported firewall backend stops the security stage before mutation.
-- No SSH port changes, automatic account deletion, arbitrary Docker removal, global Cloudflare policy changes or public exposure of NPM management are performed.
+- No SSH port changes, automatic account deletion, arbitrary Docker removal, unapproved global Cloudflare policy changes or public exposure of NPM management are performed.
 - The bundled 3x-ui IP-limit Fail2ban feature is disabled rather than granting the container NET_ADMIN/NET_RAW; the starter client has no IP limit, quota or expiry. Configure future limits intentionally.
 - The `c` alias is installed in system Bash configuration without replacing another existing alias. It works in a new interactive Bash session; in the current terminal run `alias c='clear'` once.
 
@@ -152,7 +152,7 @@ python3 -m unittest -v test_servermaker.py
 python3 -m py_compile servermaker.py test_servermaker.py
 ```
 
-Offline tests mock Cloudflare/NPM/3x-ui API results and verify host/inbound reuse, additional domain behavior, conflicting DNS, automatic IP discovery, permissions, container port isolation, security timer ordering, and rejection of confirmation from the original SSH session. A real Ubuntu VPS with Docker and a Cloudflare zone is required for a live integration test. Do not consider mocked tests a live deployment certification.
+Offline tests mock Cloudflare/NPM/3x-ui API results and verify host/inbound reuse, additional domain behavior, conflicting DNS, automatic IP discovery, Cloudflare SSL mode read/write/rollback behavior, permissions, container port isolation, security timer ordering, and rejection of confirmation from the original SSH session. A real Ubuntu VPS with Docker and a Cloudflare zone is required for a live integration test. Do not consider mocked tests a live deployment certification.
 
 ## Upstream references
 
@@ -160,5 +160,7 @@ Offline tests mock Cloudflare/NPM/3x-ui API results and verify host/inbound reus
 - [Nginx Proxy Manager v2.17.1](https://github.com/NginxProxyManager/nginx-proxy-manager/tree/v2.17.1)
 - [Docker Engine installation on Ubuntu](https://docs.docker.com/engine/install/ubuntu/)
 - [Cloudflare DNS records API](https://developers.cloudflare.com/api/resources/dns/subresources/records/)
+- [Cloudflare SSL/TLS encryption modes](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/)
+- [Cloudflare zone settings API](https://developers.cloudflare.com/api/zones/settings/methods/edit/)
 - [Docker with iptables / DOCKER-USER](https://docs.docker.com/engine/network/firewall-iptables/)
 - [Ubuntu OpenSSH Server](https://documentation.ubuntu.com/server/how-to/security/openssh-server/)
