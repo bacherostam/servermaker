@@ -1,6 +1,6 @@
 # ServerMaker
 
-A reusable, interactive one-command installer for a **fresh Ubuntu VPS**. It provisions Docker Engine/Compose, 3x-ui, Nginx Proxy Manager (NPM), a VLESS/WebSocket inbound and initial client, HTTPS, Cloudflare DNS records, and a Bash clear-screen alias.
+A reusable, interactive one-command installer for a **fresh Ubuntu VPS**. It provisions Docker Engine/Compose, 3x-ui, Nginx Proxy Manager (NPM), a VLESS/WebSocket inbound and initial client, HTTPS, Cloudflare DNS records, additional domains after installation, timed-rollback SSH/UFW/Docker hardening, and a Bash clear-screen alias.
 
 ## Quick start
 
@@ -10,7 +10,7 @@ Requirements:
 - An active Cloudflare zone with nameservers delegated to Cloudflare.
 - A Cloudflare API token scoped **only to that zone** with Zone:Zone:Read and Zone:DNS:Edit. It is necessary for DNS records and certificate renewal. Do not send tokens in chat or commit them to GitHub.
 - As this repository is private, obtain a GitHub **fine-grained Personal Access Token** with repository access restricted to `servermaker`, Contents: Read-only. GitHub token is used only to download the installer.
-- Public IPv4 and provider firewall/security group allowing TCP 80/443 and your existing SSH port. Ensure those ports and local 81/2053 are free. Outbound HTTPS and DNS must work.
+- A public IPv4 is detected automatically from the VPS (multiple IPv4-only HTTPS probes, with a default-route fallback). No manual IP prompt. Provider firewall/security group must allow TCP 80/443 and your existing SSH port. Ensure those ports and local 81/2053 are free. Outbound HTTPS and DNS must work. On unusual NAT/multiple-IP hosts, use the explicit `--public-ip 1.2.3.4` override only after verifying the inbound address.
 - Accept Let's Encrypt's applicable Subscriber Agreement before requesting certificates. No public ACME HTTP challenge is needed because DNS-01 is used.
 
 Run this **single command** on the VPS. It prompts for the GitHub token without echoing it, downloads a temporary installer over HTTPS, and runs it. It then asks for the server configuration and Cloudflare token. Review repository changes before executing the moving `main` branch as root; replace `main` with a tested commit SHA if you want a pinned release.
@@ -28,10 +28,10 @@ Append `--check` after the final `servermaker` if you want to inspect a fresh ho
 | Cloudflare zone | `example.com` |
 | Panel host | `panel.example.com` |
 | Client host | `node.example.com` |
-| Public IPv4 | VPS address (not a private address) |
+| Public IPv4 | Automatically discovered; not prompted |
 | Administrator email | NPM account and Let's Encrypt contact |
 | Cloudflare orange cloud | Optional for client only; DNS-only by default |
-| SSH Fail2ban | Optional, preserves any existing Fail2ban setup |
+| SSH Fail2ban | Recommended default; preserves any existing Fail2ban setup |
 | Cloudflare token | Hidden input |
 
 The installer does not change zone-wide Cloudflare SSL mode or other unrelated DNS records. If you choose orange-cloud for the client host, independently confirm Full (strict) mode and use consistent with Cloudflare's terms. The panel remains DNS-only. Existing A/AAAA/CNAME conflicts cause an explicit stop; matching records are reused, not overwritten.
@@ -52,8 +52,10 @@ NPM admin   -> 127.0.0.1:81   (SSH tunnel)
 - NPM requests a SAN Let's Encrypt certificate for the two hostnames via Cloudflare DNS-01 and manages renewal. It creates two HTTPS proxy hosts and enables WebSocket upgrade and HTTP-to-HTTPS redirects.
 - No default NPM administrator password is used; initial setup uses the NPM API. Local 3x-ui API operations use session cookies + CSRF and do not leave a durable API token.
 - Containers restart automatically. Docker logs are size-rotated; service config and databases live under `/opt/servermaker`.
-- The optional SSH Fail2ban jail is installed only where Fail2ban is not already present. No automatic SSH port change, password-auth disable, UFW policy rewrite, or unrelated Docker container removal.
-- Only TCP 80 and 443 are published externally by the stack. The host's pre-existing SSH and other services are unchanged. Docker-published ports may bypass UFW rules; use provider firewall and inspect Docker networking.
+- The optional SSH Fail2ban jail is installed only where Fail2ban is not already present. The secure-host stage preserves the currently connected SSH port and configured SSH ports, and never changes those ports. It can optionally turn SSH password/keyboard-interactive authentication off if your public key is available. If no key is available, password authentication remains unchanged rather than locking you out.
+- UFW is enabled with deny-incoming / allow-outgoing defaults on a previously inactive UFW host. Required TCP SSH/80/443 allow rules are inserted; existing active UFW policy and rules are retained. The installer refuses an active alternate firewall manager rather than automatically combining policies.
+- Published Docker ports may bypass UFW. A dedicated `DOCKER-USER` ingress chain permits established connections and TCP 80/443 only to the ServerMaker IPv4 bridge; it does not rewrite other networks or Docker-managed chains. A systemd unit re-applies the managed rule after Docker restarts. An unsupported firewall backend stops the security stage before mutation.
+- No SSH port changes, automatic account deletion, arbitrary Docker removal, global Cloudflare policy changes or public exposure of NPM management are performed.
 - The bundled 3x-ui IP-limit Fail2ban feature is disabled rather than granting the container NET_ADMIN/NET_RAW; the starter client has no IP limit, quota or expiry. Configure future limits intentionally.
 - The `c` alias is installed in system Bash configuration without replacing another existing alias. It works in a new interactive Bash session; in the current terminal run `alias c='clear'` once.
 
@@ -76,6 +78,37 @@ ssh -N -L 8181:127.0.0.1:81 USER@VPS_IP
 Open `http://127.0.0.1:8181` in your local browser. If your SSH server uses a non-default port, add the appropriate `-p` option.
 
 The installer verifies the NPM configuration, local TLS hostname/certificate validation, panel HTTP accessibility, and a real TLS WebSocket upgrade before creating public DNS records. Allow time for DNS propagation and separately test the actual VLESS client from another device/network. Local origin checks do not prove external reachability or end-to-end client traffic.
+
+## Add more domains at any time
+
+```bash
+sudo servermaker --add-domain
+sudo servermaker --list-domains
+sudo cat /opt/servermaker/client.txt
+```
+
+Provide an active Cloudflare zone (same or different account/zone with an appropriate scoped token), then one or both new hostnames. An empty panel or client field skips that host type. The original hostnames, client UUID, WebSocket path and panel credentials remain unchanged: panel aliases serve the same panel and client aliases use the same inbound. For each additional set of domains ServerMaker issues a separate certificate, creates the necessary NPM proxy host(s), creates a matching 3x-ui public host rule for each additional client hostname, verifies the new origin and then adds the Cloudflare A records. An interrupted operation resumes rather than adding duplicates. Existing DNS record conflicts are never overwritten.
+
+One VLESS URI per completed client hostname is available in `client.txt`. Since the UUID is shared, any usage/limits on that client apply across its domain aliases. Additional panel hostnames share the same login and database. Cookies can be separate per hostname, so a browser may require login again.
+
+## SSH/firewall security and safe confirmation
+
+The initial installer starts this stage **after** application provisioning is successful. If you skip it or are upgrading an existing deployment, run:
+
+```bash
+sudo env SSH_CONNECTION="$SSH_CONNECTION" servermaker --security
+```
+
+1. The installer reads your live SSH connection and current sshd configuration. It retains all detected SSH ports. The existing session stays open.
+2. It offers to use an existing authorized public key or to append your own public key. If you leave the key blank, password authentication is preserved. Generate your key **on your own computer**, not the server. An explicitly added public key is retained after a rollback.
+3. Before touching UFW or SSH configuration, the script snapshots UFW settings, verifies Docker's firewall backend and arms an independent systemd **eight-minute automatic rollback timer**. It then applies the required firewall rules, a Docker-specific rule, and a managed OpenSSH drop-in. It checks sshd syntax and the effective policy before reload; it also checks the HTTPS/WebSocket origin.
+4. Keep this terminal open. From a separate terminal, establish a **new** SSH session through the existing port, using the key when key-only was selected. If using a non-default identity, select it explicitly with `ssh -i PATH_TO_PRIVATE_KEY -o IdentitiesOnly=yes`.
+5. In that new connection, run the exact confirmation command printed in the first terminal. The token is unique to this transaction; a confirmation from the original connection is rejected. When running as root, the displayed direct command does not need sudo. On success a systemd Docker firewall persistence unit is enabled and the rollback timer is cancelled.
+6. If the second login fails, do **not** close the original session or reboot during the trial. Wait for the timer to restore the prior SSH/UFW configuration and remove only ServerMaker's Docker rules. A failed trial intentionally does not uninstall the application or remove explicitly added SSH public keys. Verify SSH again.
+
+If the initial trial preserved password login, use `servermaker --security` again from SSH later to switch to key-only; the existing confirmed firewall is retained. The timer is a transient systemd timer; do not reboot while it is pending. In an emergency, use the provider's recovery console, inspect the root-only `/opt/servermaker/security/pending.json` and run `/usr/local/sbin/servermaker --rollback-security TOKEN_FROM_PENDING`. If rollback reports a problem, inspect the snapshot under `/opt/servermaker/security/` from the provider console. The external provider firewall is managed separately and is not changed by this script.
+
+The installer does NOT automatically allow unrelated existing application ports when turning on UFW. Review other VPS services before confirming. This tool is primarily designed for fresh VPS instances. A real second SSH session is required even if running from a provider console; launch the security step from SSH. With an existing active UFW firewall, its default policy is preserved intentionally.
 
 ## Maintenance
 
@@ -105,7 +138,7 @@ sudo docker compose -p servermaker -f /opt/servermaker/compose.json start
 sudo docker compose -p servermaker -f /opt/servermaker/compose.json logs --tail=100
 ```
 
-For production servers, separately configure an external firewall, SSH public-key access, security updates, off-site backup/restore drills, and an external uptime monitor. This avoids changing existing SSH access without verifying another working session.
+For production servers, separately configure the provider firewall, security updates, off-site backup/restore drills, and an external uptime monitor. The SSH trial protects against routine configuration lockouts, not failures of the provider network, server reboot during the trial, or unrelated network policies.
 
 ### Upgrades
 
@@ -119,7 +152,7 @@ python3 -m unittest -v test_servermaker.py
 python3 -m py_compile servermaker.py test_servermaker.py
 ```
 
-Offline tests mock Cloudflare/NPM/3x-ui API results and verify host/inbound reuse, conflicting DNS, permissions, and container port isolation. A real Ubuntu VPS with Docker and a Cloudflare zone is required for a live integration test. Do not consider mocked tests a live deployment certification.
+Offline tests mock Cloudflare/NPM/3x-ui API results and verify host/inbound reuse, additional domain behavior, conflicting DNS, automatic IP discovery, permissions, container port isolation, security timer ordering, and rejection of confirmation from the original SSH session. A real Ubuntu VPS with Docker and a Cloudflare zone is required for a live integration test. Do not consider mocked tests a live deployment certification.
 
 ## Upstream references
 
@@ -127,3 +160,5 @@ Offline tests mock Cloudflare/NPM/3x-ui API results and verify host/inbound reus
 - [Nginx Proxy Manager v2.17.1](https://github.com/NginxProxyManager/nginx-proxy-manager/tree/v2.17.1)
 - [Docker Engine installation on Ubuntu](https://docs.docker.com/engine/install/ubuntu/)
 - [Cloudflare DNS records API](https://developers.cloudflare.com/api/resources/dns/subresources/records/)
+- [Docker with iptables / DOCKER-USER](https://docs.docker.com/engine/network/firewall-iptables/)
+- [Ubuntu OpenSSH Server](https://documentation.ubuntu.com/server/how-to/security/openssh-server/)
