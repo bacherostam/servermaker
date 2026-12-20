@@ -221,7 +221,7 @@ class OfflineTests(unittest.TestCase):
                 patch.object(sm, "DOCKER_FIREWALL_UNIT", d/"unit"), patch.object(sm, "ssh_connection", return_value=conn), \
                 patch.object(sm, "security_lock", return_value=nullcontext()), patch.object(sm, "ssh_effective", return_value={"port":["22"]}), \
                 patch.object(sm, "docker_bridge", return_value="br-servermaker"), patch.object(sm, "ipt"), patch.object(sm, "ok", side_effect=ok), \
-                patch.object(sm, "yes", return_value=True), patch.object(sm, "public_key_setup", return_value=False), \
+                patch.object(sm, "yes", return_value=True), \
                 patch.object(sm.shutil, "which", return_value="/usr/bin/ufw"), patch.object(sm.shutil, "copytree"), \
                 patch.object(sm.shutil, "copy2"), patch.object(sm, "run", side_effect=run), patch.object(sm, "rollback_security") as rollback:
                 with self.assertRaises(sm.Failure):
@@ -459,12 +459,16 @@ class SermakeTests(unittest.TestCase):
             with patch.object(sm, "STATE", path), patch.object(sm, "PENDING", Path(d)/"pending"), \
                  patch.object(sm, "read_state", return_value=s), patch.object(sm, "install_local_command") as install, \
                  patch.object(sm, "install_alias") as alias, patch.object(sm, "write_results"), \
+                 patch.object(sm, "enable_backend_tls") as tls, patch.object(sm, "configure_hostname") as hostname, \
+                 patch.object(sm, "secure_host"), patch.object(sm, "CONFIRMED", Path(d)/"confirmed"), \
                  patch.object(sm, "install_docker") as docker, patch.object(sm, "setup_xui") as xui:
                 self.assertTrue(sm.provision({}))
                 install.assert_called_once()
                 alias.assert_called_once_with(s)
                 docker.assert_not_called()
                 xui.assert_not_called()
+                tls.assert_called_once_with(s)
+                hostname.assert_called_once_with(s)
 
     def test_dns_ownership_only_records_created(self):
         s = state()
@@ -525,11 +529,58 @@ class SermakeTests(unittest.TestCase):
                 sm.menu({})
                 details.assert_called_once_with(s, "xui")
 
-    def test_factory_reset_guide_is_non_destructive(self):
-        with patch.object(sm, "run") as run, patch.object(sm.shutil, "rmtree") as delete:
-            sm.factory_reset()
-            delete.assert_not_called()
-            run.assert_not_called()
+    def test_menu_accepts_persian_digit(self):
+        with patch.object(sm, "ask", return_value="۳"):
+            self.assertEqual(sm.choose([("3", "Test")]), "3")
+
+    def test_location_name_stable(self):
+        a = sm.geographic_name("GB", "London", "stable")
+        self.assertRegex(a, r"^uk-lon-[a-f0-9]{6}$")
+        self.assertEqual(a, sm.geographic_name("GB", "London", "stable"))
+        self.assertNotEqual(a, sm.geographic_name("GB", "London", "different"))
+        self.assertEqual(sm.geographic_name("DE", "Frankfurt", "stable"),
+                         sm.geographic_name("DE", "Frankfurt am Main", "stable"))
+
+    def test_backup_filtering(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            folder = root / "backups"
+            folder.mkdir()
+            valid = folder / "servermaker-20261220T123456Z.tar.gz"
+            valid.touch()
+            (folder / "other.tar.gz").touch()
+            (folder / "servermaker-20261221T123456Z.tar.gz").symlink_to(valid)
+            with patch.object(sm, "ROOT", root):
+                self.assertEqual(sm.managed_backups(), [valid])
+
+    def test_status_json_formats(self):
+        row = {"Service": "xui", "State": "running"}
+        self.assertEqual(sm.container_states(json.dumps([row]))["xui"], row)
+        self.assertEqual(sm.container_states(json.dumps(row)+"\n"+json.dumps({"Service":"npm"}))["xui"], row)
+
+    def test_backend_tls_upstream_sni(self):
+        s = state()
+        config = sm.upstream_tls_config(s, sm.INBOUND_PORT)
+        self.assertIn("proxy_ssl_name node.example.com;", config)
+        self.assertIn("proxy_ssl_verify on;", config)
+        self.assertIn("proxy_ssl_name panel.example.com;", sm.upstream_tls_config(s, sm.PANEL_PORT))
+
+    def test_local_probe_no_second_login_no_secret(self):
+        s = state()
+        conn = ["1.1.1.1", "34000", "8.8.8.8", "22"]
+        calls = []
+        def run(*args, **kwargs):
+            calls.append(args)
+            if args[:2] == ("ufw","status"):
+                return "Status: active\n22/tcp ALLOW Anywhere\n80/tcp ALLOW Anywhere\n443/tcp ALLOW Anywhere\n"
+            if args[0] == "ssh-keyscan":
+                return "8.8.8.8 ssh-ed25519 AAAABBBB"
+            return ""
+        with patch.object(sm, "run", side_effect=run), patch.object(sm,"ok",return_value=True), \
+             patch.object(sm,"docker_firewall_apply"), patch.object(sm,"verify_origin"):
+            sm.local_security_probe(conn,[22],s)
+            self.assertTrue(any(x[0]=="ssh-keyscan" for x in calls))
+            self.assertFalse(any(x[0]=="ssh" for x in calls))
 
 
 class CredentialResetTests(unittest.TestCase):

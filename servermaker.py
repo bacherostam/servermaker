@@ -11,6 +11,8 @@ import pwd
 import shlex
 import signal
 import http.cookiejar
+import http.client
+import unicodedata
 import ipaddress
 import json
 import os
@@ -37,7 +39,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.0.4"
+VERSION = "2.1.0"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -315,7 +317,7 @@ def main_lock(takeover=False):
                 "Unsafe SERMAKE lock file.")
         if not try_lock(lock):
             if not takeover:
-                raise Failure("Another SERMAKE process is running. Use --reset or --uninstall to close an idle previous session.")
+                raise Failure("Another SERMAKE process is running. Use the bootstrap to close an idle previous session.")
             replace_previous_session(lock)
         LOCK_HANDLE = lock
         STOP_REQUESTED = False
@@ -1177,11 +1179,30 @@ def remove_alias(s):
         atomic_text(rc, rc.read_text().replace(LEGACY_ALIAS, ""), rc.stat().st_mode & 0o777)
 
 
+class LocalPanelHTTPS(urllib.request.HTTPSHandler):
+    """Connect to loopback while validating TLS against the actual panel hostname."""
+    def https_open(self, req):
+        class Connection(http.client.HTTPSConnection):
+            def connect(self):
+                raw = socket.create_connection(("127.0.0.1", self.port), self.timeout)
+                try:
+                    self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+                except BaseException:
+                    raw.close()
+                    raise
+        return self.do_open(Connection, req, context=ssl.create_default_context())
+
 def xui_session(s):
     # Authenticate with an ephemeral cookie session + native CSRF, never mint a durable API token.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-              NoRedirect(), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-    panel_base = f"http://127.0.0.1:{PANEL_PORT}" + s["panel_path"].rstrip("/")
+    handlers = [urllib.request.ProxyHandler({}), NoRedirect(),
+                urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())]
+    if s.get("backend_tls"):
+        handlers.append(LocalPanelHTTPS())
+        panel_base = f"https://{s['panel']}:{PANEL_PORT}"
+    else:
+        panel_base = f"http://127.0.0.1:{PANEL_PORT}"
+    opener = urllib.request.build_opener(*handlers)
+    panel_base += s["panel_path"].rstrip("/")
     def call(path, method="GET", data=None, csrf=None):
         headers = {"X-Requested-With": "XMLHttpRequest"}
         if csrf:
@@ -1291,7 +1312,7 @@ def setup_xui(s):
     b = matched[0]
     validate_xui_inbound(s, b)
     # Override advertised address/port/TLS for future panel-generated client links.
-    # Xray itself listens on plain WS; NPM terminates TLS.
+    # TLS is enabled end-to-end after the NPM certificate has been issued.
     ensure_xui_host(s, call, csrf, b["id"], s["proxy"], "servermaker-public-tls")
     call(prefix + "/server/restartXrayService", "POST", {}, csrf)
     call("/logout", "POST", {}, csrf)
@@ -1338,10 +1359,12 @@ def ensure_npm_hosts(s, cf_token, pairs):
     cert_id = cert.get("id")
     require(isinstance(cert_id, int) and cert_id > 0, "Certificate request returned no certificate ID.")
     for name, port in pairs:
-        expected = {"domain_names": [name], "forward_scheme": "http", "forward_host": "xui",
+        expected = {"domain_names": [name], "forward_scheme": "https" if s.get("backend_tls") else "http", "forward_host": "xui",
                     "forward_port": port, "certificate_id": cert_id, "ssl_forced": True,
                     "allow_websocket_upgrade": True, "http2_support": True,
                     "block_exploits": True, "caching_enabled": False, "enabled": True}
+        if s.get("backend_tls"):
+            expected["advanced_config"] = upstream_tls_config(s, port)
         found = [x for x in npm_call("/nginx/proxy-hosts", token) if name in x.get("domain_names", [])]
         require(len(found) <= 1, f"Multiple hosts exist for {name}.")
         if found:
@@ -1352,6 +1375,258 @@ def ensure_npm_hosts(s, cf_token, pairs):
             npm_call("/nginx/proxy-hosts", token, "POST", expected)
     compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
 
+
+CERT_MOUNT = "/root/cert/sermake/current"
+CERT_TIMER = Path("/etc/systemd/system/sermake-certificate-sync.timer")
+CERT_SERVICE = Path("/etc/systemd/system/sermake-certificate-sync.service")
+
+def upstream_tls_config(s, port):
+    name = fqdn(s["panel"] if port == PANEL_PORT else s["proxy"])
+    return ("proxy_ssl_server_name on;\n"
+            f"proxy_ssl_name {name};\n"
+            "proxy_ssl_verify on;\n"
+            "proxy_ssl_verify_depth 3;\n"
+            "proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;")
+
+def npm_auth(s):
+    token = npm_call("/tokens", method="POST",
+                     data={"identity":s["email"], "secret":s["npm_password"]}).get("token")
+    require(bool(token), "NPM login failed.")
+    REDACTIONS.add(token)
+    return token
+
+def primary_cert(s, token):
+    certs = [x for x in npm_call("/nginx/certificates", token)
+             if x.get("provider") == "letsencrypt" and set(x.get("domain_names", [])) == {s["panel"],s["proxy"]}]
+    require(len(certs) == 1 and isinstance(certs[0].get("id"), int) and certs[0]["id"] > 0,
+            "Primary NPM certificate not uniquely identified.")
+    return certs[0]["id"]
+
+def certificate_bundle(s, cert_id):
+    require(type(cert_id) is int and cert_id > 0, "Invalid certificate ID.")
+    base = ROOT / "npm/letsencrypt"
+    archive = (base / "archive" / f"npm-{cert_id}").resolve(strict=True)
+    require(archive.is_relative_to(base.resolve()), "Certificate path escapes managed NPM directory.")
+    pem = {}
+    for name in ("fullchain.pem", "privkey.pem"):
+        path = (base / "live" / f"npm-{cert_id}" / name).resolve(strict=True)
+        require(path.is_relative_to(archive) and path.is_file(), "Certificate points outside its managed archive.")
+        pem[name] = path.read_text()
+    dest = ROOT / "xui/cert/sermake"
+    private_directory(dest)
+    digest = hashlib.sha256((pem["fullchain.pem"] + pem["privkey.pem"]).encode()).hexdigest()[:20]
+    version = dest / digest
+    private_directory(version)
+    for name, value in pem.items():
+        target = version / name
+        require(not target.is_symlink(), "Unsafe certificate file.")
+        if not target.is_file() or target.read_text() != value:
+            atomic_text(target, value, 0o600)
+        else:
+            target.chmod(0o600)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(version / "fullchain.pem"), str(version / "privkey.pem"))
+    for name in (s["panel"], s["proxy"]):
+        run("openssl", "x509", "-in", version / "fullchain.pem", "-noout", "-checkhost", fqdn(name), quiet=True)
+    run("openssl", "x509", "-in", version / "fullchain.pem", "-noout", "-checkend", "86400", quiet=True)
+    return dest, digest
+
+def activate_cert(dest, digest):
+    current = dest / "current"
+    require(not current.exists() or current.is_symlink(), "Managed certificate pointer is not a symlink.")
+    require(re.fullmatch(r"[a-f0-9]{20}", digest), "Invalid certificate version.")
+    tmp = dest / (".current-" + secrets.token_hex(4))
+    tmp.symlink_to(digest)
+    os.replace(tmp, current)
+
+def tls_timer():
+    service = ("[Unit]\nDescription=SERMAKE renew 3x-ui TLS certificate\nAfter=docker.service\n"
+               "[Service]\nType=oneshot\nExecStart=/usr/local/sbin/servermaker --sync-tls\n")
+    timer = ("[Unit]\nDescription=SERMAKE certificate synchronization\n"
+             "[Timer]\nOnBootSec=5min\nOnUnitActiveSec=1h\nPersistent=true\n"
+             "[Install]\nWantedBy=timers.target\n")
+    for path, body in ((CERT_SERVICE, service), (CERT_TIMER, timer)):
+        require(not path.is_symlink() and (not path.exists() or path.read_text() == body),
+                "Existing certificate service conflicts.")
+        atomic_text(path, body, 0o644)
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "--now", CERT_TIMER.name)
+
+def stop_tls_timer():
+    if CERT_TIMER.exists():
+        require(CERT_TIMER.is_file() and not CERT_TIMER.is_symlink() and
+                "SERMAKE certificate synchronization" in CERT_TIMER.read_text(), "Unknown certificate timer.")
+        run("systemctl", "disable", "--now", CERT_TIMER.name)
+        CERT_TIMER.unlink()
+    if CERT_SERVICE.exists():
+        require(CERT_SERVICE.is_file() and not CERT_SERVICE.is_symlink() and
+                "ExecStart=/usr/local/sbin/servermaker --sync-tls" in CERT_SERVICE.read_text(), "Unknown certificate service.")
+        CERT_SERVICE.unlink()
+    run("systemctl", "daemon-reload")
+
+def sync_backend_cert(s):
+    if not s.get("backend_tls") or s.get("cleanup_started"):
+        return
+    cid = s.get("backend_cert_id")
+    if not cid:
+        cid = primary_cert(s, npm_auth(s))
+        s["backend_cert_id"] = cid
+        save_state(s)
+    dest, digest = certificate_bundle(s, cid)
+    current = dest / "current"
+    old = os.readlink(current) if current.is_symlink() else None
+    if old == digest:
+        # A previous interrupted synchronization may have swapped the pointer but
+        # not restarted the panel. Compare its live leaf certificate to the disk.
+        try:
+            expected = ssl.PEM_cert_to_DER_cert((dest / digest / "fullchain.pem").read_text().split("-----END CERTIFICATE-----", 1)[0] + "-----END CERTIFICATE-----")
+            with socket.create_connection(("127.0.0.1", PANEL_PORT), timeout=5) as raw:
+                with ssl.create_default_context().wrap_socket(raw, server_hostname=s["panel"]) as sock:
+                    if sock.getpeercert(binary_form=True) == expected:
+                        return
+        except (OSError, ValueError):
+            pass
+    activate_cert(dest, digest)
+    try:
+        compose("restart", "xui")
+        wait_for("renewed TLS certificate", lambda: verify_origin(s), seconds=75)
+    except (Failure, OSError, KeyboardInterrupt):
+        if old:
+            activate_cert(dest, old)
+            compose("restart", "xui")
+        raise
+    note("3x-ui certificate synchronized.")
+
+def tls_pairs(s):
+    pairs = [(s["panel"], PANEL_PORT), (s["proxy"], INBOUND_PORT)]
+    for domain in s.get("domains", []):
+        require(domain.get("phase") == "complete", "Complete pending domain setup before enabling backend TLS.")
+        pairs.extend(domain_targets(domain))
+    return pairs
+
+def tls_snapshot_paths():
+    return ["xui/db", "npm/data/database.sqlite", "npm/data/nginx"] + [
+        name for name in ("npm/data/database.sqlite-wal", "npm/data/database.sqlite-shm")
+        if (ROOT / name).exists()]
+
+def recover_tls_transaction(s):
+    folder = ROOT / ".tls-migration"
+    if not folder.exists():
+        return
+    require(not folder.is_symlink() and folder.is_dir() and folder.stat().st_uid == os.geteuid()
+            and not folder.stat().st_mode & 0o077, "Unsafe TLS recovery directory.")
+    manifest = folder / "manifest.json"
+    if not manifest.exists():
+        # No mutations were allowed before the manifest was written.
+        compose("start")
+        shutil.rmtree(folder)
+        return
+    if (folder / "committed").exists():
+        shutil.rmtree(folder)
+        return
+    names = json.loads(manifest.read_text())
+    require(isinstance(names, list) and {"xui/db","npm/data/database.sqlite","npm/data/nginx"}.issubset(names)
+            and all(name in {"xui/db","npm/data/database.sqlite","npm/data/nginx","npm/data/database.sqlite-wal","npm/data/database.sqlite-shm"} for name in names),
+            "TLS recovery manifest is invalid.")
+    require(all((folder / name).exists() and not (folder / name).is_symlink() for name in names),
+            "TLS recovery snapshot is incomplete; no data was removed.")
+    compose("stop")
+    for name in {"xui/db","npm/data/database.sqlite","npm/data/nginx","npm/data/database.sqlite-wal","npm/data/database.sqlite-shm"}:
+        target = ROOT / name
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target)
+        else:
+            target.unlink(missing_ok=True)
+        if name in names:
+            source = folder / name
+            run("cp", "-a", "--", source, target)
+    s.pop("backend_tls", None)
+    s.pop("backend_cert_id", None)
+    save_state(s)
+    compose("start")
+    wait_for("restored origin", lambda: verify_origin(s), seconds=90)
+    shutil.rmtree(folder)
+
+def enable_backend_tls(s):
+    recover_tls_transaction(s)
+    if s.get("backend_tls"):
+        sync_backend_cert(s)
+        verify_origin(s)
+        tls_timer()
+        return
+    pairs = tls_pairs(s)
+    token = npm_auth(s)
+    cid = primary_cert(s, token)
+    dest, digest = certificate_bundle(s, cid)
+    hosts = npm_call("/nginx/proxy-hosts", token)
+    selected = []
+    for name, port in pairs:
+        matches = [r for r in hosts if name in r.get("domain_names", [])]
+        require(len(matches) == 1, f"Managed proxy host not uniquely identified: {name}")
+        row = matches[0]
+        require(row.get("domain_names") == [name] and row.get("forward_scheme") == "http" and
+                row.get("forward_host") == "xui" and row.get("forward_port") == port and
+                not row.get("advanced_config") and row.get("enabled") and not row.get("locations"),
+                f"Existing proxy configuration differs: {name}")
+        selected.append((row["id"], port))
+    folder = ROOT / ".tls-migration"
+    private_directory(folder)
+    compose("stop")
+    try:
+        names = tls_snapshot_paths()
+        for name in names:
+            source, target = ROOT / name, folder / name
+            require(source.exists() and not source.is_symlink(), "TLS migration snapshot source missing or unsafe.")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            run("cp", "-a", "--", source, target)
+        atomic_text(folder / "manifest.json", json.dumps(names))
+    finally:
+        compose("start")
+    try:
+        activate_cert(dest, digest)
+        call, csrf = xui_session(s)
+        prefix = "/panel/api"
+        rows = [r for r in call(prefix + "/inbounds/list") if r.get("port") == INBOUND_PORT]
+        require(len(rows) == 1, "Managed inbound must be unique.")
+        inbound = dict(rows[0])
+        validate_xui_inbound(s, inbound)
+        transport = xui_json_object(inbound["streamSettings"], "streamSettings")
+        require(transport.get("security") == "none", "Unexpected inbound security configuration.")
+        transport["security"] = "tls"
+        transport["tlsSettings"] = {"serverName": s["proxy"], "minVersion":"1.2",
+            "alpn":["http/1.1"], "certificates":[{"certificateFile": CERT_MOUNT+"/fullchain.pem",
+                                                "keyFile":CERT_MOUNT+"/privkey.pem"}]}
+        inbound["streamSettings"] = json.dumps(transport)
+        for key in ("settings", "sniffing"):
+            if not isinstance(inbound.get(key), str):
+                inbound[key] = json.dumps(inbound.get(key) or {})
+        call(prefix + f"/inbounds/update/{inbound['id']}", "POST", inbound, csrf)
+        call("/logout", "POST", {}, csrf)
+        compose("exec", "-T", "xui", "/app/x-ui", "cert", "-webCert", CERT_MOUNT+"/fullchain.pem",
+                "-webCertKey", CERT_MOUNT+"/privkey.pem", quiet=True)
+        compose("restart", "xui")
+        # These are admin-owned exact single-domain proxies; do not overwrite custom locations.
+        for host_id, port in selected:
+            npm_call(f"/nginx/proxy-hosts/{host_id}", token, "PUT",
+                     {"forward_scheme": "https", "advanced_config": upstream_tls_config(s, port)})
+        compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
+        s["backend_tls"] = True
+        s["backend_cert_id"] = cid
+        wait_for("end-to-end HTTPS and WebSocket", lambda: verify_origin(s), seconds=90)
+        # Verify the running panel itself presents a trusted certificate on its private port.
+        call, csrf = xui_session(s)
+        inbound = next(r for r in call(prefix + "/inbounds/list") if r.get("port") == INBOUND_PORT)
+        require(xui_json_object(inbound["streamSettings"], "streamSettings").get("security") == "tls",
+                "3x-ui inbound TLS is not enabled.")
+        call("/logout", "POST", {}, csrf)
+        save_state(s)
+        atomic_text(folder / "committed", "yes")
+    except (Failure, OSError, ValueError, KeyboardInterrupt, StopIteration) as exc:
+        recover_tls_transaction(s)
+        raise Failure("Backend TLS migration failed.", detail=str(exc) if isinstance(exc, Failure) else type(exc).__name__,
+                      recovery="Previous application configuration restored.") from None
+    shutil.rmtree(folder)
+    tls_timer()
 
 def setup_npm(s, cf_token):
     ensure_npm_hosts(s, cf_token, [(s["panel"], PANEL_PORT), (s["proxy"], INBOUND_PORT)])
@@ -1435,15 +1710,6 @@ Client URI: {uri}
                 summary += f'Additional client URI: {extra_uri}\n'
     atomic_text(ROOT / "credentials.txt", summary)
     atomic_text(ROOT / "client.txt", "\n".join(uris) + "\n")
-
-
-def status(s):
-    print(compose("ps", capture=True))
-    wait_for("origin HTTPS/WebSocket", lambda: verify_origin(s), seconds=45)
-    note("Origin TLS + HTTP panel + WebSocket upgrade verified.")
-    note(f"Credentials and client link: {ROOT}/credentials.txt (root-only).")
-    note(f"Panel: https://{s['panel']}{s['panel_path']}")
-    note("A real client session and off-server DNS reachability must also be tested.")
 
 
 def backup(s):
@@ -1538,7 +1804,7 @@ def add_domain(s):
     note(f"Updated panel links and client URIs: {ROOT}/credentials.txt")
 
 
-# ---- Host security, staged/verified from a second SSH connection ----
+# ---- Host security, staged and automatically verified locally ----
 SECURITY_DIR = ROOT / "security"
 PENDING = SECURITY_DIR / "pending.json"
 CONFIRMED = SECURITY_DIR / "confirmed.json"
@@ -1576,42 +1842,6 @@ def ssh_effective(user, connection):
         key, _, value = line.partition(" ")
         parsed.setdefault(key, []).append(value)
     return parsed
-
-
-def public_key_setup(user, effective):
-    """Never generate a private key server-side; optionally append an explicit public key."""
-    account = pwd.getpwnam(user)
-    home = Path(account.pw_dir)
-    directory = home / ".ssh"
-    keys = directory / "authorized_keys"
-    standard = any(p in " ".join(effective.get("authorizedkeysfile", [])).split()
-                   for p in (".ssh/authorized_keys", "%h/.ssh/authorized_keys", str(keys)))
-    if not standard:
-        note("Non-standard AuthorizedKeysFile; manage keys manually. Password auth will be preserved.")
-        return False
-    if keys.exists() and not keys.is_symlink() and keys.stat().st_size:
-        return yes(f"Use existing authorized key(s) for {user} and disable SSH password login globally (verified by a second SSH connection)?")
-    note("No standard authorized_keys found. Paste YOUR PUBLIC key (not a private key); leave blank to preserve password login.")
-    key = prompt_input("SSH public key (ssh-ed25519 / ssh-rsa / ecdsa-sha2-*): ").strip()
-    if not key:
-        return False
-    require(re.fullmatch(r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/=]+(?: [^\r\n]*)?", key),
-            "Public key format is invalid.")
-    with tempfile.NamedTemporaryFile(mode="w", prefix="sm-key-", delete=True) as f:
-        f.write(key + "\n")
-        f.flush()
-        run("ssh-keygen", "-lf", f.name, quiet=True)
-    require(not directory.is_symlink() and not keys.is_symlink(), "Refusing to edit a symlinked authorized_keys.")
-    directory.mkdir(mode=0o700, exist_ok=True)
-    os.chown(directory, account.pw_uid, account.pw_gid)
-    directory.chmod(0o700)
-    original = keys.read_text() if keys.exists() else ""
-    if key not in original.splitlines():
-        atomic_text(keys, original.rstrip("\n") + ("\n" if original else "") + key + "\n")
-    os.chown(keys, account.pw_uid, account.pw_gid)
-    keys.chmod(0o600)
-    note("Public key added. This explicitly provided key is retained even if security settings roll back.")
-    return yes("Disable SSH password login globally and verify your new key in a second SSH session?")
 
 
 def docker_bridge():
@@ -1763,6 +1993,15 @@ def rollback_security(nonce):
         note("Security settings rolled back to the prior SSH/UFW configuration. Explicitly added public keys retained.")
 
 
+def mark_security_confirmed(d, verification):
+    if not d.get("previous_confirmed"):
+        write_docker_unit()
+    atomic_text(CONFIRMED, json.dumps({"ssh_ports": d["ports"], "key_only": d["key_only"],
+        "verification": verification, "confirmed_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}))
+    PENDING.unlink()
+    ok("systemctl", "stop", d["unit"] + ".timer")
+
+
 def confirm_security(nonce):
     with security_lock():
         d = pending_security(nonce)
@@ -1782,14 +2021,8 @@ def confirm_security(nonce):
             require(effective.get("passwordauthentication") == ["no"] and
                     effective.get("kbdinteractiveauthentication") == ["no"] and
                     effective.get("pubkeyauthentication") == ["yes"], "Key-only SSH policy is not effective.")
-        if not d.get("previous_confirmed"):
-            write_docker_unit()
-        atomic_text(CONFIRMED, json.dumps({"ssh_ports": d["ports"], "key_only": d["key_only"],
-                                         "confirmed_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}))
-        PENDING.unlink()
-        # The timer can safely fire after PENDING is removed; it has nothing to roll back.
-        ok("systemctl", "stop", d["unit"] + ".timer")
-        note("Security confirmation accepted. Rollback timer cancelled; firewall persistence enabled.")
+        mark_security_confirmed(d, "external")
+        note("Previous security transaction confirmed.")
 
 
 def configure_ufw_ingress(ports, active):
@@ -1803,13 +2036,10 @@ def configure_ufw_ingress(ports, active):
     run("ufw", "--force", "enable")
 
 
-def secure_host(s, approved=False, interactive_keys=True):
+def secure_host(s, approved=False, interactive_keys=False):
     require(s["phase"] == "complete", "Complete application provisioning before securing the host.")
     previous = CONFIRMED.exists()
-    if previous and json.loads(CONFIRMED.read_text()).get("key_only"):
-        note("Key-only SSH security already confirmed. Existing settings remain unchanged.")
-        return
-    require(not PENDING.exists(), "A security transaction is pending. Wait for automatic rollback or confirm from a second SSH session.")
+    require(not PENDING.exists(), "A previous security transaction is pending; wait for its automatic rollback.")
     connection = ssh_connection()
     user = os.environ.get("SUDO_USER") or pwd.getpwuid(os.getuid()).pw_name
     require(re.fullmatch(r"[a-zA-Z0-9_.-]+", user) is not None, "Unsupported SSH account name.")
@@ -1826,7 +2056,6 @@ def secure_host(s, approved=False, interactive_keys=True):
     require(not ok("systemctl", "is-active", "--quiet", "firewalld.service") and
             not ok("systemctl", "is-active", "--quiet", "nftables.service"),
             "Other host firewall manager is active; refusing to combine it with UFW automatically.")
-    # Refuse unknown Docker backend or pre-existing chain before changing either firewall.
     docker_bridge()
     ipt("-S", "DOCKER-USER", capture=True)
     if previous:
@@ -1836,23 +2065,15 @@ def secure_host(s, approved=False, interactive_keys=True):
     effective = ssh_effective(user, connection)
     ports = sorted(set([int(connection[3])] + [int(p) for p in effective.get("port", [])]))
     require(all(0 < p <= 65535 for p in ports), "Invalid SSH ports.")
-    plan = f"SSH ports {ports}; TCP 80/443; local NPM via SSH tunnel; automatic 8-minute rollback."
-    log("Security plan: " + plan)
-    if not approved:
-        note("Security plan: " + plan)
-        if previous:
-            note("The existing firewall remains unchanged; upgrade SSH to key-only authentication.")
-    if not approved:
-        require(yes("Apply host firewall and SSH hardening with timed rollback?"), "Security setup skipped.")
-    key_only = public_key_setup(user, effective) if interactive_keys else False
-    if retained_ssh and "passwordauthentication no" in SSH_DROPIN.read_text().splitlines():
-        # Never weaken a key-only policy retained by an earlier cleanup.
-        key_only = True
-    if previous and not key_only:
-        note("Key-only upgrade skipped. Existing confirmed security configuration retained.")
+    key_only = (effective.get("passwordauthentication") == ["no"] and
+                effective.get("kbdinteractiveauthentication") == ["no"] and
+                effective.get("pubkeyauthentication") == ["yes"])
+    if previous:
+        with stage(1, 1, "Checking existing host security"):
+            local_security_probe(connection, ports, s)
+        note("Existing SSH/firewall policy is working locally; login settings unchanged.")
         return
-    if not key_only:
-        log("SSH password login retained to protect existing access.")
+    log("Preserving existing SSH authentication and forwarding settings.")
     # Install UFW before snapshot (Ubuntu package defaults to inactive). Never reset existing active rules.
     if not shutil.which("ufw"):
         run("apt-get", "update")
@@ -1895,27 +2116,17 @@ def secure_host(s, approved=False, interactive_keys=True):
                     docker_firewall_apply()
                 else:
                     docker_firewall_apply(allow_existing=True)
-                config = {"pubkeyauthentication": "yes", "permitemptypasswords": "no",
-                          "maxauthtries": "4", "logingracetime": "30",
-                          "x11forwarding": "no", "allowagentforwarding": "no",
-                          "allowtcpforwarding": "local"}
-                if key_only:
-                    config.update({"passwordauthentication": "no", "kbdinteractiveauthentication": "no",
-                                   "permitrootlogin": "prohibit-password"})
-                atomic_text(SSH_DROPIN, "# ServerMaker managed SSH policy\n" +
-                            "".join(f"{key} {value}\n" for key, value in config.items()), 0o644)
+                # Never alter existing authentication, root login, forwarding, or listener
+                # settings automatically. Only add a non-authentication hardening rule.
+                if not retained_ssh:
+                    atomic_text(SSH_DROPIN, "# ServerMaker managed SSH policy\nx11forwarding no\n", 0o644)
                 run("/usr/sbin/sshd", "-t", quiet=True)
-                effective = ssh_effective(user, connection)
-                for key, value in config.items():
-                    actual = effective.get(key, [])
-                    # OpenSSH's effective printout may canonicalize prohibit-password.
-                    allowed = {value, "without-password"} if key == "permitrootlogin" else {value}
-                    require(len(actual) == 1 and actual[0] in allowed,
-                            f"SSH effective setting {key} differs; another config takes precedence.")
+                after = ssh_effective(user, connection)
+                require(all(after.get(k) == v for k, v in effective.items() if k != "x11forwarding"),
+                        "SSH effective configuration unexpectedly changed.")
                 run("systemctl", "reload", "ssh.service")
-                verify_origin(s)
-                d["stage"] = "awaiting-confirmation"
-                atomic_text(PENDING, json.dumps(d))
+                local_security_probe(connection, ports, s)
+                mark_security_confirmed(d, "local")
             except (Failure, OSError, KeyboardInterrupt) as exc:
                 log(f"Security change stopped: {exc if isinstance(exc, Failure) else type(exc).__name__}")
                 # Leave locked scope before rollback acquires the same lock.
@@ -1927,28 +2138,41 @@ def secure_host(s, approved=False, interactive_keys=True):
             reason = getattr(failure, "detail", None) or (str(failure) if isinstance(failure, Failure) else type(failure).__name__)
             raise Failure("SSH/firewall security could not be applied.", detail=reason,
                           recovery="Previous SSH and firewall settings restored; applications unaffected.")
-    print("\n" + style("  Verify a second SSH connection (8 minutes)", "bold"))
-    print("  Keep this terminal open. In a separate terminal run:")
-    method = "-o PreferredAuthentications=publickey -o PasswordAuthentication=no " if key_only else ""
-    print(f"    ssh {method}-p {connection[3]} {user}@{s['public_ip']}", flush=True)
-    print("  Then in the NEW ssh session run:")
-    if user == "root":
-        print(f"    /usr/local/sbin/servermaker --confirm-security {nonce}", flush=True)
-    else:
-        print(f'    sudo env SSH_CONNECTION="$SSH_CONNECTION" /usr/local/sbin/servermaker --confirm-security {nonce}', flush=True)
-    print("  If connection fails, wait for automatic rollback.", flush=True)
-    deadline = time.monotonic() + 480
-    try:
-        while PENDING.exists() and time.monotonic() < deadline:
-            time.sleep(2)
-    except KeyboardInterrupt:
-        rollback_security(nonce)
-        raise
+    note("SSH handshake and firewall verified locally. Existing authentication retained.")
+
+def local_security_probe(connection, ports, s):
+    run("/usr/sbin/sshd", "-t", quiet=True)
+    require(ok("systemctl", "is-active", "--quiet", "ssh.service"), "SSH service is not active.")
+    firewall = run("ufw", "status", capture=True)
+    require("Status: active" in firewall, "UFW is not active.")
+    for port in set(ports + [80, 443]):
+        # Accept the explicit rule only before any earlier deny/reject in that
+        # address family; conservative on custom rules, rather than risk lockout.
+        for family in (["v4", "v6"] if ":" in connection[2] else ["v4"]):
+            relevant = [line for line in firewall.splitlines()
+                        if ("(v6)" in line) == (family == "v6")]
+            allow = next((i for i, line in enumerate(relevant)
+                          if re.match(rf"^\s*{port}/tcp(?:\s+\(v6\))?\s+ALLOW(?: IN)?\s+Anywhere", line)), None)
+            require(allow is not None, f"Expected UFW allow rule for TCP {port} ({family}) is missing.")
+            require(not any(re.search(r"\s(?:DENY|REJECT)(?: IN)?\s", line) for line in relevant[:allow]),
+                    "An earlier UFW deny/reject rule may block access; rolling back.")
+    # Probe current local interface without a password, private key or second user terminal.
+    keys = run("ssh-keyscan", "-T", "5", "-p", connection[3], connection[2], capture=True, timeout=20)
+    require(any(re.search(r"\s(?:ssh-|ecdsa-)[^ ]+\s+[A-Za-z0-9+/=]+", line)
+                for line in keys.splitlines() if not line.startswith("#")), "Local SSH handshake failed.")
+    docker_firewall_apply(allow_existing=True)
+    verify_origin(s)
+
+def security_label():
     if PENDING.exists():
-        rollback_security(nonce)
-    require(CONFIRMED.exists() and json.loads(CONFIRMED.read_text()).get("key_only") == key_only,
-            "No new SSH login was verified; security settings rolled back.")
-    note("SSH hardening and UFW/Docker firewall verified by a second SSH connection.")
+        return "Pending rollback"
+    if CONFIRMED.exists():
+        try:
+            return ("Locally verified" if json.loads(CONFIRMED.read_text()).get("verification") == "local"
+                    else "Externally confirmed")
+        except (ValueError, OSError):
+            pass
+    return "Not verified"
 
 
 def check_launcher_paths():
@@ -2000,7 +2224,13 @@ def choose(options, prompt="Select an option", default=None):
     print()
     allowed = {str(n) for n, _ in options}
     while True:
-        answer = ask(prompt, default)
+        answer = ask(prompt, default).translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+        if answer.lower() == "c":
+            if sys.stdout.isatty():
+                print("\033[2J\033[H", end="")
+            for number, label in options:
+                print(f"  {style(str(number).rjust(2), 'blue')}  {label}")
+            continue
         if answer in allowed:
             return answer
         print(style("  Invalid option. Try again.", "yellow"))
@@ -2030,6 +2260,82 @@ def create_dns_records(s, domain, token, zone_id):
         log(f"DNS created: {record['name']}")
 
 
+CITY_CODES = {"london":"lon", "frankfurt":"fra", "frankfurt am main":"fra", "amsterdam":"ams", "paris":"par",
+              "helsinki":"hel", "stockholm":"sto", "berlin":"ber", "dubai":"dxb",
+              "istanbul":"ist", "singapore":"sin", "new york":"nyc", "los angeles":"lax",
+              "tehran":"thr", "warsaw":"waw", "nuremberg":"nue", "munich":"muc"}
+
+def geographic_name(country, city, identity):
+    country = country.lower()
+    require(re.fullmatch(r"[a-z]{2}", country), "Unknown location country.")
+    country = "uk" if country == "gb" else country
+    city = unicodedata.normalize("NFKD", city).encode("ascii", "ignore").decode().lower().strip()
+    code = CITY_CODES.get(city) or re.sub(r"[^a-z0-9]", "", city)[:8]
+    require(bool(code), "Unknown location city.")
+    return f"{country}-{code}-{hashlib.sha256(identity.encode()).hexdigest()[:6]}"
+
+def configure_hostname(s):
+    if s.get("hostname") == socket.gethostname():
+        return
+    ip = str(ipaddress.IPv4Address(s["public_ip"]))
+    reports = []
+    for endpoint, key in ((f"https://ipwho.is/{ip}", "country_code"),
+                          (f"https://ipinfo.io/{ip}/json", "country"),
+                          (f"https://ipapi.co/{ip}/json/", "country_code")):
+        try:
+            report = request(endpoint, timeout=7)
+            country, city = report.get(key), report.get("city")
+            if (isinstance(country, str) and re.fullmatch(r"[a-zA-Z]{2}", country)
+                    and isinstance(city, str) and 0 < len(city.strip()) <= 80
+                    and report.get("success", True) is not False and not report.get("error")):
+                city = "".join(ch for ch in city if ch.isprintable()).strip()
+                if city:
+                    reports.append((country.upper(), city))
+        except (Failure, OSError, ValueError):
+            pass
+    if not reports:
+        note("IP location unavailable; hostname left unchanged.")
+        return
+    identity = Path("/etc/machine-id").read_text().strip() + ":" + ip
+    # Prefer agreement of two independent providers. One usable report is an
+    # estimate; conflicting reports with no majority are not used.
+    names = [geographic_name(c, city, identity) for c, city in reports]
+    best = max(set(names), key=names.count)
+    if len(names) > 1 and names.count(best) <= len(names)//2:
+        note("IP location providers disagree; hostname left unchanged.")
+        return
+    country, city = reports[names.index(best)]
+    name = geographic_name(country, city, identity)
+    hosts = Path("/etc/hosts")
+    require(hosts.is_file() and not hosts.is_symlink(), "Unsafe /etc/hosts file.")
+    before = hosts.read_text()
+    old = socket.gethostname()
+    # The old name remains a local alias; never overwrite existing host entries.
+    lines = before.splitlines()
+    for i, line in enumerate(lines):
+        data, sep, comment = line.partition("#")
+        parts = data.split()
+        if parts and parts[0] == "127.0.1.1":
+            lines[i] = "127.0.1.1 " + " ".join(dict.fromkeys([name, old] + parts[1:])) + (" #" + comment if sep else "")
+            break
+    else:
+        lines.append(f"127.0.1.1 {name} {old}")
+    cloud = Path("/etc/cloud/cloud.cfg.d")
+    cfg = cloud / "99-sermake-hostname.cfg"
+    require(not cfg.is_symlink() and (not cfg.exists() or cfg.read_text() == "preserve_hostname: true\n"), "Hostname cloud-init configuration conflicts.")
+    atomic_text(hosts, "\n".join(lines)+"\n", hosts.stat().st_mode & 0o777)
+    try:
+        run("hostnamectl", "set-hostname", name)
+        if cloud.is_dir():
+            atomic_text(cfg, "preserve_hostname: true\n", 0o644)
+    except (Failure, OSError):
+        atomic_text(hosts, before, hosts.stat().st_mode & 0o777)
+        run("hostnamectl", "set-hostname", old)
+        raise
+    s["hostname"], s["location"] = name, f"{city}, {country} (IP estimate)"
+    save_state(s)
+    note(f"Hostname: {name}")
+
 def provision(release, public_ip=None):
     require(not PENDING.exists(), "A security transaction is pending. Wait for confirmation or rollback.")
     if STATE.exists():
@@ -2037,10 +2343,24 @@ def provision(release, public_ip=None):
         configure_runtime(s)
         register_secrets(s)
         require(not s.get("cleanup_started"), "Cleanup was interrupted. Finish cleanup from the management menu.")
+        if (ROOT / ".tls-migration").exists():
+            recover_tls_transaction(s)
         if s["phase"] == "complete":
             install_local_command()
             install_alias(s)
+            with stage(1, 2, "Configuring secure panel and inbound TLS"):
+                enable_backend_tls(s)
+            with stage(2, 2, "Detecting server location and name"):
+                try:
+                    configure_hostname(s)
+                except (Failure, OSError, ValueError) as exc:
+                    log("Hostname unchanged: " + type(exc).__name__)
             write_results(s)
+            if not CONFIRMED.exists():
+                try:
+                    secure_host(s, approved=True, interactive_keys=False)
+                except Failure as exc:
+                    show_failure(exc)
             note("Existing installation updated; applications and credentials preserved.")
             return True
         banner("Resume installation")
@@ -2068,7 +2388,7 @@ def provision(release, public_ip=None):
         print(f"  Cloudflare        {'Proxied client / Full (strict)' if s['proxied'] else 'DNS-only'}")
         print(f"  Private ports     Panel {PANEL_PORT} / NPM {NPM_PORT} / Inbound {INBOUND_PORT}")
         print(f"  Fail2ban          {'Enabled' if s['ssh_guard'] else 'Skipped'}")
-        print("  SSH / Firewall    Preserve SSH ports, verify second connection, automatic rollback")
+        print("  SSH / Firewall    Preserve SSH ports, automatic local checks and rollback")
         print("  Certificates      Let's Encrypt DNS-01 / automatic renewal")
         require(yes("Start installation?"), "Installation cancelled before creating state.")
         ROOT.mkdir(mode=0o700)
@@ -2085,8 +2405,9 @@ def provision(release, public_ip=None):
     with stage(4, 8, "Configuring Nginx Proxy Manager and certificates"):
         if s["phase"] in ("inbound-configured", "proxy-configured"):
             setup_npm(s, token)
-    with stage(5, 8, "Verifying HTTPS and WebSocket"):
+    with stage(5, 8, "Enabling and checking end-to-end TLS"):
         wait_for("HTTPS and WebSocket origin", lambda: verify_origin(s), seconds=120)
+        enable_backend_tls(s)
     with stage(6, 8, "Configuring Cloudflare SSL and DNS"):
         cloudflare_ssl_apply(s, zone_id, ssl_plan)
         create_dns_records(s, s, token, zone_id)
@@ -2094,24 +2415,26 @@ def provision(release, public_ip=None):
         optional_ssh_guard(s)
     with stage(8, 8, "Saving configuration and shell alias"):
         install_alias(s)
+        try:
+            configure_hostname(s)
+        except (Failure, OSError, ValueError) as exc:
+            log("Hostname unchanged: " + type(exc).__name__)
         write_results(s)
         s["phase"] = "complete"
         save_state(s)
     print(style("  ✓ Application installed", "green"))
-    print("\n" + style("  SSH & firewall verification", "bold"))
+    print("\n" + style("  Host security", "bold"))
     try:
-        # Keep the second-SSH instructions visible; suppress routine package output only.
-        if s.get("mode") == "simple":
-            secure_host(s, approved=True, interactive_keys=False)
-        else:
-            secure_host(s)
+        secure_host(s, approved=True, interactive_keys=False)
     except Failure as exc:
         show_failure(exc)
     print("\n" + style("  Installation summary", "bold"))
     print("  " + style("✓", "green") + " Applications / HTTPS / DNS: ready")
+    print("  " + style("✓", "green") + " Panel & inbound TLS: verified")
+    print(f"  Hostname: {socket.gethostname()}")
     security_verified = CONFIRMED.exists()
     print("  " + style("✓" if security_verified else "!", "green" if security_verified else "yellow")
-          + (" SSH / firewall: verified" if security_verified else " SSH / firewall: not verified — retry from menu"))
+          + (" SSH / firewall: " + security_label() if security_verified else " SSH / firewall: not verified — retry from menu"))
     guard = s.get("ssh_guard_status", "not verified")
     print("  " + style("✓" if guard == "active" else "!", "green" if guard == "active" else "yellow")
           + f" Fail2ban: {guard}")
@@ -2126,48 +2449,153 @@ def list_domains(s):
         print(f"  {d.get('phase', '?'):12} {d.get('panel') or '-'}  |  {d.get('proxy') or '-'}")
 
 
+def section(title):
+    print("\n  " + style("╭─ " + title + " " + "─" * max(2, 43-len(title)), "blue"))
+
+def field(label, value):
+    print("  " + style("│", "blue") + f"  {label:<15} {value}")
+
+def end_section():
+    print("  " + style("╰" + "─" * 46, "blue"))
+
 def details(s, target):
     require(s["phase"] == "complete", "Complete installation first.")
+    banner("3x-ui access" if target == "xui" else "Nginx Proxy Manager access")
     if target == "xui":
-        print(f"  Panel URL       https://{s['panel']}{s['panel_path']}")
-        print(f"  Username        {s['panel_user']}")
-        print(f"  Password        {s['panel_password']}")
-        print("\n  Initial client URLs (one for each completed client domain):")
-        print("  " + client_uri(s))
+        section("PANEL")
+        field("URL", f"https://{s['panel']}{s['panel_path']}")
+        field("Username", s["panel_user"])
+        field("Password", s["panel_password"])
+        field("TLS", "End-to-end" if s.get("backend_tls") else "At reverse proxy")
         for d in s.get("domains", []):
-            if d.get("phase") == "complete":
-                if d.get("panel"):
-                    print(f"  Panel alias     https://{d['panel']}{s['panel_path']}")
-                if d.get("proxy"):
-                    print("  " + client_uri(s, d["proxy"]))
+            if d.get("phase") == "complete" and d.get("panel"):
+                field("Panel alias", f"https://{d['panel']}{s['panel_path']}")
+        end_section()
+        section("CLIENT CONNECTIONS")
+        nodes = [s["proxy"]] + [d["proxy"] for d in s.get("domains", [])
+                                 if d.get("phase") == "complete" and d.get("proxy")]
+        field("Transport", "VLESS / WebSocket / TLS")
+        field("Certificate", "Verified by client (no insecure mode)")
+        for node in nodes:
+            field("Hostname", node)
+            print("  " + style("│  Import link", "dim"))
+            print("  " + client_uri(s, node))
+        end_section()
     else:
-        print("  NPM admin       http://127.0.0.1:8181/")
-        print(f"  Email           {s['email']}")
-        print(f"  Password        {s['npm_password']}")
+        section("ADMIN ACCOUNT")
+        field("Local URL", "http://127.0.0.1:8181/")
+        field("Email", s["email"])
+        field("Password", s["npm_password"])
+        end_section()
+        section("PRIVATE SSH TUNNEL")
         user = os.environ.get("SUDO_USER") or "root"
         conn = os.environ.get("SSH_CONNECTION", "").split()
         port = conn[3] if len(conn) == 4 and conn[3].isdigit() else "22"
-        print(f"  From your computer: ssh -N -L 8181:127.0.0.1:{NPM_PORT} -p {port} {user}@{s['public_ip']}")
-    print("\n  Private credentials. Do not share screenshots or terminal logs.")
+        print(f"  ssh -N -L 8181:127.0.0.1:{NPM_PORT} -p {port} {user}@{s['public_ip']}")
+        end_section()
+    print("\n  " + style("Private credentials — do not share.", "yellow"))
 
+def usage_bar(used, total):
+    percent = min(100, max(0, round(100 * used / max(total, 1))))
+    filled = percent * 14 // 100
+    return style("━" * filled, "yellow" if percent >= 85 else "green") + style("─" * (14-filled), "dim") + f" {percent:3}%"
+
+def container_states(raw):
+    try:
+        values = json.loads(raw)
+        if isinstance(values, dict):
+            values = [values]
+    except ValueError:
+        values = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    return {r.get("Service"): r for r in values if isinstance(r, dict)}
 
 def host_status(s):
+    banner("Server overview")
     mem = Path("/proc/meminfo").read_text()
     m = {a: int(b) for a, b in re.findall(r"^(MemTotal|MemAvailable):\s+(\d+)", mem, re.M)}
     disk = shutil.disk_usage("/")
-    print(f"  CPU cores     {os.cpu_count()}")
-    print(f"  RAM           {(m.get('MemTotal', 0)-m.get('MemAvailable', 0))/1024**2:.1f} / {m.get('MemTotal', 0)/1024**2:.1f} GiB")
-    print(f"  Disk          {disk.used/1024**3:.1f} / {disk.total/1024**3:.1f} GiB")
-    print(f"  Public IPv4   {s['public_ip']}")
-    print(f"  Phase         {s['phase']}")
-    print(f"  Host security {'PENDING' if PENDING.exists() else 'Confirmed' if CONFIRMED.exists() else 'Not verified'}")
-    print(f"  Fail2ban      {s.get('ssh_guard_status', 'Not verified')}")
+    used, total = m.get("MemTotal", 0)-m.get("MemAvailable", 0), m.get("MemTotal", 0)
+    section("SYSTEM")
+    field("Hostname", socket.gethostname())
+    field("Location", s.get("location", "Not detected"))
+    field("Public IPv4", s["public_ip"])
+    field("CPU", f"{os.cpu_count()} cores")
+    field("Memory", f"{usage_bar(used,total)}  {used/1024**2:.1f}/{total/1024**2:.1f} GiB")
+    field("Disk", f"{usage_bar(disk.used,disk.total)}  {disk.used/1024**3:.1f}/{disk.total/1024**3:.1f} GiB")
+    end_section()
+    section("SERVICES & SECURITY")
+    rows = {}
     if COMPOSE.exists() and shutil.which("docker"):
-        print(compose("ps", capture=True))
+        try:
+            rows = container_states(compose("ps", "--all", "--format", "json", capture=True))
+        except (Failure, ValueError):
+            pass
+    for svc, label in (("xui", "3x-ui"), ("npm", "Nginx Proxy")):
+        row = rows.get(svc, {})
+        running = row.get("State") == "running" and row.get("Health") != "unhealthy"
+        field(label, style("● Running" if running else "● " + str(row.get("State") or "Unknown").title(), "green" if running else "yellow"))
+    field("UFW / SSH", security_label())
+    field("Fail2ban", "Active" if ok("systemctl", "is-active", "--quiet", "fail2ban") else "Inactive / unknown")
+    field("Backend TLS", "Enabled" if s.get("backend_tls") else "Reverse proxy only")
     if s["phase"] == "complete":
-        wait_for("origin HTTPS/WebSocket", lambda: verify_origin(s), seconds=45)
-        print(style("  HTTPS and WebSocket origin: OK", "green"))
-        note("External DNS reachability and real client traffic require an off-server test.")
+        try:
+            verify_origin(s)
+            field("HTTPS / WS", style("● Verified locally", "green"))
+        except Failure:
+            field("HTTPS / WS", style("● Check failed", "yellow"))
+    else:
+        field("Setup", s["phase"])
+    end_section()
+    print("  " + style("External SSH authentication and client traffic are not tested here.", "dim"))
+
+def managed_backups():
+    dest = ROOT / "backups"
+    if not dest.exists():
+        return []
+    require(not dest.is_symlink() and dest.is_dir() and dest.stat().st_uid == os.geteuid(),
+            "Backup directory is not safe.")
+    return sorted([path for path in dest.iterdir()
+                   if re.fullmatch(r"servermaker-\d{8}T\d{6}Z\.tar\.gz", path.name)
+                   and not path.is_symlink() and path.is_file()
+                   and path.stat().st_uid == os.geteuid()], reverse=True)
+
+def backup_menu(s):
+    while True:
+        banner("Backup manager")
+        files = managed_backups()
+        section("SAVED BACKUPS")
+        if not files:
+            field("Archives", "None")
+        for i, path in enumerate(files, 1):
+            field(f"{i:02d}", f"{path.name}  ·  {path.stat().st_size/1024**2:.2f} MiB")
+        end_section()
+        options = [("1", "Create backup (brief downtime)")]
+        if files:
+            options += [("2", "Delete a backup"), ("3", "Delete all listed backups")]
+        options += [("0", "Back")]
+        choice = choose(options)
+        if choice == "0":
+            return
+        require(not PENDING.exists(), "Wait for security rollback.")
+        if choice == "1":
+            with stage(1, 1, "Creating a consistent backup"):
+                backup(s)
+            note("Backup saved.")
+        elif choice == "2":
+            selected = choose([(str(i), path.name) for i, path in enumerate(files, 1)] + [("0", "Back")], "Choose backup")
+            if selected != "0":
+                path = files[int(selected)-1]
+                if yes(f"Delete {path.name}?"):
+                    require(path in managed_backups(), "Backup changed; refresh the list.")
+                    path.unlink()
+                    note("Backup deleted.")
+        elif choice == "3" and yes(f"Permanently delete all {len(files)} listed backups?"):
+            current = managed_backups()
+            require(all(path in current for path in files), "Backup list changed.")
+            for path in files:
+                path.unlink()
+            note("Backups deleted.")
+        prompt_input("\n  Press Enter to continue...")
 
 
 def xui_menu(s):
@@ -2378,6 +2806,8 @@ def cleanup(s, reset=False, confirmed=False):
                 except (Failure, OSError, ValueError):
                     note(f"Could not preserve a usable Cloudflare credential for {zone}.", important=True)
     with stage(2, 4, "Removing managed containers"):
+        if CERT_TIMER.exists() or CERT_SERVICE.exists():
+            stop_tls_timer()
         if COMPOSE.exists():
             compose("down")
     with stage(3, 4, "Removing managed Docker ingress configuration"):
@@ -2427,16 +2857,6 @@ def cleanup(s, reset=False, confirmed=False):
     return True
 
 
-def factory_reset():
-    print(style("  FACTORY OS RESET", "red"))
-    print("  A real factory reset means reinstalling Ubuntu from your VPS provider's control panel.")
-    print("  It cannot safely be performed from the running operating system.")
-    print("  1. Export your backups and SSH public key to a different machine.")
-    print("  2. Open your provider's VPS console and select Reinstall / Rebuild OS.")
-    print("  3. Choose Ubuntu LTS and verify the new SSH access before installing SERMAKE.")
-    print("  No files or disks have been changed by this option.")
-
-
 def update_program():
     require(not PENDING.exists(), "Wait for security confirmation or rollback before updating.")
     if not yes("Download and execute the latest SERMAKE code from the public GitHub main branch?"):
@@ -2477,30 +2897,28 @@ def menu(release, public_ip=None):
         banner(f"{socket.gethostname()}  |  " + ("Installed" if s and s["phase"] == "complete" else "Setup required"))
         if s:
             print(f"  IPv4: {s['public_ip']}     Phase: {s['phase']}     Security: " +
-                  ("Pending" if PENDING.exists() else "Verified" if CONFIRMED.exists() else "Not verified"))
+                  security_label())
             print()
         if not s:
-            options = [("1", "Install server"), ("9", "Update SERMAKE"), ("13", "Factory OS reset guide"), ("0", "Exit")]
+            options = [("1", "Install server"), ("9", "Update SERMAKE"), ("0", "Exit")]
         elif s.get("cleanup_started"):
             options = [("11", "Resume clean uninstall"), ("12", "Resume managed reset"), ("0", "Exit")]
         elif s["phase"] != "complete":
             options = [("1", "Resume installation"), ("8", "View server status"),
                        ("9", "Update SERMAKE"), ("11", "Clean uninstall"), ("12", "Reset managed setup"),
-                       ("13", "Factory OS reset guide"), ("0", "Exit")]
+                       ("0", "Exit")]
         else:
             options = [("1", "Server status & health"), ("2", "View 3x-ui details"), ("3", "View NPM details"),
                        ("4", "3x-ui terminal management"), ("5", "Manage domains"),
                        ("6", "SSH & firewall security"), ("7", "Create / list backups"),
                        ("8", "Reinstall / repair services"), ("9", "Update SERMAKE"),
                        ("10", "View latest diagnostic log"), ("11", "Clean uninstall"),
-                       ("12", "Reset managed setup"), ("13", "Factory OS reset guide"), ("0", "Exit")]
+                       ("12", "Reset managed setup"), ("0", "Exit")]
         choice = choose(options)
         if choice == "0":
             return
         try:
-            if choice == "13":
-                factory_reset()
-            elif choice == "9":
+            if choice == "9":
                 if update_program():
                     return
             elif choice in {"11", "12"}:
@@ -2533,13 +2951,8 @@ def menu(release, public_ip=None):
                         optional_ssh_guard(s)
                 secure_host(s)
             elif choice == "7":
-                for path in sorted((ROOT / "backups").glob("*.tar.gz")):
-                    print(f"  {path.name}  ({path.stat().st_size/1024**2:.1f} MiB)")
-                if choose([("1", "Create backup (brief downtime)"), ("0", "Back")]) == "1":
-                    require(not PENDING.exists(), "Wait for security confirmation or rollback.")
-                    with stage(1, 1, "Creating a consistent backup"):
-                        backup(s)
-                    note(f"Saved in {ROOT / 'backups'}")
+                backup_menu(s)
+                continue
             elif choice == "8":
                 repair(s)
             elif choice == "10":
@@ -2550,7 +2963,9 @@ def menu(release, public_ip=None):
                     print("\n".join(recent.read_text(errors="replace").splitlines()[-80:]))
                 else:
                     note("No diagnostic logs found.")
-        except (Failure, OSError, ValueError, KeyboardInterrupt) as exc:
+        except KeyboardInterrupt:
+            print("\n  Cancelled.")
+        except (Failure, OSError, ValueError) as exc:
             show_failure(exc)
         prompt_input("\n  Press Enter to return to the menu...")
 
@@ -2568,15 +2983,16 @@ def main():
     modes.add_argument("--add-domain", action="store_true", help="add additional panel and/or client domain")
     modes.add_argument("--list-domains", action="store_true", help="list primary and additional managed domains")
     modes.add_argument("--security", action="store_true", help="harden SSH and firewall with verified rollback")
-    modes.add_argument("--confirm-security", metavar="TOKEN", help="confirm security from a NEW SSH session")
+    modes.add_argument("--confirm-security", metavar="TOKEN", help=argparse.SUPPRESS)
     modes.add_argument("--rollback-security", metavar="TOKEN", help=argparse.SUPPRESS)
     modes.add_argument("--docker-firewall", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--sync-tls", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--public-ip", metavar="IP", help="explicit override only if IPv4 autodetection cannot work")
     args = parser.parse_args()
     if args.self_test:
         self_test()
         return
-    if os.geteuid() != 0 and not (args.check or args.confirm_security or args.rollback_security or args.docker_firewall):
+    if os.geteuid() != 0 and not (args.check or args.confirm_security or args.rollback_security or args.docker_firewall or args.sync_tls):
         # Preserve the SSH connection metadata, not arbitrary caller environment variables.
         os.execvp("sudo", ["sudo", "env", "SSH_CONNECTION=" + os.environ.get("SSH_CONNECTION", ""),
                           sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
@@ -2592,6 +3008,21 @@ def main():
         with security_lock():
             docker_firewall_apply(allow_existing=True)
         return
+    if args.sync_tls:
+        if not STATE.exists():
+            return
+        start_log()
+        try:
+            with main_lock():
+                s = read_state()
+                configure_runtime(s)
+                register_secrets(s)
+                if not PENDING.exists() and not (ROOT / ".tls-migration").exists():
+                    sync_backend_cert(s)
+        except Failure as exc:
+            if "Another SERMAKE process" not in str(exc):
+                raise
+        return
     release = check_os(require_resources=not (args.reset or args.uninstall))
     if args.check:
         if STATE.exists():
@@ -2603,7 +3034,7 @@ def main():
             note("Host preflight passed. No changes were made.")
         return
     start_log()
-    with main_lock(takeover=args.reset or args.uninstall or args.security):
+    with main_lock(takeover=args.reset or args.uninstall or args.security or args.install):
         if args.reset or args.uninstall:
             if args.reset:
                 # The shell convenience must survive reset and any interrupted installation.

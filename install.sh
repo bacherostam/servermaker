@@ -5,7 +5,7 @@ umask 077
 
 main() {
     local base="https://raw.githubusercontent.com/bacherostam/servermaker/main"
-    local release="2.0.4"
+    local release="2.1.0"
     tmp="$(mktemp -d)"
     trap 'rm -rf -- "${tmp:-}"' EXIT
     local -a root=()

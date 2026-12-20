@@ -34,11 +34,11 @@ Add `--check` after the closing parenthesis for the read-only Python preflight (
 | Cloudflare API token | Reuse saved token, otherwise hidden input | Reuse saved token, otherwise hidden input |
 | Client orange cloud | Enabled | Select proxy or DNS-only |
 | Fail2ban | Enabled if not already present | Configurable |
-| SSH authentication | Retains existing auth to avoid lockout | Optional key-only login with verification |
+| SSH authentication | Retains existing auth to avoid lockout | Retains existing auth to avoid lockout |
 | Local ports | 2053 / 81 / 10000 | Custom panel, NPM admin and WS inbound ports |
 | Starter transport | VLESS + WebSocket + TLS | VLESS + WebSocket + TLS |
 
-Simple mode makes the routine decisions automatically. It still asks for one overall installation confirmation, a separate confirmation if changing zone-wide SSL mode, and a real second SSH session to confirm the firewall/SSH changes. The latter is mandatory for preventing accidental lockout. Additional protocols can be managed inside 3x-ui, but SERMAKE's managed reverse proxy and client URI automation use VLESS/WS/TLS.
+Simple mode makes the routine decisions automatically. It still asks for one overall installation confirmation, a separate confirmation if changing zone-wide SSL mode, and automatic local SSH/firewall checks with an independent rollback timer. No second terminal is requested; existing login methods are preserved. Additional protocols can be managed inside 3x-ui, but SERMAKE's managed reverse proxy and client URI automation use VLESS/WS/TLS.
 
 Routine install output is hidden behind one animated stage-based terminal progress row, with elapsed time and a spinner during long operations. The row is updated in place rather than printing heartbeat lines. Failures show the stage, a short sanitized reason and any recovery action; full diagnostic output is retained only in a root-only log under `/var/log/sermake/`. Private API responses and sensitive arguments are not printed as logs. Fail2ban readiness is retried for up to 60 seconds; persistent failure is logged and marked separately, rather than aborting an otherwise successful proxy installation.
 
@@ -57,7 +57,7 @@ NPM admin   -> 127.0.0.1:81   (SSH tunnel)
 ```
 
 - Pinned images: `ghcr.io/mhsanaei/3x-ui:3.12.0` and `jc21/nginx-proxy-manager:2.17.1`.
-- TLS is terminated by NPM; the backends communicate through the private Docker Compose network. The inbound is not published to a host port.
+- TLS is terminated and re-encrypted by NPM; the 3x-ui panel and managed Xray WebSocket inbound use the same validated Let's Encrypt certificate on the private Docker network. NPM validates the upstream certificate and sends SNI. The inbound is not published to a host port.
 - The panel's username, password, URL base path, initial client UUID and WS path are randomized. A 3x-ui host rule advertises the public TLS endpoint at port 443.
 - NPM requests a SAN Let's Encrypt certificate for the two hostnames via Cloudflare DNS-01 and manages renewal. It creates two HTTPS proxy hosts and enables WebSocket upgrade and HTTP-to-HTTPS redirects.
 - No default NPM administrator password is used; initial setup uses the NPM API. Local 3x-ui API operations use session cookies + CSRF and do not leave a durable API token.
@@ -77,7 +77,7 @@ The permanent command is:
 sermake
 ```
 
-The management menu provides server health/resource status, private 3x-ui and NPM credentials, the Docker-aware 3x-ui management submenu (including the upstream native `x-ui` menu when available), additional domains, SSH/firewall hardening, backups, reinstall/repair, SERMAKE self-update, recent diagnostics, clean uninstall, managed reset, and factory OS reset guidance.
+The management menu provides server health/resource status, private 3x-ui and NPM credentials, the Docker-aware 3x-ui management submenu (including the upstream native `x-ui` menu when available), additional domains, SSH/firewall hardening, backups, reinstall/repair, SERMAKE self-update, recent diagnostics, clean uninstall, managed reset, and backup deletion.
 
 The legacy `servermaker` command and existing direct flags remain available.
 
@@ -88,7 +88,6 @@ The legacy `servermaker` command and existing direct flags remain available.
 - **Clean uninstall:** requires typing `UNINSTALL`. Stops and removes only the verified managed Compose stack and its private data; removes its dedicated Docker ingress unit/rules and marked Bash alias; removes the launcher. Automatically deletes recorded DNS records by ID, only if still identical to what SERMAKE created, using saved credentials without further prompts. Older/adopted DNS records remain untouched. Removes the local Cloudflare credential store. Existing backup archives and security snapshots are moved into root-only `/var/backups/sermake/`.
 - **Reset managed setup:** requires typing `RESET SERVERMAKER`. Performs the application cleanup, automatically deletes unchanged owned DNS records, preserves the launcher, Bash c alias and local Cloudflare credentials for future installation, and exits without launching a new installation wizard. Repeating reset on an already clean server succeeds without requiring a state file. If the state is missing but nonempty data or project-labeled Docker resources still remain, it reports those residual resources rather than blindly deleting data whose ownership is unknown.
 - **Direct reset/uninstall:** the explicit command-line action is the confirmation, so no additional input is requested. Run `sermake --reset` or `sermake --uninstall`. For an old installed version, use the public bootstrap with the same flag, e.g. `bash <(curl -fsSL https://raw.githubusercontent.com/bacherostam/servermaker/main/install.sh) --reset`. If a DNS credential is missing, revoked or lacks authority, local cleanup still completes and any unremoved DNS record IDs are archived with a warning. If another SERMAKE session holds the installation lock, an explicit reset/uninstall/security retry identifies the actual kernel lock owner, verifies that it is SERMAKE, and closes it at a safe interactive prompt (including a suspended legacy prompt). It waits up to 90 seconds for active work to reach a safe boundary. It never unlinks the lock file, kills an unrelated process, interrupts a child package manager/Docker operation, or overrides a pending SSH rollback transaction.
-- **Factory OS reset:** explains how to reinstall Ubuntu through the VPS provider. It does not wipe the running filesystem or call a provider API. A true OS reset must be performed out of band.
 - **Safety boundary:** Clean uninstall and managed reset intentionally retain SSH access, SSH hardening, UFW policy/rules, Fail2ban, Docker packages and shared images, and unrelated projects or files. Automatically reverting a whole-host firewall or deleting packages on a live VPS can lock out the operator or damage other applications. Zone-wide Cloudflare SSL mode is not automatically reverted. A pending SSH transaction blocks destructive operations.
 
 Read the root-only credentials file (do not paste it into public logs):
@@ -129,16 +128,21 @@ The initial installer starts this stage **after** application provisioning is su
 sudo env SSH_CONNECTION="$SSH_CONNECTION" servermaker --security
 ```
 
-1. The installer reads your live SSH connection and current sshd configuration. It retains all detected SSH ports. The existing session stays open.
-2. It offers to use an existing authorized public key or to append your own public key. If you leave the key blank, password authentication is preserved. Generate your key **on your own computer**, not the server. An explicitly added public key is retained after a rollback.
-3. Before touching UFW or SSH configuration, the script snapshots UFW settings, verifies Docker's firewall backend and arms an independent systemd **eight-minute automatic rollback timer**. It then applies the required firewall rules, a Docker-specific rule, and a managed OpenSSH drop-in. It checks sshd syntax and the effective policy before reload; it also checks the HTTPS/WebSocket origin.
-4. Keep this terminal open. From a separate terminal, establish a **new** SSH session through the existing port, using the key when key-only was selected. If using a non-default identity, select it explicitly with `ssh -i PATH_TO_PRIVATE_KEY -o IdentitiesOnly=yes`.
-5. In that new connection, run the exact confirmation command printed in the first terminal. The token is unique to this transaction; a confirmation from the original connection is rejected. When running as root, the displayed direct command does not need sudo. On success a systemd Docker firewall persistence unit is enabled and the rollback timer is cancelled.
-6. If the second login fails, do **not** close the original session or reboot during the trial. Wait for the timer to restore the prior SSH/UFW configuration and remove only ServerMaker's Docker rules. A failed trial intentionally does not uninstall the application or remove explicitly added SSH public keys. Verify SSH again.
+1. SERMAKE reads the live SSH connection, effective sshd configuration, and port(s). It preserves all existing authentication and root-login settings, does not create keys, and retains SSH forwarding settings.
+2. Before touching UFW or SSH, it snapshots configuration and arms an independent eight-minute systemd rollback timer.
+3. It applies UFW and isolated Docker ingress rules, disables X11 forwarding for a new managed policy, verifies sshd syntax and effective settings, reloads sshd, probes the active SSH protocol from the server with ssh-keyscan, checks UFW rules and verifies the local HTTPS/WebSocket origin.
+4. It automatically finalizes the transaction on successful local checks. If any check fails, it restores the prior policy. If the process is interrupted or loses its session, the independent timer can restore the settings. No additional terminal or manual token is required.
+5. The status shows locally verified, not remote authentication confirmed. Local SSH handshakes cannot prove provider firewall reachability or external authentication. Existing password login is deliberately not disabled automatically.
 
-If the initial trial preserved password login, use the SSH & firewall security menu later to switch to key-only; the direct `--security` command repeats the Simple-mode defaults when Simple mode was selected; the existing confirmed firewall is retained. The timer is a transient systemd timer; do not reboot while it is pending. In an emergency, use the provider's recovery console, inspect the root-only `/opt/servermaker/security/pending.json` and run `/usr/local/sbin/servermaker --rollback-security TOKEN_FROM_PENDING`. If rollback reports a problem, inspect the snapshot under `/opt/servermaker/security/` from the provider console. The external provider firewall is managed separately and is not changed by this script.
+Run this on a fresh VPS or review unrelated service ports first. Active UFW defaults are preserved; unknown conflicts are rejected. The VPS provider firewall is managed separately. For a legacy pending transaction, wait for the eight-minute rollback; use the provider console if needed.
 
-The installer does NOT automatically allow unrelated existing application ports when turning on UFW. Review other VPS services before confirming. This tool is primarily designed for fresh VPS instances. A real second SSH session is required even if running from a provider console; launch the security step from SSH. With an existing active UFW firewall, its default policy is preserved intentionally.
+### Location naming and certificate lifecycle
+
+SERMAKE estimates the VPS location using public-IP geolocation providers, preferring agreement. It sets a stable hostname like `uk-lon-a1b2c3`, with a short machine/IP-derived suffix rather than assuming a globally coordinated sequence. When providers conflict or fail, the old name is retained. The location is an estimate, not guaranteed physical datacenter location.
+
+The public bootstrap migrates a completed installation to backend TLS without recreating clients. A short maintenance window is required. The managed databases and proxy settings are snapshotted before the change, and restored if TLS verification fails. An interrupted migration is recovered on the next bootstrap. The primary NPM certificate is copied to the private 3x-ui certificate directory; a root-owned systemd timer checks for renewed certificates hourly and restarts 3x-ui only when the certificate changes. Additional domains retain their own frontend certificates and use the validated primary backend SNI.
+
+The backup manager lists managed archives and can create, delete one, or delete all listed archives. Its deletion actions do not touch unrelated files or archived backups from previous cleanups.
 
 ## Maintenance
 
