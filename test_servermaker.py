@@ -368,11 +368,11 @@ class SermakeTests(unittest.TestCase):
         sm.REDACTIONS.clear()
 
     def test_simple_mode_asks_only_essential_fields(self):
-        with patch.object(sm, "ask", side_effect=["example.com", "panel.example.com", "node.example.com", "admin@example.com"]) as ask, \
+        with patch.object(sm, "ask", side_effect=["example.com", "panel.example.com", "node.example.com"]) as ask, \
              patch.object(sm, "detect_public_ipv4", return_value="8.8.8.8"), \
              patch.object(sm, "yes") as yes:
             s = sm.new_state(mode="simple")
-            self.assertEqual(ask.call_count, 4)
+            self.assertEqual(ask.call_count, 3)
             yes.assert_not_called()
             self.assertTrue(s["proxied"] and s["ssh_guard"])
             self.assertEqual(s["public_ip"], "8.8.8.8")
@@ -381,7 +381,7 @@ class SermakeTests(unittest.TestCase):
 
     def test_advanced_ports_drive_compose_and_local_npm(self):
         with patch.object(sm, "ask", side_effect=["example.com", "panel.example.com", "node.example.com",
-                                                  "admin@example.com", "n", "8443", "8180", "12000"]), \
+                                                  "n", "8443", "8180", "12000"]), \
              patch.object(sm, "detect_public_ipv4", return_value="8.8.8.8"), \
              patch.object(sm, "yes", return_value=False):
             s = sm.new_state(mode="advanced")
@@ -581,6 +581,84 @@ class SermakeTests(unittest.TestCase):
             sm.local_security_probe(conn,[22],s)
             self.assertTrue(any(x[0]=="ssh-keyscan" for x in calls))
             self.assertFalse(any(x[0]=="ssh" for x in calls))
+
+    def test_cloudflare_template_link_never_contains_credentials(self):
+        from urllib.parse import urlsplit, parse_qs
+        url = sm.cf_token_url("example.com")
+        parts = urlsplit(url)
+        self.assertEqual(parts.scheme, "https")
+        self.assertEqual(parts.netloc, "dash.cloudflare.com")
+        self.assertEqual(parts.path, "/profile/api-tokens")
+        params = parse_qs(parts.query)
+        permissions = json.loads(params["permissionGroupKeys"][0])
+        self.assertEqual({(p["key"], p["type"]) for p in permissions},
+                         {("zone","read"), ("dns","edit"), ("zone_settings","edit")})
+        self.assertNotIn("api_tokens", params["permissionGroupKeys"][0])
+        self.assertIn("example.com", params["name"][0])
+        settings = parse_qs(urlsplit(sm.cf_token_url("example.com", settings_only=True)).query)
+        self.assertEqual(json.loads(settings["permissionGroupKeys"][0]), [{"key":"zone_settings","type":"edit"}])
+
+    def test_email_resolved_without_prompt(self):
+        s = state()
+        s["email"] = None
+        with patch.object(sm,"cf",return_value={"email":"owner@example.com"}) as cf, patch.object(sm,"ask") as ask:
+            sm.resolve_admin_email(s,"test-token")
+            cf.assert_called_once_with("test-token","/user")
+            ask.assert_not_called()
+        self.assertEqual(s["email"],"owner@example.com")
+
+    def test_email_fallback_and_existing_email_preserved(self):
+        s = state()
+        with patch.object(sm,"cf",side_effect=sm.Failure("HTTP 403")) as cf, patch.object(sm,"ask",return_value="manual@example.com") as ask:
+            sm.resolve_admin_email(s,"test-token")
+            cf.assert_not_called()
+            ask.assert_not_called()
+            s["email"] = None
+            sm.resolve_admin_email(s,"test-token")
+            ask.assert_called_once()
+            self.assertEqual(s["email"],"manual@example.com")
+
+    def test_npm_502_checks_committed_host_before_repeating_put(self):
+        s = state()
+        target = {"forward_scheme":"https","advanced_config":sm.upstream_tls_config(s,sm.PANEL_PORT)}
+        calls = []
+        def npm(path, token=None, method="GET", data=None, timeout=30):
+            calls.append((path,method))
+            if path == "/":
+                return {"status":"OK"}
+            if method == "PUT":
+                raise sm.Failure("HTTP 502", http_status=502)
+            return target if any(m == "PUT" for _,m in calls) else {"forward_scheme":"http","advanced_config":""}
+        with patch.object(sm,"npm_call",side_effect=npm), patch.object(sm.time,"sleep"):
+            sm.update_npm_tls(s,1,sm.PANEL_PORT,"test-token")
+        self.assertEqual(sum(m=="PUT" for _,m in calls),1)
+
+    def test_npm_502_retries_if_host_unmodified(self):
+        s = state()
+        puts=[]
+        def npm(path, token=None, method="GET", data=None, timeout=30):
+            if path == "/":
+                return {"status":"OK"}
+            if method == "PUT":
+                puts.append(data)
+                if len(puts)==1:
+                    raise sm.Failure("HTTP 502", http_status=502)
+                return data
+            return {"forward_scheme":"http","advanced_config":""}
+        with patch.object(sm,"npm_call",side_effect=npm), patch.object(sm.time,"sleep"):
+            sm.update_npm_tls(s,1,sm.PANEL_PORT,"test-token")
+        self.assertEqual(len(puts),2)
+
+    def test_diagnostics_distinguish_rate_limit_from_proxy_gateway(self):
+        rate = "urn:ietf:params:acme:error:rateLimited: too many certificates already issued"
+        with patch.object(sm,"compose",return_value=rate), patch.object(sm,"npm_diag_files",return_value=[]):
+            marker=(sm.time.time(),{})
+            reason=sm.npm_diag("certificate",marker,sm.Failure("HTTP 429",http_status=429))
+            self.assertIn("Let's Encrypt rate limit",reason)
+        with patch.object(sm,"compose",return_value=""), patch.object(sm,"npm_diag_files",return_value=[]):
+            reason=sm.npm_diag("proxy",marker,sm.Failure("HTTP 502",http_status=502))
+            self.assertIn("local HTTP API gateway",reason)
+            self.assertNotIn("rate limit",reason)
 
 
 class CredentialResetTests(unittest.TestCase):

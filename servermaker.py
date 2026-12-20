@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ServerMaker — fresh Ubuntu host provisioning. Standard library only."""
 import argparse
+import base64
 import datetime
 import contextlib
 import stat
@@ -39,7 +40,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -64,10 +65,11 @@ os.umask(0o077)
 
 
 class Failure(Exception):
-    def __init__(self, message, *, detail=None, recovery=None):
+    def __init__(self, message, *, detail=None, recovery=None, http_status=None):
         super().__init__(message)
         self.detail = detail
         self.recovery = recovery
+        self.http_status = http_status
         self.step = None
 
 
@@ -359,6 +361,8 @@ def redact(value):
             value = value.replace(secret, "[redacted]")
     value = re.sub(r"(?i)(authorization|password|api[_ -]?token|secret|dns_cloudflare_api_token)(\s*[:=]\s*|\s+)[^\r\n]+", r"\1\2[redacted]", value)
     value = re.sub(r"(?i)(?:vless|trojan|vmess)://[^\s]+", "[redacted URI]", value)
+    value = re.sub(r"\bcf[ua]t_[A-Za-z0-9_-]+\b", "[redacted token]", value)
+    value = re.sub(r"(?i)Bearer\s+[A-Za-z0-9_.-]+", "Bearer [redacted]", value)
     return "".join(ch for ch in value if ch in "\n\t" or (ord(ch) >= 32 and ord(ch) != 127))
 
 
@@ -573,7 +577,24 @@ def request(url, method="GET", data=None, token=None, headers=None, opener=None,
         with op.open(req, timeout=timeout) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as ex:
-        raise Failure(f"{method} {urllib.parse.urlsplit(url).path}: HTTP {ex.code}") from None
+        detail = None
+        # Do not publish arbitrary remote HTML or credential-bearing API responses.
+        try:
+            if "json" in ex.headers.get("Content-Type", "").lower():
+                data = json.loads(ex.read(65536))
+                if isinstance(data, dict):
+                    error = data.get("error")
+                    message = error.get("message") if isinstance(error, dict) else error
+                    if not message:
+                        message = data.get("message")
+                    if not message and isinstance(data.get("errors"), list):
+                        message = next((e.get("message") for e in data["errors"] if isinstance(e, dict) and e.get("message")), None)
+                    if isinstance(message, str):
+                        detail = redact(message).replace("\n", " ")[:200]
+        except (ValueError, OSError, AttributeError):
+            pass
+        raise Failure(f"{method} {urllib.parse.urlsplit(url).path}: HTTP {ex.code}",
+                      detail=detail, http_status=ex.code) from None
     except (OSError, ValueError, urllib.error.URLError) as ex:
         raise Failure(f"{method} {urllib.parse.urlsplit(url).path}: {type(ex).__name__}") from None
 
@@ -673,8 +694,8 @@ def new_state(public_ip=None, mode="advanced"):
     require(panel != proxy and panel.endswith("." + zone) and proxy.endswith("." + zone),
             "Use two distinct subdomains within the specified zone.")
     ip = detect_public_ipv4(public_ip)
-    email = ask("NPM administrator / Let's Encrypt email")
-    require(re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email), "Invalid email.")
+    # Resolve the administrative email after authenticating with Cloudflare.
+    email = None
     proxied = True if mode == "simple" else yes("Enable Cloudflare orange-cloud proxy for the client hostname?")
     ssh_guard = True if mode == "simple" else ask("Install an SSH Fail2ban jail if not already installed? (y/n)", "y").lower() in {"y", "yes"}
     ports = {}
@@ -825,6 +846,70 @@ def legacy_npm_tokens():
     return tokens
 
 
+def cf_token_url(zone, *, settings_only=False):
+    """Official template link, not an OAuth consent flow; scope must be reviewed."""
+    zone = fqdn(zone)
+    permissions = ([{"key": "zone_settings", "type": "edit"}] if settings_only else
+                   [{"key": "zone", "type": "read"}, {"key": "dns", "type": "edit"},
+                    {"key": "zone_settings", "type": "edit"}])
+    data = {"permissionGroupKeys": json.dumps(permissions, separators=(",", ":")),
+            "accountId": "*", "zoneId": "all", "name": f"SERMAKE {zone}" + (" settings" if settings_only else "")}
+    return "https://dash.cloudflare.com/profile/api-tokens?" + urllib.parse.urlencode(data, quote_via=urllib.parse.quote)
+
+def copy_public_link(url):
+    # OSC 52 writes the terminal's local clipboard over SSH on compatible terminals.
+    # This link is public and contains neither the resulting token nor credentials.
+    if live_terminal():
+        sys.stdout.write("\x1b]52;c;" + base64.b64encode(url.encode()).decode("ascii") + "\x07")
+        sys.stdout.flush()
+        return True
+    return False
+
+def display_cf_token_link(zone, *, settings_only=False):
+    url = cf_token_url(zone, settings_only=settings_only)
+    if not shutil.which("qrencode") and live_terminal():
+        try:
+            with stage(1, 1, "Preparing local QR generator"):
+                run("apt-get", "update", timeout=120)
+                run("apt-get", "install", "-y", "--no-install-recommends", "qrencode", timeout=120)
+        except Failure:
+            log("QR generator unavailable; link remains usable.")
+    print("\n  " + style("╭─ Connect Cloudflare ───────────────────╮", "blue"))
+    print("  Open the official Cloudflare token setup page.")
+    print(f"  IMPORTANT: select ONLY the zone {zone} before creating the token.")
+    if not settings_only:
+        print("  Optional: add User > User Details > Read to detect your email.")
+    if copy_public_link(url):
+        print("  Clipboard copy requested (requires terminal OSC 52 support).")
+    print("  " + url)
+    if shutil.which("qrencode") and live_terminal():
+        try:
+            qr = run("qrencode", "-t", "ANSIUTF8", "-l", "L", "-m", "2", url, capture=True, quiet=True, timeout=10)
+            print(qr, end="" if qr.endswith("\n") else "\n")
+        except Failure:
+            log("QR rendering unavailable.")
+    print("  Create the scoped token in Cloudflare, then paste it here.")
+    print("  " + style("╰───────────────────────────────────────╯", "blue"))
+
+def resolve_admin_email(s, token):
+    if s.get("email"):
+        return
+    try:
+        user = cf(token, "/user")
+        email = user.get("email") if isinstance(user, dict) else None
+        if isinstance(email, str) and re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) and all(ch.isprintable() for ch in email):
+            s["email"] = email
+            note(f"Cloudflare account email detected: {email}")
+            return
+    except Failure:
+        log("Cloudflare User Details permission unavailable; use manual email input.")
+    while True:
+        email = ask("NPM administrator / Let's Encrypt email")
+        if re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+            s["email"] = email
+            return
+        print(style("  Enter a valid email address.", "yellow"))
+
 def dns_token_for(zone, *, allow_prompt=True, expected_zone_id=None):
     """Reuse a verified cached or legacy Certbot token; never prompt on cleanup."""
     zone = fqdn(zone)
@@ -843,13 +928,24 @@ def dns_token_for(zone, *, allow_prompt=True, expected_zone_id=None):
         return token, zone_id
     if not allow_prompt:
         return None, None
-    token = prompt_secret(f"Cloudflare API token for {zone} (Zone Read, DNS Edit, Zone Settings Read/Edit): ").strip()
-    require(bool(re.fullmatch(r"[A-Za-z0-9_-]+", token)), "Invalid Cloudflare token format.")
-    REDACTIONS.add(token)
-    zone_id = resolve_cloudflare_zone(token, zone)
-    cf(token, f"/zones/{zone_id}/dns_records?per_page=1")
-    remember_token(zone, "dns", token)
-    return token, zone_id
+    display_cf_token_link(zone)
+    while True:
+        token = prompt_secret(f"Waiting for Cloudflare token for {zone} (paste, Enter; Ctrl+C cancels): ").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+            print(style("  Invalid token format. Try again.", "yellow"))
+            continue
+        REDACTIONS.add(token)
+        try:
+            zone_id = resolve_cloudflare_zone(token, zone)
+            require(expected_zone_id is None or zone_id == expected_zone_id, "Cloudflare zone ID changed.")
+            cf(token, f"/zones/{zone_id}/dns_records?per_page=1")
+        except Failure as exc:
+            print(style("  Token not accepted: ", "yellow") + redact(str(exc)))
+            print("  Check scope, zone, token expiration and try again.")
+            continue
+        remember_token(zone, "dns", token)
+        note("Cloudflare connected.")
+        return token, zone_id
 
 
 def forget_tokens():
@@ -886,6 +982,7 @@ def cloudflare_ssl_plan(s, dns_token, zone_id):
                 pass
         if setting is None:
             note("DNS token could not read SSL settings. A separate scoped Zone Settings Read/Edit token can be used.")
+            display_cf_token_link(s["zone"], settings_only=True)
             token = prompt_secret("Cloudflare settings token (Zone Settings Read/Edit): ").strip()
             REDACTIONS.add(token)
             require(bool(re.fullmatch(r"[A-Za-z0-9_-]+", token)),
@@ -1324,12 +1421,107 @@ def npm_call(path, token=None, method="GET", data=None, timeout=30):
     return request(NPM + path, method, data, token=token, timeout=timeout)
 
 
+def npm_ready():
+    info = npm_call("/")
+    require(info.get("status") == "OK", "NPM API is still starting.")
+    return info
+
+def npm_diag_files(kind):
+    folder = ROOT / "npm/data/logs"
+    if not folder.is_dir() or folder.is_symlink():
+        return []
+    rgx = r"letsencrypt\.log(?:\.\d+)?" if kind == "certificate" else r"(?:proxy-host-\d+|default-host|fallback|default)_error\.log"
+    try:
+        return [p for p in folder.iterdir() if re.fullmatch(rgx, p.name) and not p.is_symlink() and p.is_file()]
+    except OSError:
+        return []
+
+def npm_diag_start(kind):
+    offsets = {}
+    for p in npm_diag_files(kind):
+        try:
+            info = p.stat()
+            offsets[p] = (info.st_ino, info.st_size)
+        except OSError:
+            pass
+    return time.time(), offsets
+
+def npm_diag(kind, mark, exc):
+    started, offsets = mark
+    parts = []
+    try:
+        stamp = datetime.datetime.fromtimestamp(started, datetime.timezone.utc).isoformat()
+        parts.append(compose("logs", "--no-color", "--since", stamp, "--tail", "100", "npm", capture=True, quiet=True))
+    except Failure:
+        pass
+    for p in npm_diag_files(kind):
+        try:
+            fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as f:
+                info = os.fstat(f.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_mtime < started - 1:
+                    continue
+                prev = offsets.get(p)
+                start = prev[1] if prev and prev[0] == info.st_ino and prev[1] <= info.st_size else 0
+                f.seek(max(start, info.st_size - 32768))
+                parts.append(f.read(32768).decode("utf-8", "replace"))
+        except OSError:
+            continue
+    detail = getattr(exc, "detail", None)
+    if detail:
+        parts.append(detail)
+    body = "\n".join(parts)
+    lines = [redact(line.strip())[:400] for line in body.splitlines() if
+             re.search(r"(?i)rate.?limit|too many|retry.after|challenge failed|error|failed|refused|\[emerg\]|upstream timed out|permission denied|no such file|unauthorized|502 bad gateway|certificate verify", line)]
+    if lines:
+        log("NPM diagnostic (recent, filtered):\n" + "\n".join(lines[-15:]))
+    if kind == "certificate":
+        rate = next((line for line in reversed(lines) if re.search(r"(?i)too many (?:certificates|failed authorizations|new orders|requests)|urn:ietf:params:acme:error:rateLimited|rate.?limit", line)), None)
+        if rate:
+            return "Let's Encrypt rate limit: " + rate[:160]
+    # Prefer nginx configuration errors over generic connection failure lines.
+    precise = next((line for line in reversed(lines) if re.search(r"(?i)\[emerg\]|certificate verify|permission denied|no such file|challenge failed|unauthorized|error determining zone", line)), None)
+    if precise:
+        return precise[:200]
+    if detail:
+        return redact(detail)[:200]
+    if getattr(exc, "http_status", None) in (502, 503, 504) or re.search(r"HTTP (502|503|504)", str(exc)):
+        recent = next((line for line in reversed(lines) if re.search(r"(?i)connect\(\) failed|connection refused|upstream timed out|prematurely closed|bad gateway", line)), None)
+        if recent:
+            return recent[:200]
+        return "NPM's local HTTP API gateway could not reach its backend; exact cause not in recent logs."
+    return (lines[-1][:200] if lines else str(exc))
+
+def update_npm_tls(s, host_id, port, token):
+    path = f"/nginx/proxy-hosts/{host_id}"
+    target = {"forward_scheme": "https", "advanced_config": upstream_tls_config(s, port)}
+    for attempt in range(3):
+        wait_for("NPM API readiness", npm_ready, seconds=90)
+        row = npm_call(path, token)
+        if all(row.get(k) == v for k, v in target.items()):
+            return
+        require(row.get("forward_scheme") == "http" and not row.get("advanced_config"),
+                f"NPM host {host_id} changed during TLS migration; refusing overwrite.")
+        try:
+            npm_call(path, token, "PUT", target)
+            return
+        except Failure as exc:
+            # nginx may reload/restart while the PUT is in flight. Inspect the
+            # persisted host before repeating an idempotent update, never reissue SSL.
+            transient = exc.http_status in (502,503,504) or bool(re.search(r"HTTP (502|503|504)|URLError|TimeoutError", str(exc)))
+            if not transient:
+                raise
+            if attempt == 2:
+                wait_for("NPM API readiness", npm_ready, seconds=45)
+                current = npm_call(path, token)
+                if all(current.get(k) == v for k, v in target.items()):
+                    return
+                raise
+            log(f"NPM proxy host {host_id}: transient gateway error; checking persisted config before retry.")
+            time.sleep(3)
+
 def ensure_npm_hosts(s, cf_token, pairs):
-    def health():
-        h = npm_call("/")
-        require(h.get("status") == "OK", "NPM is starting.")
-        return h
-    h = wait_for("NPM web/API", health)
+    h = wait_for("NPM web/API", npm_ready)
     if not h.get("setup"):
         note("Creating the NPM administrator through the first-run API.")
         npm_call("/users", method="POST", data={
@@ -1341,6 +1533,7 @@ def ensure_npm_hosts(s, cf_token, pairs):
                  data={"identity": s["email"], "secret": s["npm_password"]})
     token = r.get("token")
     require(token, "NPM login failed; check managed credentials.")
+    REDACTIONS.add(token)
     hosts = [name for name, port in pairs]
     existing = npm_call("/nginx/certificates", token)
     certs = [x for x in existing if set(x.get("domain_names", [])) == set(hosts) and
@@ -1348,14 +1541,23 @@ def ensure_npm_hosts(s, cf_token, pairs):
     require(len(certs) <= 1, "Multiple matching NPM certificates; inspect manually.")
     if certs:
         cert = certs[0]
+        log("Reusing existing Let's Encrypt certificate; no new ACME request.")
     else:
         note("Requesting Let's Encrypt certificate via Cloudflare DNS-01 (up to 15 minutes).")
-        cert = npm_call("/nginx/certificates", token, "POST", {
-            "provider": "letsencrypt", "domain_names": hosts,
-            "meta": {"dns_challenge": True, "dns_provider": "cloudflare",
-                     "dns_provider_credentials": "dns_cloudflare_api_token = " + cf_token,
-                     "propagation_seconds": 60},
-        }, timeout=920)
+        marker = npm_diag_start("certificate")
+        try:
+            cert = npm_call("/nginx/certificates", token, "POST", {
+                "provider": "letsencrypt", "domain_names": hosts,
+                "meta": {"dns_challenge": True, "dns_provider": "cloudflare",
+                         "dns_provider_credentials": "dns_cloudflare_api_token = " + cf_token,
+                         "propagation_seconds": 60},
+            }, timeout=920)
+        except Failure as exc:
+            reason = npm_diag("certificate", marker, exc)
+            # A dropped API response may leave an issued certificate. Avoid
+            # automatic retries of ACME certificate creation.
+            raise Failure("Certificate request failed.", detail=reason,
+                          recovery="Do not reset or reissue repeatedly. Resume after checking the cause; an existing matching certificate will be reused.") from None
     cert_id = cert.get("id")
     require(isinstance(cert_id, int) and cert_id > 0, "Certificate request returned no certificate ID.")
     for name, port in pairs:
@@ -1582,7 +1784,10 @@ def enable_backend_tls(s):
         atomic_text(folder / "manifest.json", json.dumps(names))
     finally:
         compose("start")
+    marker = npm_diag_start("proxy")
     try:
+        wait_for("NPM API after maintenance restart", npm_ready, seconds=120)
+        token = npm_auth(s)
         activate_cert(dest, digest)
         call, csrf = xui_session(s)
         prefix = "/panel/api"
@@ -1607,8 +1812,7 @@ def enable_backend_tls(s):
         compose("restart", "xui")
         # These are admin-owned exact single-domain proxies; do not overwrite custom locations.
         for host_id, port in selected:
-            npm_call(f"/nginx/proxy-hosts/{host_id}", token, "PUT",
-                     {"forward_scheme": "https", "advanced_config": upstream_tls_config(s, port)})
+            update_npm_tls(s, host_id, port, token)
         compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
         s["backend_tls"] = True
         s["backend_cert_id"] = cid
@@ -1622,9 +1826,15 @@ def enable_backend_tls(s):
         save_state(s)
         atomic_text(folder / "committed", "yes")
     except (Failure, OSError, ValueError, KeyboardInterrupt, StopIteration) as exc:
-        recover_tls_transaction(s)
-        raise Failure("Backend TLS migration failed.", detail=str(exc) if isinstance(exc, Failure) else type(exc).__name__,
-                      recovery="Previous application configuration restored.") from None
+        reason = npm_diag("proxy", marker, exc) if isinstance(exc, Failure) else type(exc).__name__
+        try:
+            recover_tls_transaction(s)
+        except (Failure, OSError) as rollback:
+            log("TLS recovery error: " + str(rollback))
+            raise Failure("Backend TLS migration and recovery failed.", detail=reason,
+                          recovery="Snapshot retained in /opt/servermaker/.tls-migration; rerun the installer to recover.") from None
+        raise Failure("Backend TLS migration failed.", detail=reason,
+                      recovery="Previous application configuration and existing certificate restored; resume without resetting.") from None
     shutil.rmtree(folder)
     tls_timer()
 
@@ -2378,6 +2588,7 @@ def provision(release, public_ip=None):
         check_ports()
     check_launcher_paths()
     token, zone_id = dns_token_for(s["zone"])
+    resolve_admin_email(s, token)
     dns_plan(s, token, zone_id)
     ssl_plan = cloudflare_ssl_plan(s, token, zone_id)
     if not STATE.exists():

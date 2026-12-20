@@ -31,7 +31,7 @@ Add `--check` after the closing parenthesis for the read-only Python preflight (
 | Panel and client hostnames | Defaults: panel/node under zone; editable | Editable |
 | Public IPv4 | Automatically discovered | Automatic; explicit `--public-ip` override available |
 | Administrator / ACME email | Required | Required |
-| Cloudflare API token | Reuse saved token, otherwise hidden input | Reuse saved token, otherwise hidden input |
+| Cloudflare API token | Reuse saved token, otherwise browser template / QR and hidden token paste | Reuse saved token, otherwise browser template / QR and hidden token paste |
 | Client orange cloud | Enabled | Select proxy or DNS-only |
 | Fail2ban | Enabled if not already present | Configurable |
 | SSH authentication | Retains existing auth to avoid lockout | Retains existing auth to avoid lockout |
@@ -41,6 +41,10 @@ Add `--check` after the closing parenthesis for the read-only Python preflight (
 Simple mode makes the routine decisions automatically. It still asks for one overall installation confirmation, a separate confirmation if changing zone-wide SSL mode, and automatic local SSH/firewall checks with an independent rollback timer. No second terminal is requested; existing login methods are preserved. Additional protocols can be managed inside 3x-ui, but SERMAKE's managed reverse proxy and client URI automation use VLESS/WS/TLS.
 
 Routine install output is hidden behind one animated stage-based terminal progress row, with elapsed time and a spinner during long operations. The row is updated in place rather than printing heartbeat lines. Failures show the stage, a short sanitized reason and any recovery action; full diagnostic output is retained only in a root-only log under `/var/log/sermake/`. Private API responses and sensitive arguments are not printed as logs. Fail2ban readiness is retried for up to 60 seconds; persistent failure is logged and marked separately, rather than aborting an otherwise successful proxy installation.
+
+If there is no usable cached credential, SERMAKE displays an official Cloudflare token-template URL with Zone Read, DNS Edit, and Zone Settings Edit preselected. On terminals that support OSC 52, the public link is also copied to the local clipboard over SSH. A QR code is generated locally using Ubuntu's `qrencode` package (if unavailable, the URL remains usable). In the Cloudflare dashboard, **change the resources to include only the selected zone** before creating the token. Optionally add User > User Details > Read to derive the NPM/Let's Encrypt email; otherwise the installer requests an email after token validation. The installer waits at a hidden token input, accepts the token after checking zone/DNS access, and reuses it on subsequent runs. No tokens or passwords are embedded in QR codes or clipboard links.
+
+This is a guided official token creation flow, not Cloudflare OAuth. Self-managed OAuth supports authorization code + PKCE, not device authorization; fully automatic browser consent would require a registered OAuth client, a trusted HTTPS redirect/callback, and confirmation that renewable scoped API credentials are supported for Certbot. Do not copy Cloudflare browser cookies or grant broad token-creation access to the VPS.
 
 Cloudflare credentials are saved by zone in `/etc/sermake/cloudflare.json` (root-only directory mode 0700, file mode 0600). They are not encrypted at rest; do not copy this file into a public repository or support log. A valid scoped token is reused for resume, domain addition and cleanup. For legacy installations, SERMAKE attempts to recover the existing DNS token from the managed NPM renewal credential files or its certificate metadata database. Tokens are verified against the intended Cloudflare zone before reuse.
 
@@ -162,7 +166,7 @@ sudo docker compose -p servermaker -f /opt/servermaker/compose.json ps
 - Rerunning after successful installation refreshes the manager and Bash alias without changing credentials or duplicating resources. Use the management menu for verification, repair, self-update or managed cleanup.
 - Partial installation may leave local containers, packages, configuration, an issued certificate or DNS records behind. This is intentional: no destructive blanket rollback. If you choose to abandon an interrupted installation, inspect state and DNS first; stop managed services using the Compose command below. Do not delete the directory until you have a verified copy and understand the consequences.
 - If the system Docker installation stopped partway through package installation, fix apt/dpkg or Docker/Compose first, then resume.
-- For certificate issuance errors, inspect NPM logs and review Cloudflare token permissions, active zone delegation, and outbound HTTPS. The token must remain valid for automatic renewal. Rotate it in NPM if needed; the issuer retains the scoped token in its certificate configuration.
+- Certificate issuance failures display recent filtered NPM/Certbot diagnostics, including a rate-limit reason when reported by ACME. Gateway errors during an HTTPS proxy update are not assumed to be certificate rate limits. The script waits for NPM readiness after maintenance, checks the persisted proxy after transient gateway errors, and retries only an uncommitted proxy update. No automatic certificate reissuance is attempted following certificate POST failure; rerun the installer without resetting to reuse an existing matching certificate. The token must remain valid for automatic renewal. Rotate it in NPM if needed; the issuer retains the scoped token in its certificate configuration.
 - Never paste unredacted logs/credentials or API responses in chat.
 - Stop and restart only the managed stack:
 
