@@ -9,6 +9,7 @@ import getpass
 import hashlib
 import pwd
 import shlex
+import signal
 import http.cookiejar
 import ipaddress
 import json
@@ -36,7 +37,11 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.0.1"
+VERSION = "2.0.2"
+MAIN_LOCK = Path("/run/lock/servermaker.lock")
+LOCK_HANDLE = None
+PROMPT_ACTIVE = False
+STOP_REQUESTED = False
 TOKEN_DIR = Path("/etc/sermake")
 TOKEN_FILE = TOKEN_DIR / "cloudflare.json"
 REPO_RAW = "https://raw.githubusercontent.com/bacherostam/servermaker/main/"
@@ -56,6 +61,267 @@ os.umask(0o077)
 
 class Failure(Exception):
     pass
+
+
+class SessionReplaced(BaseException):
+    """Stop only at an interactive boundary; never kill package or Docker commands."""
+
+
+def update_lock_activity(activity):
+    if LOCK_HANDLE is None:
+        return
+    try:
+        # Metadata is a hint, not the proof of ownership. The kernel lock is authoritative.
+        LOCK_HANDLE.seek(0)
+        LOCK_HANDLE.truncate()
+        LOCK_HANDLE.write(json.dumps({"pid": os.getpid(), "version": VERSION,
+                                      "activity": activity, "handoff": 1}) + "\n")
+        LOCK_HANDLE.flush()
+    except OSError:
+        pass
+
+
+def takeover_signal(_signum, _frame):
+    global STOP_REQUESTED
+    STOP_REQUESTED = True
+    if PROMPT_ACTIVE:
+        raise SessionReplaced()
+
+
+@contextlib.contextmanager
+def interactive_prompt():
+    global PROMPT_ACTIVE
+    if STOP_REQUESTED:
+        raise SessionReplaced()
+    PROMPT_ACTIVE = True
+    try:
+        update_lock_activity("prompt")
+        if STOP_REQUESTED:
+            raise SessionReplaced()
+        yield
+    finally:
+        PROMPT_ACTIVE = False
+        update_lock_activity("working")
+
+
+def prompt_input(message):
+    with interactive_prompt():
+        return input(message)
+
+
+def prompt_secret(message):
+    with interactive_prompt():
+        return getpass.getpass(message)
+
+
+def lock_holder(lock):
+    """Read the actual exclusive flock owner, not a stale PID file."""
+    info = os.fstat(lock.fileno())
+    target = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+    owners = set()
+    for line in Path("/proc/locks").read_text().splitlines():
+        fields = line.split()
+        if len(fields) < 8 or fields[1:4] != ["FLOCK", "ADVISORY", "WRITE"]:
+            continue
+        try:
+            major, minor, inode = fields[5].split(":")
+            actual = (int(major, 16), int(minor, 16), int(inode))
+            owner = int(fields[4])
+        except ValueError:
+            continue
+        if actual == target and owner > 0:
+            owners.add(owner)
+    require(len(owners) <= 1, "Cannot identify a unique owner of the SERMAKE lock.")
+    return next(iter(owners), None)
+
+
+def verified_sermake_process(pid):
+    """Only a genuine root-owned Python SERMAKE command can be replaced."""
+    proc = Path("/proc") / str(pid)
+    try:
+        if proc.stat().st_uid != os.geteuid():
+            return False
+        executable = Path(os.readlink(proc / "exe")).name
+        if not re.fullmatch(r"python(?:3(?:\.\d+)?)?(?: \(deleted\))?", executable):
+            return False
+        argv = (proc / "cmdline").read_bytes().split(b"\0")
+        if len(argv) < 2:
+            return False
+        script = Path(os.fsdecode(argv[1]))
+        if not script.is_absolute():
+            script = proc / "cwd" / script
+        # The same signature already protects the installed launcher.
+        fd = os.open(script.resolve(strict=True), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return False
+            head = f.read(2048)
+        return head.startswith(b'#!/usr/bin/env python3\n"""ServerMaker') and b"servermaker" in head
+    except (OSError, ValueError):
+        return False
+
+
+def holder_has_children(pid):
+    # Check every thread so a child package manager/container CLI is never interrupted.
+    try:
+        tasks = list((Path("/proc") / str(pid) / "task").iterdir())
+        return any((task / "children").read_text().strip() for task in tasks)
+    except OSError:
+        # Some kernels omit task/children (CONFIG_CHECKPOINT_RESTORE). Fall back
+        # to the process table; a forked process always exposes its PPid.
+        try:
+            for proc in Path("/proc").iterdir():
+                if not proc.name.isdigit():
+                    continue
+                try:
+                    status = (proc / "status").read_text()
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except PermissionError:
+                    return True
+                match = re.search(r"(?m)^PPid:\s*(\d+)\s*$", status)
+                if match and int(match.group(1)) == pid:
+                    return True
+            return False
+        except OSError:
+            return True
+
+
+def stopped_process(pid):
+    try:
+        return bool(re.search(r"(?m)^State:\s*[Tt]\b",
+                              (Path("/proc") / str(pid) / "status").read_text()))
+    except OSError:
+        return False
+
+
+def legacy_waiting_for_input(pid):
+    """Older versions did not write activity metadata. Verify a blocking TTY read."""
+    proc = Path("/proc") / str(pid)
+    try:
+        fields = (proc / "syscall").read_text().split()
+        read_number = {"x86_64": 0, "aarch64": 63}.get(os.uname().machine)
+        if read_number is None or len(fields) < 2 or int(fields[0], 0) != read_number:
+            return False
+        fd = int(fields[1], 0)
+        destination = os.readlink(proc / "fd" / str(fd))
+        return fd == 0 or destination == "/dev/tty" or destination.startswith("/dev/pts/")
+    except (OSError, ValueError):
+        return False
+
+
+def holder_is_prompting(lock, pid):
+    try:
+        lock.seek(0)
+        metadata = json.loads(lock.read(4096))
+        if (isinstance(metadata, dict) and metadata.get("pid") == pid and
+                metadata.get("handoff") == 1 and metadata.get("activity") == "prompt"):
+            return True, True
+    except (OSError, ValueError):
+        pass
+    return legacy_waiting_for_input(pid), False
+
+
+def try_lock(lock):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def replace_previous_session(lock, timeout=90):
+    """Request handoff only at a safe prompt, and acquire the actual kernel lock."""
+    deadline = time.monotonic() + timeout
+    interrupted = set()
+    last_wait = None
+    while time.monotonic() < deadline:
+        if try_lock(lock):
+            return
+        require(not PENDING.exists(), "SSH security transaction is pending; wait for its verification or rollback.")
+        pid = lock_holder(lock)
+        if pid is None:
+            time.sleep(0.2)
+            continue
+        require(pid != os.getpid(), "SERMAKE lock is already owned by this process.")
+        require(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
+                "Safe process handoff is unavailable on this kernel/Python.")
+        try:
+            pidfd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            continue
+        try:
+            # pidfd protects against PID reuse. Never signal unrelated lock holders.
+            if lock_holder(lock) != pid:
+                continue
+            if not verified_sermake_process(pid):
+                if try_lock(lock):
+                    return
+                raise Failure("Another program holds the SERMAKE lock; refusing to terminate it.")
+            prompting, cooperative = holder_is_prompting(lock, pid)
+            if prompting and not holder_has_children(pid):
+                require(not PENDING.exists(), "SSH security transaction is pending; wait for rollback.")
+                if cooperative:
+                    sig = signal.SIGTERM
+                elif pid not in interrupted:
+                    # Restore terminal echo if older getpass is active. Its outer menu
+                    # may catch SIGINT and wait again; SIGTERM is used only at that prompt.
+                    sig = signal.SIGINT
+                    interrupted.add(pid)
+                else:
+                    sig = signal.SIGTERM
+                if try_lock(lock):
+                    return
+                if lock_holder(lock) != pid:
+                    continue
+                note(f"Closing previous SERMAKE session (PID {pid}).")
+                try:
+                    paused = stopped_process(pid)
+                    signal.pidfd_send_signal(pidfd, sig)
+                    if paused:
+                        # Ctrl+Z can leave the old prompt stopped. Resume it only
+                        # after sending the termination request to the same pidfd.
+                        signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+                time.sleep(0.5)
+            else:
+                now = time.monotonic()
+                if last_wait is None or now - last_wait >= 10:
+                    note(f"Previous SERMAKE session (PID {pid}) is busy; waiting for a safe handoff.")
+                    last_wait = now
+                time.sleep(1)
+        finally:
+            os.close(pidfd)
+    if try_lock(lock):
+        return
+    raise Failure("Previous SERMAKE session is still performing work or its prompt cannot be verified. No process was force-killed; retry after it becomes idle.")
+
+
+@contextlib.contextmanager
+def main_lock(takeover=False):
+    global LOCK_HANDLE, STOP_REQUESTED
+    fd = os.open(MAIN_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+", encoding="utf-8") as lock:
+        info = os.fstat(lock.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and info.st_nlink == 1 and not info.st_mode & 0o077,
+                "Unsafe SERMAKE lock file.")
+        if not try_lock(lock):
+            if not takeover:
+                raise Failure("Another SERMAKE process is running. Use --reset or --uninstall to close an idle previous session.")
+            replace_previous_session(lock)
+        LOCK_HANDLE = lock
+        STOP_REQUESTED = False
+        previous_handler = signal.signal(signal.SIGTERM, takeover_signal)
+        try:
+            update_lock_activity("working")
+            yield
+        finally:
+            signal.signal(signal.SIGTERM, previous_handler)
+            LOCK_HANDLE = None
+            STOP_REQUESTED = False
+            # Closing the descriptor releases the kernel lock. Never unlink the inode.
 
 
 def style(value, color):
@@ -261,7 +527,7 @@ def fqdn(value):
 
 
 def ask(label, default=None):
-    val = input(label + (f" [{default}]" if default else "") + ": ").strip()
+    val = prompt_input(label + (f" [{default}]" if default else "") + ": ").strip()
     return val or default or ""
 
 
@@ -499,7 +765,7 @@ def dns_token_for(zone, *, allow_prompt=True, expected_zone_id=None):
         return token, zone_id
     if not allow_prompt:
         return None, None
-    token = getpass.getpass(f"Cloudflare API token for {zone} (Zone Read, DNS Edit, Zone Settings Read/Edit): ").strip()
+    token = prompt_secret(f"Cloudflare API token for {zone} (Zone Read, DNS Edit, Zone Settings Read/Edit): ").strip()
     require(bool(re.fullmatch(r"[A-Za-z0-9_-]+", token)), "Invalid Cloudflare token format.")
     REDACTIONS.add(token)
     zone_id = resolve_cloudflare_zone(token, zone)
@@ -542,7 +808,7 @@ def cloudflare_ssl_plan(s, dns_token, zone_id):
                 pass
         if setting is None:
             note("DNS token could not read SSL settings. A separate scoped Zone Settings Read/Edit token can be used.")
-            token = getpass.getpass("Cloudflare settings token (Zone Settings Read/Edit): ").strip()
+            token = prompt_secret("Cloudflare settings token (Zone Settings Read/Edit): ").strip()
             REDACTIONS.add(token)
             require(bool(re.fullmatch(r"[A-Za-z0-9_-]+", token)),
                     "SSL verification requires a valid Zone Settings Read or Edit token.")
@@ -1247,7 +1513,7 @@ def public_key_setup(user, effective):
     if keys.exists() and not keys.is_symlink() and keys.stat().st_size:
         return yes(f"Use existing authorized key(s) for {user} and disable SSH password login globally (verified by a second SSH connection)?")
     note("No standard authorized_keys found. Paste YOUR PUBLIC key (not a private key); leave blank to preserve password login.")
-    key = input("SSH public key (ssh-ed25519 / ssh-rsa / ecdsa-sha2-*): ").strip()
+    key = prompt_input("SSH public key (ssh-ed25519 / ssh-rsa / ecdsa-sha2-*): ").strip()
     if not key:
         return False
     require(re.fullmatch(r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/=]+(?: [^\r\n]*)?", key),
@@ -1845,7 +2111,7 @@ def xui_menu(s):
                                     "exec", "xui", path], check=False)
             else:
                 note("This container image does not provide the native system-service shell menu. Use the Docker-aware options above.")
-        input("\n  Press Enter to continue...")
+        prompt_input("\n  Press Enter to continue...")
 
 
 def repair(s):
@@ -2133,7 +2399,7 @@ def menu(release, public_ip=None):
                     note("No diagnostic logs found.")
         except (Failure, OSError, ValueError, KeyboardInterrupt) as exc:
             show_failure(exc)
-        input("\n  Press Enter to return to the menu...")
+        prompt_input("\n  Press Enter to return to the menu...")
 
 
 def main():
@@ -2184,11 +2450,7 @@ def main():
             note("Host preflight passed. No changes were made.")
         return
     start_log()
-    with open("/run/lock/servermaker.lock", "w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Failure("Another SERMAKE process is running.") from None
+    with main_lock(takeover=args.reset or args.uninstall):
         if args.reset or args.uninstall:
             s = read_state()
             configure_runtime(s)
@@ -2239,6 +2501,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except SessionReplaced:
+        print("\n  SERMAKE session replaced by a newer reset/uninstall request.", flush=True)
+        sys.exit(0)
     except (Failure, KeyboardInterrupt, EOFError, ValueError, OSError, SyntaxError) as exc:
         show_failure(exc)
         if STATE.exists():

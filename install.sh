@@ -5,6 +5,7 @@ umask 077
 
 main() {
     local base="https://raw.githubusercontent.com/bacherostam/servermaker/main"
+    local release="2.0.2"
     tmp="$(mktemp -d)"
     trap 'rm -rf -- "${tmp:-}"' EXIT
     local -a root=()
@@ -21,8 +22,8 @@ main() {
         fi
     fi
     echo "  Downloading SERMAKE ..."
-    curl -fsS --proto '=https' --max-time 120 "$base/servermaker.py" -o "$tmp/servermaker.py"
-    curl -fsS --proto '=https' --max-time 30 "$base/servermaker.sha256" -o "$tmp/servermaker.sha256"
+    curl -fsS --proto '=https' --max-time 120 "$base/servermaker.py?v=$release" -o "$tmp/servermaker.py"
+    curl -fsS --proto '=https' --max-time 30 "$base/servermaker.sha256?v=$release" -o "$tmp/servermaker.sha256"
     # Same-repository checksum detects partial/mixed releases, not a compromised repository.
     python3 - "$tmp" <<'PY'
 import hashlib, pathlib, re, sys

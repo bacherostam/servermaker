@@ -659,5 +659,89 @@ class CredentialResetTests(unittest.TestCase):
                 forget.assert_not_called()
 
 
+class SessionHandoffTests(unittest.TestCase):
+    def spawn_legacy(self, folder, marker=True):
+        import subprocess
+        import sys
+        script = folder/"servermaker.py"
+        prefix = '#!/usr/bin/env python3\n"""ServerMaker test legacy process"""\n# servermaker\n' if marker else "#!/usr/bin/env python3\n"
+        script.write_text(prefix + 'import sys, fcntl, os\nos.umask(0o077)\nwith open(sys.argv[1],"w") as lock:\n fcntl.flock(lock,fcntl.LOCK_EX)\n print("READY",flush=True)\n try: input("Token: ")\n except KeyboardInterrupt: input("Press Enter: ")\n')
+        proc = subprocess.Popen([sys.executable,str(script),str(folder/"servermaker.lock")],
+                                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        self.addCleanup(self.close_process, proc)
+        self.assertEqual(proc.stdout.readline().strip(),"READY")
+        return proc
+
+    @staticmethod
+    def close_process(proc):
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for f in (proc.stdin,proc.stdout,proc.stderr):
+            f.close()
+
+    def test_real_legacy_lock_holder_is_replaced_including_stopped_prompt(self):
+        import os
+        import signal
+        import time
+        if not hasattr(os,"pidfd_open") or not hasattr(signal,"pidfd_send_signal"):
+            self.skipTest("pidfd unavailable")
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            proc=self.spawn_legacy(folder)
+            os.kill(proc.pid,signal.SIGSTOP)
+            deadline=time.monotonic()+2
+            while not sm.stopped_process(proc.pid) and time.monotonic()<deadline:
+                time.sleep(.02)
+            with patch.object(sm,"MAIN_LOCK",folder/"servermaker.lock"),patch.object(sm,"PENDING",folder/"pending"):
+                with sm.main_lock(takeover=True):
+                    self.assertEqual(sm.lock_holder(sm.LOCK_HANDLE),os.getpid())
+                self.assertIsNotNone(proc.wait(timeout=3))
+            self.close_process(proc)
+
+    def test_other_program_holding_lock_is_never_signalled(self):
+        import signal
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            proc=self.spawn_legacy(folder,marker=False)
+            with patch.object(sm,"MAIN_LOCK",folder/"servermaker.lock"),patch.object(sm,"PENDING",folder/"pending"), \
+                 patch.object(signal,"pidfd_send_signal") as send:
+                with self.assertRaisesRegex(sm.Failure,"Another program holds"):
+                    with sm.main_lock(takeover=True):
+                        self.fail("Unexpected lock acquisition")
+                send.assert_not_called()
+                self.assertIsNone(proc.poll())
+            self.close_process(proc)
+
+    def test_pending_security_transaction_blocks_takeover(self):
+        import signal
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            proc=self.spawn_legacy(folder)
+            (folder/"pending").touch()
+            with patch.object(sm,"MAIN_LOCK",folder/"servermaker.lock"),patch.object(sm,"PENDING",folder/"pending"), \
+                 patch.object(signal,"pidfd_send_signal") as send:
+                with self.assertRaisesRegex(sm.Failure,"SSH security transaction"):
+                    with sm.main_lock(takeover=True):
+                        self.fail("Unexpected takeover")
+                send.assert_not_called()
+                self.assertIsNone(proc.poll())
+            self.close_process(proc)
+
+    def test_busy_process_is_not_force_killed(self):
+        import signal
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            proc=self.spawn_legacy(folder)
+            with (folder/"servermaker.lock").open("r+") as lock, \
+                 patch.object(sm,"PENDING",folder/"pending"),patch.object(sm,"holder_has_children",return_value=True), \
+                 patch.object(sm.time,"sleep"),patch.object(signal,"pidfd_send_signal") as send:
+                with self.assertRaisesRegex(sm.Failure,"still performing work"):
+                    sm.replace_previous_session(lock,timeout=.05)
+                send.assert_not_called()
+                self.assertIsNone(proc.poll())
+            self.close_process(proc)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
