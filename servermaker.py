@@ -215,9 +215,6 @@ def new_state(public_ip=None):
     email = ask("NPM administrator / Let's Encrypt email")
     require(re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email), "Invalid email.")
     proxied = yes("Enable Cloudflare orange-cloud proxy for the client hostname?")
-    if proxied:
-        require(yes("Confirm zone SSL mode is already Full (strict) and proxy use is permitted"),
-                "No zone-wide SSL policy will be changed. Set Full (strict) first.")
     ssh_guard = ask("Install an SSH Fail2ban jail if not already installed? (y/n)", "y").lower() in {"y", "yes"}
     return {
         "ssh_guard": ssh_guard, "bridge_name": "br-servermaker", "domains": [], "schema": 1, "phase": "prepared", "zone": zone, "panel": panel, "proxy": proxy,
@@ -267,6 +264,85 @@ def cloudflare_preflight(s, token):
     zone_id = zones[0]["id"]
     dns_plan(s, token, zone_id)
     return zone_id
+
+
+def cloudflare_ssl_plan(s, dns_token, zone_id):
+    """Read the real zone mode; request authority before any zone-wide change.
+
+    A separate settings token is optional and is never handed to NPM.
+    No token or plan is persisted.
+    """
+    if not s.get("proxy") or not s.get("proxied"):
+        return None
+    token = dns_token
+    ssl_path = f"/zones/{zone_id}/settings/ssl"
+    auto_path = f"/zones/{zone_id}/settings/ssl_automatic_mode"
+    try:
+        setting = cf(token, ssl_path)
+    except Failure:
+        note("DNS token could not read SSL settings. A separate scoped Zone Settings Read/Edit token can be used.")
+        token = getpass.getpass("Cloudflare settings token (Zone Settings Read/Edit): ").strip()
+        require(bool(token), "SSL verification requires Zone Settings Read or Edit for this zone.")
+        setting = cf(token, ssl_path)
+    mode = setting.get("value")
+    require(mode in {"off", "flexible", "full", "strict"}, "Cloudflare returned an unrecognized SSL mode.")
+    note(f"Cloudflare SSL mode for {s['zone']}: {mode}")
+    if mode == "strict":
+        note("Already Full (strict); no Cloudflare zone SSL change needed.")
+        return {"token": token, "original": mode, "auto": None}
+    require(setting.get("editable") is not False, "Cloudflare SSL mode cannot be edited on this zone.")
+    automatic = cf(token, auto_path)
+    auto = automatic.get("value")
+    require(auto in {"auto", "custom"}, "Cloudflare returned an unrecognized automatic SSL mode.")
+    if auto == "auto":
+        require(automatic.get("editable") is not False, "Automatic SSL mode cannot be changed on this zone.")
+    note(f"Cloudflare automatic SSL setting: {auto}.")
+    require(yes(f"Change the WHOLE zone {s['zone']} SSL mode from {mode} to Full (strict) after origin TLS passes? "
+                "Other proxied origins must already have valid certificates"),
+            "SSL change declined; orange-cloud provisioning stopped without changing zone settings.")
+    return {"token": token, "original": mode, "auto": auto}
+
+
+def cloudflare_ssl_apply(s, zone_id, plan):
+    """Apply only after authenticated origin HTTPS/WebSocket verification."""
+    if plan is None:
+        return
+    token = plan["token"]
+    ssl_path = f"/zones/{zone_id}/settings/ssl"
+    auto_path = f"/zones/{zone_id}/settings/ssl_automatic_mode"
+    current = cf(token, ssl_path).get("value")
+    if current == "strict":
+        note("Cloudflare Full (strict) verified.")
+        return
+    require(plan["original"] != "strict" and current == plan["original"],
+            "Cloudflare SSL mode changed since preflight; rerun to review the new setting.")
+    auto = cf(token, auto_path).get("value")
+    require(auto == plan["auto"], "Cloudflare automatic SSL mode changed since preflight; rerun to review.")
+    switched_auto = False
+    try:
+        if auto == "auto":
+            cf(token, auto_path, "PATCH", {"value": "custom"})
+            switched_auto = True
+            require(cf(token, auto_path).get("value") == "custom",
+                    "Cloudflare automatic SSL mode did not switch to custom.")
+        cf(token, ssl_path, "PATCH", {"value": "strict"})
+        require(cf(token, ssl_path).get("value") == "strict",
+                "Cloudflare did not report Full (strict) after update.")
+    except Failure as exc:
+        # If the SSL write failed after switching Automatic off, try to restore
+        # only our change, and only if the original encryption mode still holds.
+        if switched_auto:
+            try:
+                if cf(token, ssl_path).get("value") == current and cf(token, auto_path).get("value") == "custom":
+                    cf(token, auto_path, "PATCH", {"value": "auto"})
+                    note("Restored prior Automatic SSL setting after failed change.")
+            except Failure:
+                note("Could not verify/restore Automatic SSL setting; inspect the Cloudflare dashboard.")
+        raise Failure(f"Cloudflare SSL update could not be verified. "
+                      f"Check Zone Settings Edit permission and the dashboard; no new DNS records created by this step. "
+                      f"Details: {exc}") from None
+    note("Cloudflare Full (strict) set and verified.")
+
 
 
 def check_os():
@@ -711,13 +787,11 @@ def add_domain(s):
             existing.update(name for name, _ in domain_targets(x))
         require(not existing.intersection(names), "This hostname is already managed.")
         proxied = bool(proxy and yes("Enable Cloudflare orange cloud for the additional client hostname?"))
-        if proxied:
-            require(yes("Confirm zone SSL mode Full (strict) and proxy usage is permitted"),
-                    "Set Full (strict) first. No global setting has been changed.")
         d = {"zone": zone, "panel": panel, "proxy": proxy, "proxied": proxied,
              "public_ip": s["public_ip"], "phase": "pending"}
     token = getpass.getpass("Cloudflare token for this zone (Zone Read + DNS Edit): ")
     zone_id = cloudflare_preflight(d, token)
+    ssl_plan = cloudflare_ssl_plan(d, token, zone_id)
     if not pending:
         require(yes("Create only these additional DNS records, certificate and proxy hosts?"),
                 "Cancelled; existing domains unchanged.")
@@ -746,6 +820,7 @@ def add_domain(s):
         if d.get("proxy"):
             verify_ws(s, d["proxy"])
     wait_for("additional domain HTTPS/WebSocket", verify, seconds=120)
+    cloudflare_ssl_apply(d, zone_id, ssl_plan)
     for record in dns_plan(d, token, zone_id):
         cf(token, f"/zones/{zone_id}/dns_records", "POST", record)
         note(f"Created additional DNS record: {record['name']}")
@@ -1255,6 +1330,7 @@ def main():
         # Token is never put into CLI/history/compose/state; NPM retains it for DNS-01 renewal.
         token = getpass.getpass("Cloudflare token (Zone Read + DNS Edit, this zone only): ")
         zone_id = cloudflare_preflight(s, token)
+        ssl_plan = cloudflare_ssl_plan(s, token, zone_id)
         if not STATE.exists():
             note(f"Plan: {s['panel']}, {s['proxy']} -> {s['public_ip']}; public ports 80/443.")
             require(yes("Install Docker/Compose if needed, provision these services and create DNS records?"),
@@ -1268,6 +1344,7 @@ def main():
         if s["phase"] in ("inbound-configured", "proxy-configured"):
             setup_npm(s, token)
         wait_for("HTTPS and WebSocket origin", lambda: verify_origin(s), seconds=120)
+        cloudflare_ssl_apply(s, zone_id, ssl_plan)
         # Re-read before creating DNS records. Only create records not already present.
         for record in dns_plan(s, token, zone_id):
             cf(token, f"/zones/{zone_id}/dns_records", "POST", record)
