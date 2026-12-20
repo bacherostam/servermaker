@@ -37,7 +37,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -466,7 +466,9 @@ def save_state(s):
 
 
 def read_state():
-    require(STATE.is_file() and not STATE.is_symlink() and not ROOT.is_symlink(), "State file missing or unsafe.")
+    require(not STATE.is_symlink() and not ROOT.is_symlink(), "Managed directory or state is a symlink; refusing unsafe access.")
+    require(STATE.exists(), f"Managed state does not exist: {STATE}.")
+    require(STATE.is_file(), f"Managed state is not a regular file: {STATE}.")
     require(STATE.stat().st_uid == 0 and not (STATE.stat().st_mode & 0o077), "State permissions are unsafe.")
     s = json.loads(STATE.read_text())
     require(s.get("schema") == 1, "Unsupported state version.")
@@ -1088,7 +1090,10 @@ def install_alias(s=None):
 
 
 def remove_alias(s):
-    for name in set(s.get("alias_users", [])) | {"root"}:
+    names = set(s.get("alias_users", [])) | {"root"}
+    if os.environ.get("SUDO_USER"):
+        names.add(os.environ["SUDO_USER"])
+    for name in names:
         try:
             update_bashrc(pwd.getpwnam(name), remove=True)
         except (KeyError, OSError, Failure):
@@ -2186,6 +2191,65 @@ def safe_cleanup_root():
                 "A filesystem is mounted inside the managed directory; unmount it before cleanup.")
 
 
+def uninstall_manager_files():
+    try:
+        forget_tokens()
+    except (Failure, OSError, ValueError):
+        note("WARNING: credential store could not be removed safely; inspect /etc/sermake.", important=True)
+    if MENU_COMMAND.is_symlink() and MENU_COMMAND.readlink() == INSTALL:
+        MENU_COMMAND.unlink()
+    if INSTALL.is_file() and not INSTALL.is_symlink() and INSTALL.read_text().startswith('#!/usr/bin/env python3\n"""ServerMaker'):
+        INSTALL.unlink()
+
+
+def residual_project_resources():
+    """Detect only Compose resources bearing SERMAKE's project label."""
+    if not shutil.which("docker"):
+        return []
+    label = "label=com.docker.compose.project=servermaker"
+    findings = []
+    for command, kind in [(("ps", "-a"), "container"), (("network", "ls"), "network"), (("volume", "ls"), "volume")]:
+        result = run("docker", *command, "--filter", label, "--format", "{{.ID}}" if kind == "container" else "{{.Name}}",
+                     capture=True, timeout=30)
+        findings.extend(kind + ": " + line for line in result.splitlines() if line.strip())
+    return findings
+
+
+def cleanup_without_state(reset=False):
+    """Reset is idempotent when a prior cleanup already removed the whole stack."""
+    require(not STATE.exists() and not STATE.is_symlink(),
+            "State exists or is unsafe; use the verified cleanup path.")
+    require(not PENDING.exists(), "Security confirmation or rollback must finish before cleanup.")
+    require(not ROOT.is_symlink(), f"Unsafe managed directory symlink: {ROOT}")
+    if ROOT.exists():
+        require(ROOT.is_dir() and ROOT.stat().st_uid == os.geteuid(),
+                f"Unsafe managed directory: {ROOT}")
+        # A nonempty managed directory without state may contain real client
+        # databases or unrelated data. Do not silently erase that ambiguous ownership.
+        contents = [entry.name for entry in ROOT.iterdir()]
+        require(not contents, f"State is missing but {ROOT} still contains data ({', '.join(sorted(contents)[:12])}). "
+                              "No data was removed; inspect the residual installation before cleanup.")
+    resources = residual_project_resources()
+    require(not resources, "State is missing but managed Docker resources remain: " +
+            ", ".join(resources[:12]) + ". No resources were removed; inspect ownership first.")
+    require(not DOCKER_FIREWALL_UNIT.exists() and not DOCKER_FIREWALL_UNIT.is_symlink(),
+            "State is missing but a Docker firewall persistence unit remains. Inspect before cleanup.")
+    if ROOT.exists():
+        # Empty directories are safe to remove; rmdir fails closed if new data appears.
+        ROOT.rmdir()
+    if reset:
+        install_local_command()
+        install_alias()
+        note("No managed installation remains. Server is already reset.")
+        note("SERMAKE launcher and Bash alias c are ready. For the current shell: source ~/.bashrc")
+        note("Existing Cloudflare credentials and previously archived DNS records are preserved.")
+    else:
+        remove_alias({})
+        uninstall_manager_files()
+        note("No managed installation remains. SERMAKE uninstall complete.")
+    return True
+
+
 def cleanup(s, reset=False, confirmed=False):
     require(not PENDING.exists(), "Security confirmation or rollback must finish before cleanup.")
     safe_cleanup_root()
@@ -2201,7 +2265,7 @@ def cleanup(s, reset=False, confirmed=False):
     print("  Cloudflare SSL settings are never reverted globally.")
     print("  Deletes unchanged DNS records created by SERMAKE using saved credentials.")
     if reset:
-        print("  Retains the SERMAKE launcher and root-only Cloudflare credentials for a future install.")
+        print("  Retains the SERMAKE launcher, Bash c alias and root-only Cloudflare credentials for a future install.")
     else:
         print("  Removes the SERMAKE launcher and its local Cloudflare credential store.")
     phrase = "RESET SERVERMAKER" if reset else "UNINSTALL"
@@ -2253,22 +2317,20 @@ def cleanup(s, reset=False, confirmed=False):
                 require(not (ROOT / name).is_symlink(), f"Unsafe managed archive: {name}")
                 shutil.move(str(ROOT / name), str(archived / name))
         atomic_text(archived / "dns-records.json", json.dumps(s.get("owned_dns", []), indent=2))
-        remove_alias(s)
+        # Reset keeps the shell convenience even when no application is installed.
+        if reset:
+            install_alias(s)
+        else:
+            remove_alias(s)
         shutil.rmtree(ROOT)
         if not reset:
-            try:
-                forget_tokens()
-            except (Failure, OSError, ValueError):
-                note("WARNING: credential store could not be removed safely; inspect /etc/sermake.", important=True)
-            if MENU_COMMAND.is_symlink() and MENU_COMMAND.readlink() == INSTALL:
-                MENU_COMMAND.unlink()
-            if INSTALL.is_file() and not INSTALL.is_symlink() and INSTALL.read_text().startswith('#!/usr/bin/env python3\n"""ServerMaker'):
-                INSTALL.unlink()
+            uninstall_manager_files()
     print(style("  [" + "━" * 24 + "] 100%  Managed cleanup complete", "green"))
     if remaining_dns:
         note(f"WARNING: {len(remaining_dns)} DNS record(s) were not removed. IDs saved in {archived / 'dns-records.json'}.")
     if reset:
         note("Ready for a new installation. Run sermake and choose Install server; no installation was started.")
+        note("Bash alias c is retained. For the current shell: source ~/.bashrc")
     note(f"Cleanup complete. Saved backups/security records: {archived}")
     note("SSH hardening, UFW, Fail2ban and shared Docker dependencies were preserved deliberately.")
     return True
@@ -2452,6 +2514,12 @@ def main():
     start_log()
     with main_lock(takeover=args.reset or args.uninstall):
         if args.reset or args.uninstall:
+            if args.reset:
+                # The shell convenience must survive reset and any interrupted installation.
+                install_alias()
+            if not STATE.exists() and not STATE.is_symlink():
+                cleanup_without_state(reset=args.reset)
+                return
             s = read_state()
             configure_runtime(s)
             register_secrets(s)
@@ -2459,6 +2527,8 @@ def main():
                 install_local_command()
             cleanup(s, reset=args.reset, confirmed=True)
             return
+        if args.install or Path(__file__).resolve() == INSTALL.resolve():
+            install_alias()
         direct = args.status or args.backup or args.list_domains or args.add_domain or args.security
         if direct:
             s = read_state()
@@ -2487,6 +2557,9 @@ def main():
         # Bootstrap, or the legacy downloaded Python script, starts/resumes the wizard.
         # Installed CLI opens the persistent menu instead.
         if args.install or Path(__file__).resolve() != INSTALL.resolve():
+            if not STATE.exists() and not ROOT.exists():
+                install_local_command()
+                install_alias()
             if STATE.exists() and read_state().get("cleanup_started"):
                 install_local_command()
                 note("Cleanup is incomplete. Use the management menu to resume.")

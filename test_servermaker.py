@@ -647,7 +647,7 @@ class CredentialResetTests(unittest.TestCase):
                  patch.object(sm, "PENDING", p/"pending"), patch.object(sm, "CONFIRMED", p/"confirmed"), \
                  patch.object(sm, "DOCKER_FIREWALL_UNIT", p/"unit"), patch.object(sm, "ARCHIVE_DIR", p/"archive"), \
                  patch.object(sm, "safe_cleanup_root"), patch.object(sm, "save_state"), patch.object(sm, "compose") as command, \
-                 patch.object(sm, "remove_alias"), patch.object(sm, "remove_owned_dns", return_value=[]) as dns, \
+                 patch.object(sm, "remove_alias") as remove_alias, patch.object(sm, "install_alias") as install_alias, patch.object(sm, "remove_owned_dns", return_value=[]) as dns, \
                  patch.object(sm, "dns_token_for", return_value=("fake","zone")), patch.object(sm, "ask") as ask, \
                  patch.object(sm.getpass, "getpass") as getpass, patch.object(sm, "forget_tokens") as forget:
                 self.assertTrue(sm.cleanup(s, reset=True, confirmed=True))
@@ -657,6 +657,8 @@ class CredentialResetTests(unittest.TestCase):
                 ask.assert_not_called()
                 getpass.assert_not_called()
                 forget.assert_not_called()
+                remove_alias.assert_not_called()
+                install_alias.assert_called_once_with(s)
 
 
 class SessionHandoffTests(unittest.TestCase):
@@ -741,6 +743,71 @@ class SessionHandoffTests(unittest.TestCase):
                 send.assert_not_called()
                 self.assertIsNone(proc.poll())
             self.close_process(proc)
+
+
+class IdempotentResetTests(unittest.TestCase):
+    def no_state_paths(self, folder):
+        from contextlib import ExitStack
+        stack = ExitStack()
+        root = folder/"servermaker"
+        stack.enter_context(patch.object(sm,"ROOT",root))
+        stack.enter_context(patch.object(sm,"STATE",root/"state.json"))
+        stack.enter_context(patch.object(sm,"PENDING",root/"security"/"pending.json"))
+        stack.enter_context(patch.object(sm,"DOCKER_FIREWALL_UNIT",folder/"service"))
+        return stack, root
+
+    def test_reset_when_already_clean_reinstalls_launcher_and_alias(self):
+        with tempfile.TemporaryDirectory() as d:
+            stack,root=self.no_state_paths(Path(d))
+            with stack,patch.object(sm,"residual_project_resources",return_value=[]), \
+                 patch.object(sm,"install_local_command") as launcher,patch.object(sm,"install_alias") as alias, \
+                 patch.object(sm,"remove_alias") as remove,patch.object(sm,"forget_tokens") as forget:
+                for _ in range(2):
+                    self.assertTrue(sm.cleanup_without_state(reset=True))
+                self.assertFalse(root.exists())
+                self.assertEqual(launcher.call_count,2)
+                self.assertEqual(alias.call_count,2)
+                remove.assert_not_called()
+                forget.assert_not_called()
+
+    def test_reset_removes_empty_residue_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            stack,root=self.no_state_paths(Path(d))
+            root.mkdir()
+            with stack,patch.object(sm,"residual_project_resources",return_value=[]), \
+                 patch.object(sm,"install_local_command"),patch.object(sm,"install_alias"):
+                self.assertTrue(sm.cleanup_without_state(reset=True))
+                self.assertFalse(root.exists())
+
+    def test_missing_state_does_not_destroy_nonempty_residue(self):
+        with tempfile.TemporaryDirectory() as d:
+            stack,root=self.no_state_paths(Path(d))
+            root.mkdir()
+            important=root/"unknown-file"
+            important.write_text("data")
+            with stack,patch.object(sm,"install_local_command") as launcher:
+                with self.assertRaisesRegex(sm.Failure,"still contains data"):
+                    sm.cleanup_without_state(reset=True)
+                self.assertEqual(important.read_text(),"data")
+                launcher.assert_not_called()
+
+    def test_missing_state_with_docker_residue_refuses_untracked_deletion(self):
+        with tempfile.TemporaryDirectory() as d:
+            stack,root=self.no_state_paths(Path(d))
+            with stack,patch.object(sm,"residual_project_resources",return_value=["container: abandoned"]), \
+                 patch.object(sm,"install_local_command") as launcher:
+                with self.assertRaisesRegex(sm.Failure,"Docker resources remain"):
+                    sm.cleanup_without_state(reset=True)
+                launcher.assert_not_called()
+
+    def test_uninstall_after_prior_reset_removes_retained_manager(self):
+        with tempfile.TemporaryDirectory() as d:
+            stack,root=self.no_state_paths(Path(d))
+            with stack,patch.object(sm,"residual_project_resources",return_value=[]), \
+                 patch.object(sm,"remove_alias") as alias,patch.object(sm,"uninstall_manager_files") as manager:
+                self.assertTrue(sm.cleanup_without_state(reset=False))
+                alias.assert_called_once_with({})
+                manager.assert_called_once()
 
 
 if __name__ == "__main__":
