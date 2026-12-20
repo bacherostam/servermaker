@@ -127,6 +127,120 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(spec["xui"]["environment"]["XUI_ENABLE_FAIL2BAN"], "false")
         self.assertNotIn("password", str(spec).lower())
 
+    def test_auto_ipv4_quorum_and_override(self):
+        def answer(*args, **kwargs):
+            if args[0] == "ip":
+                return json.dumps([{"prefsrc": "10.0.0.3"}])
+            return "8.8.8.8\n"
+        with patch.object(sm, "run", side_effect=answer) as run:
+            self.assertEqual(sm.detect_public_ipv4(), "8.8.8.8")
+            self.assertEqual(run.call_count, 3)
+        self.assertEqual(sm.detect_public_ipv4("1.1.1.1"), "1.1.1.1")
+        with self.assertRaises(sm.Failure):
+            sm.detect_public_ipv4("192.168.1.1")
+        with patch.object(sm, "run", side_effect=sm.Failure("unreachable")):
+            with self.assertRaises(sm.Failure):
+                sm.detect_public_ipv4()
+
+    def test_added_domain_uses_same_client(self):
+        s = state()
+        s["domains"] = [{"panel":"admin.other.example.com", "proxy":"node.other.example.com",
+                         "phase":"complete"}]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            with patch.object(sm, "ROOT", root):
+                sm.write_results(s)
+                uris = (root / "client.txt").read_text().splitlines()
+                self.assertEqual(len(uris), 2)
+                self.assertTrue(all(s["client_uuid"] in u for u in uris))
+                self.assertIn("@node.other.example.com:443", uris[1])
+                self.assertIn("admin.other.example.com", (root/"credentials.txt").read_text())
+        d = {"panel":None, "proxy":"node.other.example.com", "public_ip":"8.8.8.8","proxied":False}
+        with patch.object(sm, "dns_records", return_value=[]):
+            self.assertEqual([x["name"] for x in sm.dns_plan(d, "fake", "zone")], [d["proxy"]])
+        self.assertEqual(sm.domain_targets(d), [(d["proxy"], sm.INBOUND_PORT)])
+
+    def test_add_domain_pending_resume_no_duplicate(self):
+        s = state()
+        s.update(phase="complete", domains=[])
+        existing = [{"id":1, "port":sm.INBOUND_PORT, "remark":"servermaker-ws", "enable":True,
+                     "protocol":"vless", "streamSettings":json.dumps({"wsSettings":{"path":s["ws_path"]}}),
+                     "settings":json.dumps({"clients":[{"id":s["client_uuid"],"enable":True}]})}]
+        def call(path, *args):
+            if path == "/panel/api/inbounds/list":
+                return existing
+            return None
+        answers = ["example.net", "panel.example.net", "node.example.net"]
+        with patch.object(sm, "ask", side_effect=answers), patch.object(sm, "yes", side_effect=[False, True]), \
+             patch.object(sm.getpass, "getpass", return_value="fake"), \
+             patch.object(sm, "cloudflare_preflight", return_value="zone"), \
+             patch.object(sm, "xui_session", return_value=(call, "csrf")), \
+             patch.object(sm, "ensure_xui_host") as host, patch.object(sm, "ensure_npm_hosts") as npm, \
+             patch.object(sm, "verify_panel"), patch.object(sm, "verify_ws"), \
+             patch.object(sm, "dns_plan", return_value=[]), patch.object(sm, "save_state"), patch.object(sm, "write_results"):
+            sm.add_domain(s)
+            self.assertEqual(len(s["domains"]), 1)
+            self.assertEqual(s["domains"][0]["phase"], "complete")
+            self.assertEqual(host.call_args.args[4], "node.example.net")
+            self.assertEqual(npm.call_args.args[2], [("panel.example.net", sm.PANEL_PORT), ("node.example.net", sm.INBOUND_PORT)])
+        self.assertEqual(s["panel"], "panel.example.com")
+        self.assertEqual(s["proxy"], "node.example.com")
+
+    def test_confirm_security_rejects_same_ssh_connection(self):
+        d = {"nonce":"abc", "stage":"awaiting-confirmation", "connection":["1.1.1.1","34889","8.8.8.8","22"],
+             "ports":[22]}
+        from contextlib import nullcontext
+        with patch.object(sm, "security_lock", return_value=nullcontext()), \
+             patch.object(sm, "pending_security", return_value=d), \
+             patch.object(sm, "ssh_connection", return_value=d["connection"]), \
+             patch.object(sm, "write_docker_unit") as write:
+            with self.assertRaises(sm.Failure):
+                sm.confirm_security("abc")
+            write.assert_not_called()
+
+    def test_security_arms_rollback_before_firewall(self):
+        s = state()
+        s["phase"] = "complete"
+        from contextlib import nullcontext
+        conn = ["1.1.1.1", "34000", "8.8.8.8", "2222"]
+        call_log = []
+        def run(*a, **kw):
+            call_log.append(a)
+            if a[:2] == ("ufw", "status"):
+                return "Status: inactive"
+            if a[:2] == ("ufw", "insert"):
+                raise sm.Failure("simulated firewall error")
+            return ""
+        def ok(*args):
+            return args[:2] == ("systemctl", "is-active") and (
+                "ssh.service" in args or str(args[-1]).endswith(".timer"))
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            with patch.object(sm, "SECURITY_DIR", d), patch.object(sm, "PENDING", d/"pending.json"), \
+                patch.object(sm, "CONFIRMED", d/"confirmed.json"), patch.object(sm, "SSH_DROPIN", d/"sshd"), \
+                patch.object(sm, "DOCKER_FIREWALL_UNIT", d/"unit"), patch.object(sm, "ssh_connection", return_value=conn), \
+                patch.object(sm, "security_lock", return_value=nullcontext()), patch.object(sm, "ssh_effective", return_value={"port":["22"]}), \
+                patch.object(sm, "docker_bridge", return_value="br-servermaker"), patch.object(sm, "ipt"), patch.object(sm, "ok", side_effect=ok), \
+                patch.object(sm, "yes", return_value=True), patch.object(sm, "public_key_setup", return_value=False), \
+                patch.object(sm.shutil, "which", return_value="/usr/bin/ufw"), patch.object(sm.shutil, "copytree"), \
+                patch.object(sm.shutil, "copy2"), patch.object(sm, "run", side_effect=run), patch.object(sm, "rollback_security") as rollback:
+                with self.assertRaises(sm.Failure):
+                    sm.secure_host(s)
+                rollback.assert_called_once()
+                pending = json.loads((d/"pending.json").read_text())
+                self.assertEqual(pending["ports"], [22, 2222])
+                timer = next(i for i, a in enumerate(call_log) if a[0] == "systemd-run")
+                firewall = next(i for i, a in enumerate(call_log) if a[:2] == ("ufw", "insert"))
+                self.assertLess(timer, firewall)
+                self.assertFalse((d/"sshd").exists())
+
+    def test_new_compose_bridge_is_fixed_ipv4(self):
+        s = state()
+        s["bridge_name"] = "br-servermaker"
+        network = sm.compose_spec(s)["networks"]["default"]
+        self.assertEqual(network["driver_opts"]["com.docker.network.bridge.name"], "br-servermaker")
+        self.assertFalse(network["enable_ipv6"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
