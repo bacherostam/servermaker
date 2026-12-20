@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # SERMAKE public bootstrap. Review the repository before running as root.
-set -euo pipefail
-umask 077
+# All installer options, traps and variables stay in a subshell, including
+# when the bootstrap is sourced by the current interactive Bash.
 
-main() {
+__sermake_install() (
+    set -euo pipefail
+    umask 077
     local base="https://raw.githubusercontent.com/bacherostam/servermaker/main"
-    local release="2.2.3"
-    tmp="$(mktemp -d)"
+    local release="2.2.4"
+    local tmp
+    tmp="$(mktemp -d)" || return 1
     trap 'rm -rf -- "${tmp:-}"' EXIT
     local -a root=()
     if (( EUID != 0 )); then
@@ -22,10 +25,10 @@ main() {
         fi
     fi
     echo "  Downloading SERMAKE ..."
-    curl -fsS --proto '=https' --max-time 120 "$base/servermaker.py?v=$release" -o "$tmp/servermaker.py"
-    curl -fsS --proto '=https' --max-time 30 "$base/servermaker.sha256?v=$release" -o "$tmp/servermaker.sha256"
+    curl -fsS --proto '=https' --max-time 120 "$base/servermaker.py?v=$release" -o "$tmp/servermaker.py" || return "$?"
+    curl -fsS --proto '=https' --max-time 30 "$base/servermaker.sha256?v=$release" -o "$tmp/servermaker.sha256" || return "$?"
     # Same-repository checksum detects partial/mixed releases, not a compromised repository.
-    python3 - "$tmp" <<'PY'
+    python3 - "$tmp" <<'PY' || return "$?"
 import hashlib, pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
 source = (p / "servermaker.py").read_bytes()
@@ -45,9 +48,29 @@ PY
         echo "  An interactive SSH terminal is required." >&2
         return 1
     fi
+)
+
+__sermake_entry() {
+    local old_host new_host result=0 refresh=0
+    # Function-local positional parameters avoid touching a caller's arguments.
+    if (( $# == 0 )); then set -- --install; fi
+    case "${1:-}" in
+        --install|--public-ip) refresh=1 ;;
+    esac
+    old_host="$(hostname 2>/dev/null)" || old_host=""
+    # When sourced, the interactive shell's HOSTNAME may predate a prior rename.
+    if [[ "${BASH_SOURCE[0]}" != "$0" && -n "${HOSTNAME:-}" ]]; then
+        old_host="$HOSTNAME"
+    fi
+    __sermake_install "$@" || result=$?
+    new_host="$(hostname 2>/dev/null)" || new_host=""
+    unset -f __sermake_install __sermake_entry
+    if (( result == 0 && refresh )) && [[ -t 0 && -t 1 && -n "$old_host" && -n "$new_host" && "$old_host" != "$new_host" ]]; then
+        printf '\n  Hostname updated: %s. Refreshing interactive Bash ...\n' "$new_host"
+        # All temporary files and management locks have already been released.
+        # If sourced, this replaces the original SSH shell instead of nesting.
+        exec /bin/bash -l
+    fi
+    return "$result"
 }
-# Explicit default keeps the launcher compatible with --check and other direct options.
-if (( $# == 0 )); then
-    set -- --install
-fi
-main "$@"
+__sermake_entry "$@"

@@ -470,6 +470,7 @@ class SermakeTests(unittest.TestCase):
             sm.update_bashrc(account)
             sm.update_bashrc(account)
             self.assertEqual(rc.read_text().count(sm.ALIAS_BLOCK), 1)
+            self.assertEqual(rc.read_text().count(sm.SHELL_REFRESH_BLOCK), 1)
             self.assertTrue(rc.read_text().endswith(sm.ALIAS_BLOCK))
             sm.update_bashrc(account, remove=True)
             self.assertEqual(rc.read_text(), orig)
@@ -480,6 +481,89 @@ class SermakeTests(unittest.TestCase):
             with self.assertRaises(sm.Failure):
                 sm.update_bashrc(account)
             self.assertEqual(target.read_text(), "unchanged")
+
+    def test_bootstrap_source_isolated_and_refreshes_only_interactive_success(self):
+        import hashlib
+        import os
+        import pty
+        import subprocess
+        import tty
+        import errno
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            bin_dir=folder/"bin"
+            bin_dir.mkdir()
+            host=folder/"hostname"
+            payload=folder/"servermaker.py"
+            checksum=folder/"servermaker.sha256"
+            scratch=folder/"tmp"
+            scratch.mkdir()
+            payload.write_text("import os, pathlib, sys\n"
+                               "pathlib.Path(os.environ['SM_TEST_HOST']).write_text('de-fra-test')\n"
+                               "sys.exit(int(os.environ.get('SM_TEST_EXIT','0')))\n")
+            checksum.write_text(hashlib.sha256(payload.read_bytes()).hexdigest()+"  servermaker.py\n")
+            scripts = {
+                "hostname": '#!/bin/bash\ncat "$SM_TEST_HOST"\n',
+                "sudo": '#!/bin/bash\nexec "$@"\n',
+                "curl": '#!/bin/bash\n[[ "${SM_TEST_CURL_FAIL:-0}" == 0 ]] || exit 23\n'
+                        'while (( $# )); do case "$1" in *servermaker.py?*) src=servermaker.py ;; '
+                        '*servermaker.sha256?*) src=servermaker.sha256 ;; -o) shift; dst="$1" ;; esac; shift; done\n'
+                        'cp "$SM_TEST_FIXTURES/$src" "$dst"\n',
+            }
+            for name, script in scripts.items():
+                item=bin_dir/name
+                item.write_text(script)
+                item.chmod(0o755)
+            env={**os.environ,"PATH":str(bin_dir)+":"+os.environ["PATH"],"SM_TEST_HOST":str(host),
+                 "SM_TEST_FIXTURES":str(folder),"TMPDIR":str(scratch),
+                 "SM_TEST_LAUNCHER":str(Path(__file__).with_name("install.sh").resolve())}
+            shell = 'HOSTNAME=srv-old; umask 022; set -- untouched; exec(){ printf "REFRESH:%s\\n" "$*"; }; ' +                    'source "$SM_TEST_LAUNCHER" "$SM_MODE"; rc=$?; ' +                    'printf "RESULT:%s:%s:%s\\n" "$rc" "$1" "$(umask)"; ' +                    'declare -F __sermake_install __sermake_entry >/dev/null && exit 99; exit "$rc"'
+            def invoke(mode, interactive, **extra):
+                host.write_text("srv-old")
+                run_env={**env,"SM_MODE":mode,**extra}
+                if not interactive:
+                    p=subprocess.run(["bash","-c",shell],env=run_env,capture_output=True,text=True,timeout=10)
+                    return p.returncode,p.stdout+p.stderr
+                master,slave=pty.openpty()
+                tty.setraw(slave)
+                try:
+                    p=subprocess.Popen(["bash","-c",shell],env=run_env,stdin=slave,stdout=slave,stderr=slave)
+                    os.close(slave)
+                    slave=None
+                    p.wait(timeout=10)
+                    chunks=[]
+                    while True:
+                        try: data=os.read(master,65536)
+                        except OSError as exc:
+                            if exc.errno==errno.EIO: break
+                            raise
+                        if not data: break
+                        chunks.append(data)
+                    return p.returncode,b"".join(chunks).decode(errors="replace")
+                finally:
+                    if slave is not None: os.close(slave)
+                    os.close(master)
+            rc,out=invoke("--install",True)
+            self.assertEqual(rc,0,out)
+            self.assertIn("REFRESH:/bin/bash -l",out)
+            self.assertIn("RESULT:0:untouched:0022",out)
+            rc,out=invoke("--install",False)
+            self.assertEqual(rc,1,out)
+            self.assertNotIn("REFRESH:",out)
+            rc,out=invoke("--check",False)
+            self.assertEqual(rc,0,out)
+            self.assertNotIn("REFRESH:",out)
+            rc,out=invoke("--check",True)
+            self.assertEqual(rc,0,out)
+            self.assertNotIn("REFRESH:",out)
+            rc,out=invoke("--install",True,SM_TEST_EXIT="7")
+            self.assertEqual(rc,7,out)
+            self.assertNotIn("REFRESH:",out)
+            rc,out=invoke("--install",False,SM_TEST_CURL_FAIL="1")
+            self.assertEqual(rc,23,out)
+            self.assertEqual(host.read_text(),"srv-old")
+            self.assertFalse(list(scratch.iterdir()))
 
     def test_managed_launcher_and_symlink_are_idempotent(self):
         with tempfile.TemporaryDirectory() as d:

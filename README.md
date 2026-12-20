@@ -16,12 +16,12 @@ Requirements:
 Run this **single command** in an interactive SSH terminal:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/bacherostam/servermaker/main/install.sh)
+source <(curl -fsSL https://raw.githubusercontent.com/bacherostam/servermaker/main/install.sh) --install
 ```
 
-The public launcher downloads the Python program over HTTPS, verifies its repository checksum, checks Python syntax, and runs it with root privileges (sudo when necessary). Review the repository before executing the moving `main` branch as root. The checksum detects partial/mixed releases, not compromise of the repository itself. To pin an audited release, clone that commit and run `sudo python3 servermaker.py --install`.
+The recommended sourced launcher runs its installation work in an isolated subshell; if provisioning changes the hostname, it refreshes the current interactive Bash login shell after SERMAKE exits, without reopening SSH or rebooting. The existing `bash <(curl -fsSL https://raw.githubusercontent.com/bacherostam/servermaker/main/install.sh)` command remains compatible; after a rename it starts a fresh interactive child shell (exit returns to the original shell). Direct maintenance operations, failed installs and noninteractive execution do not trigger a shell refresh. The public launcher downloads the Python program over HTTPS, verifies its repository checksum, checks Python syntax, and runs it with root privileges (sudo when necessary). Review the repository before executing the moving `main` branch as root. The checksum detects partial/mixed releases, not compromise of the repository itself. To pin an audited release, clone that commit and run `sudo python3 servermaker.py --install`.
 
-Add `--check` after the closing parenthesis for the read-only Python preflight (the launcher may install missing Python/curl prerequisites). On an already provisioned VPS, the same command installs the new SERMAKE manager and adds the alias without recreating the stack or changing client credentials. An incomplete installation resumes using its saved phase and settings.
+Replace `--install` with `--check` for the read-only Python preflight (the launcher may install missing Python/curl prerequisites). On an already provisioned VPS, the same command installs the new SERMAKE manager and adds the alias without recreating the stack or changing client credentials. An incomplete installation resumes using its saved phase and settings.
 
 ### Installation modes
 
@@ -77,7 +77,7 @@ NPM admin   -> 127.0.0.1:81   (SSH tunnel)
 - Published Docker ports may bypass UFW. A dedicated `DOCKER-USER` ingress chain permits established connections and TCP 80/443 only to the ServerMaker IPv4 bridge; it does not rewrite other networks or Docker-managed chains. A systemd unit re-applies the managed rule after Docker restarts. An unsupported firewall backend stops the security stage before mutation.
 - No SSH port changes, automatic account deletion, arbitrary Docker removal, unapproved global Cloudflare policy changes or public exposure of NPM management are performed.
 - The bundled 3x-ui IP-limit Fail2ban feature is disabled rather than granting the container NET_ADMIN/NET_RAW; the starter client has no IP limit, quota or expiry. Configure future limits intentionally.
-- The `c` alias is written into the root and initiating sudo user’s `~/.bashrc` in a marked block as soon as the manager starts, even if initial provisioning is incomplete. Reset retains or restores the alias. It takes precedence over earlier definitions of `c` in that file. In the current Bash session, run `source ~/.bashrc` once; a subprocess cannot directly modify its parent shell.
+- The `c` alias is written into the root and initiating sudo user’s `~/.bashrc` in a marked block as soon as the manager starts, even if initial provisioning is incomplete. Reset retains or restores the alias. It takes precedence over earlier definitions of `c` in that file. The same managed block installs a shell wrapper for the `sermake` command, which refreshes an interactive Bash session after a successful hostname change. The bootstrap's automatic refresh also loads the new alias on a fresh install when the hostname changes. If no hostname change occurs and the shell has not loaded its updated Bash configuration, `source ~/.bashrc` remains available to activate the alias.
 
 ## After installation
 
@@ -152,7 +152,7 @@ Run this on a fresh VPS or review unrelated service ports first. Active UFW defa
 
 ### Location naming and certificate lifecycle
 
-SERMAKE estimates the VPS location using public-IP geolocation providers, preferring agreement. It sets a stable hostname like `uk-lon-a1b2c3`, with a short machine/IP-derived suffix rather than assuming a globally coordinated sequence. When providers conflict or fail, the old name is retained. The location is an estimate, not guaranteed physical datacenter location.
+SERMAKE estimates the VPS location using public-IP geolocation providers, preferring agreement. It sets a stable hostname like `uk-lon-a1b2c3`, with a short machine/IP-derived suffix rather than assuming a globally coordinated sequence. When providers conflict or fail, the old name is retained. The location is an estimate, not guaranteed physical datacenter location. On successful provisioning, the interactive launcher or installed Bash wrapper refreshes the shell after a hostname change; no reboot or new SSH connection is needed.
 
 The public bootstrap migrates a completed installation to backend TLS without recreating clients. A short maintenance window is required. The managed databases and proxy settings are snapshotted before the change, and restored if TLS verification fails. An interrupted migration is recovered on the next bootstrap. The primary NPM certificate is copied to the private 3x-ui certificate directory; a root-owned systemd timer checks for renewed certificates hourly and restarts 3x-ui only when the certificate changes. Additional domains retain their own frontend certificates and use the validated primary backend SNI.
 

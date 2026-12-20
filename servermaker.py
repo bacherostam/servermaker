@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.2.3"
+VERSION = "2.2.4"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -1490,6 +1490,23 @@ def optional_ssh_guard(s):
 
 
 ALIAS_BLOCK = "\n# >>> SERMAKE clear alias >>>\nalias c='clear'\n# <<< SERMAKE clear alias <<<\n"
+SHELL_REFRESH_BLOCK = """
+# >>> SERMAKE interactive shell refresh >>>
+sermake() {
+    local _sm_before="${HOSTNAME:-}" _sm_after _sm_rc=0
+    command /usr/local/sbin/sermake "$@" || _sm_rc=$?
+    if (( _sm_rc == 0 )) && [[ $- == *i* && -t 0 && -t 1 ]] &&
+       [[ $# == 0 || "${1:-}" == "--install" ]]; then
+        _sm_after="$(hostname 2>/dev/null)" || _sm_after=""
+        if [[ -n "$_sm_before" && -n "$_sm_after" && "$_sm_before" != "$_sm_after" ]]; then
+            printf '\\n  Hostname updated: %s. Refreshing interactive Bash ...\\n' "$_sm_after"
+            exec /bin/bash -l
+        fi
+    fi
+    return "$_sm_rc"
+}
+# <<< SERMAKE interactive shell refresh <<<
+"""
 LEGACY_ALIAS = "\n# ServerMaker: clear terminal\nif ! alias c >/dev/null 2>&1; then alias c='clear'; fi\n"
 
 
@@ -1512,9 +1529,9 @@ def update_bashrc(account, remove=False):
             require(created and info.st_size == 0, f"Refusing to edit a root-owned user RC: {rc}")
             os.fchown(f.fileno(), account.pw_uid, account.pw_gid)
         before = f.read()
-        after = before.replace(ALIAS_BLOCK, "")
+        after = before.replace(ALIAS_BLOCK, "").replace(SHELL_REFRESH_BLOCK, "")
         if not remove:
-            after += ALIAS_BLOCK
+            after += SHELL_REFRESH_BLOCK + ALIAS_BLOCK
         if after != before:
             f.seek(0)
             f.write(after)
@@ -3194,7 +3211,8 @@ def provision(release, public_ip=None):
     print("  " + style("✓" if guard == "active" else "!", "green" if guard == "active" else "yellow")
           + f" Fail2ban: {guard}")
     print(f"  Panel  https://{s['panel']}{s['panel_path']}")
-    print("  Command: sermake   |   Alias: c (source ~/.bashrc for this session)")
+    print("  Command: sermake   |   Alias: c")
+    print("  A changed server hostname will refresh the interactive shell after exiting setup.")
     return True
 
 
