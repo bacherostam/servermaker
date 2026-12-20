@@ -208,7 +208,7 @@ class OfflineTests(unittest.TestCase):
             call_log.append(a)
             if a[:2] == ("ufw", "status"):
                 return "Status: inactive"
-            if a[:2] == ("ufw", "insert"):
+            if a[:2] == ("ufw", "prepend"):
                 raise sm.Failure("simulated firewall error")
             return ""
         def ok(*args):
@@ -230,7 +230,7 @@ class OfflineTests(unittest.TestCase):
                 pending = json.loads((d/"pending.json").read_text())
                 self.assertEqual(pending["ports"], [22, 2222])
                 timer = next(i for i, a in enumerate(call_log) if a[0] == "systemd-run")
-                firewall = next(i for i, a in enumerate(call_log) if a[:2] == ("ufw", "insert"))
+                firewall = next(i for i, a in enumerate(call_log) if a[:2] == ("ufw", "prepend"))
                 self.assertLess(timer, firewall)
                 self.assertFalse((d/"sshd").exists())
 
@@ -808,6 +808,76 @@ class IdempotentResetTests(unittest.TestCase):
                 self.assertTrue(sm.cleanup_without_state(reset=False))
                 alias.assert_called_once_with({})
                 manager.assert_called_once()
+
+
+class QuietUiAndUfwTests(unittest.TestCase):
+    def test_prepend_rules_on_empty_inactive_firewall(self):
+        with patch.object(sm,"run") as run:
+            sm.configure_ufw_ingress([22,2222],active=False)
+        calls=[c.args for c in run.call_args_list]
+        expected=[("ufw","prepend","allow",f"{port}/tcp","comment","ServerMaker")
+                  for port in (22,80,443,2222)]
+        self.assertEqual(calls[:4],expected)
+        self.assertEqual(calls[-3:],[("ufw","default","deny","incoming"),("ufw","default","allow","outgoing"),("ufw","--force","enable")])
+
+    def test_existing_active_ufw_keeps_policy_and_rules(self):
+        with patch.object(sm,"run") as run:
+            sm.configure_ufw_ingress([22],active=True)
+        calls=[c.args for c in run.call_args_list]
+        self.assertFalse(any(c[:2]==("ufw","default") for c in calls))
+        self.assertEqual(calls[:3],[("ufw","prepend","allow",f"{port}/tcp","comment","ServerMaker")
+                                    for port in (22,80,443)])
+        self.assertEqual(calls[-1],("ufw","--force","enable"))
+
+    def test_live_progress_reuses_one_row(self):
+        import io
+        import contextlib
+        import time
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        out=Terminal()
+        with contextlib.redirect_stdout(out),patch.dict(sm.os.environ,{"TERM":"xterm"}):
+            with sm.stage(1,2,"Installing Docker"):
+                time.sleep(.28)
+            with sm.stage(2,2,"Configuring SSL"):
+                time.sleep(.28)
+        screen=out.getvalue()
+        self.assertGreaterEqual(screen.count("\r\033[2K"),4)
+        self.assertEqual(screen.count("\n"),1)
+        self.assertNotIn("still working",screen)
+        self.assertIn("100%",screen)
+
+    def test_error_screen_shows_reason_without_log_tail(self):
+        import io
+        import contextlib
+        with tempfile.TemporaryDirectory() as d:
+            log=Path(d)/"diagnostic.log"
+            log.write_text("apt stdout that must not appear\n")
+            stderr=io.StringIO()
+            with patch.object(sm,"LOG_FILE",log),patch.object(sm,"REDACTIONS",set()),contextlib.redirect_stderr(stderr):
+                error=sm.Failure("SSH/firewall security could not be applied.",detail="ERROR: Invalid position '1'",recovery="Previous settings restored.")
+                sm.show_failure(error)
+            shown=stderr.getvalue()
+            self.assertIn("Invalid position '1'",shown)
+            self.assertIn("Previous settings restored.",shown)
+            self.assertIn(str(log),shown)
+            self.assertNotIn("apt stdout that must not appear",shown)
+            self.assertNotIn("Recent diagnostic log",shown)
+            self.assertIn("apt stdout that must not appear",log.read_text())
+
+    def test_command_error_extracts_one_reason_and_not_all_output(self):
+        import subprocess
+        import io
+        import contextlib
+        with tempfile.TemporaryDirectory() as d:
+            log=Path(d)/"diagnostic.log"
+            with patch.object(sm,"LOG_FILE",log),patch.object(sm.subprocess,"run",return_value=subprocess.CompletedProcess(
+                    ["ufw"],1,stdout="ordinary output\n",stderr="ERROR: Invalid position '1'\n")):
+                with self.assertRaises(sm.Failure) as raised:
+                    sm.run("ufw","prepend","allow","22/tcp")
+                self.assertEqual(raised.exception.detail,"ERROR: Invalid position '1'")
+                self.assertIn("ordinary output",log.read_text())
 
 
 if __name__ == "__main__":

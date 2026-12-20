@@ -37,7 +37,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.0.3"
+VERSION = "2.0.4"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -49,6 +49,8 @@ LOG_DIR = Path("/var/log/sermake")
 ARCHIVE_DIR = Path("/var/backups/sermake")
 LOG_FILE = None
 PROGRESS_ACTIVE = False
+PROGRESS_OPEN = False
+OUTPUT_LOCK = threading.RLock()
 REDACTIONS = set()
 XUI_IMAGE = "ghcr.io/mhsanaei/3x-ui:3.12.0"
 NPM_IMAGE = "jc21/nginx-proxy-manager:2.17.1"
@@ -60,7 +62,11 @@ os.umask(0o077)
 
 
 class Failure(Exception):
-    pass
+    def __init__(self, message, *, detail=None, recovery=None):
+        super().__init__(message)
+        self.detail = detail
+        self.recovery = recovery
+        self.step = None
 
 
 class SessionReplaced(BaseException):
@@ -360,10 +366,24 @@ def log(message):
             f.write(redact(message).rstrip() + "\n")
 
 
+def live_terminal():
+    return sys.stdout.isatty() and os.environ.get("TERM", "") != "dumb"
+
+
+def finish_progress_line(clear=False):
+    global PROGRESS_OPEN
+    with OUTPUT_LOCK:
+        if PROGRESS_OPEN:
+            print("\r\033[2K" if clear else "", end="" if clear else "\n", flush=True)
+            PROGRESS_OPEN = False
+
+
 def note(message, important=False):
     log(message)
     if important or not PROGRESS_ACTIVE:
-        print(style("  › ", "blue") + str(message), flush=True)
+        with OUTPUT_LOCK:
+            finish_progress_line(clear=PROGRESS_ACTIVE)
+            print(style("  › ", "blue") + str(message), flush=True)
 
 
 def require(condition, message):
@@ -391,19 +411,61 @@ def run(*args, capture=False, timeout=1200, quiet=False):
         log(p.stderr or "")
     log(f"{args[0]}: exit {p.returncode}")
     if p.returncode:
-        raise Failure(f"{args[0]} exited with code {p.returncode}.")
+        reason = None
+        if not quiet and not capture:
+            lines = (str(p.stderr or "") + "\n" + str(p.stdout or "")).splitlines()
+            for line in reversed(lines):
+                if re.search(r"(?i)\b(error|failed|cannot|denied|invalid|unable|conflict)\b", line):
+                    # Some CLI error messages contain secret-valued arguments. A single
+                    # redacted diagnostic is enough; full output stays in the root log.
+                    reason = redact(line.strip())[:220]
+                    break
+        raise Failure(f"{args[0]} exited with code {p.returncode}.", detail=reason)
     return p.stdout if capture else ""
 
 
 def show_failure(exc):
+    finish_progress_line(clear=True)
     message = str(exc) if isinstance(exc, Failure) else type(exc).__name__
-    print(style("  ERROR: ", "red") + message, file=sys.stderr)
+    step = getattr(exc, "step", None)
+    if step:
+        message = f"{step}: {message}"
+    message = redact(message)
+    print(style("  ✗ ERROR ", "red") + message, file=sys.stderr, flush=True)
     log("ERROR: " + message)
+    detail = getattr(exc, "detail", None)
+    if detail:
+        detail = redact(detail).replace("\n", " ")[:220]
+        log("Reason: " + detail)
+        print(f"    Reason: {detail}", file=sys.stderr)
+    recovery = getattr(exc, "recovery", None)
+    if recovery:
+        print(f"    Recovery: {redact(recovery)}", file=sys.stderr)
+        log("Recovery: " + recovery)
     if LOG_FILE:
-        print(style("  Recent diagnostic log:", "dim"), file=sys.stderr)
-        for line in LOG_FILE.read_text(errors="replace").splitlines()[-18:]:
-            print("  " + line[:500], file=sys.stderr)
-        print(f"  Full log: {LOG_FILE}", file=sys.stderr)
+        print(style("    Details: ", "dim") + str(LOG_FILE), file=sys.stderr)
+
+
+def render_progress(index, total, label, elapsed=0, frame=0, *, complete=False):
+    global PROGRESS_OPEN
+    columns = max(28, shutil.get_terminal_size((80, 24)).columns)
+    width = 24 if columns >= 105 else 16 if columns >= 72 else 8
+    completed = index if complete else index - 1
+    count = completed * width // total
+    bar = style("━" * count, "green") + style("─" * (width - count), "dim")
+    pct = completed * 100 // total
+    clock = f"{elapsed // 60:02d}:{elapsed % 60:02d}"
+    spinner = style("✓", "green") if complete else style("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[frame % 10], "blue")
+    # Keep the entire row inside the terminal's width; no wrapping during polling.
+    available = max(4, columns - width - 20)
+    short_label = label if len(label) <= available else label[:available - 1] + "…"
+    line = f"  [{bar}] {pct:3d}% {spinner} {short_label} {style(clock, 'dim')}"
+    with OUTPUT_LOCK:
+        if live_terminal():
+            print("\r\033[2K" + line, end="", flush=True)
+            PROGRESS_OPEN = True
+        else:
+            print(line, flush=True)
 
 
 @contextlib.contextmanager
@@ -411,26 +473,29 @@ def stage(index, total, label):
     global PROGRESS_ACTIVE
     old = PROGRESS_ACTIVE
     PROGRESS_ACTIVE = True
-    width = 24
-    count = (index - 1) * width // total
-    bar = style("━" * count, "green") + style("─" * (width - count), "dim")
-    line = f"  [{bar}] {(index-1)*100//total:3d}%  {label} ..."
-    print(line, flush=True)
     log(f"STEP {index}/{total}: {label}")
-    # Discrete progress reflects completed stages, not invented download percentages.
-    # A heartbeat keeps long certificate requests/downloads visibly alive.
     stop = threading.Event()
     started = time.monotonic()
+    interactive = live_terminal()
+    render_progress(index, total, label)
+
     def heartbeat():
-        while not stop.wait(10):
-            print(f"    {label}: still working ({int(time.monotonic() - started)}s)", flush=True)
+        frame = 0
+        while not stop.wait(0.25):
+            frame += 1
+            render_progress(index, total, label, int(time.monotonic() - started), frame)
+
     worker = threading.Thread(target=heartbeat, daemon=True)
-    if sys.stdout.isatty():
+    if interactive:
         worker.start()
+    success = False
     try:
         yield
-    except BaseException:
+        success = True
+    except BaseException as exc:
         log(f"FAILED: {label}")
+        if isinstance(exc, Failure) and not exc.step:
+            exc.step = label
         raise
     else:
         log(f"OK: {label}")
@@ -439,6 +504,15 @@ def stage(index, total, label):
         if worker.is_alive():
             worker.join()
         PROGRESS_ACTIVE = old
+        if not success:
+            finish_progress_line(clear=True)
+        elif interactive:
+            render_progress(index, total, label, int(time.monotonic() - started), complete=True)
+            if index == total:
+                finish_progress_line()
+        elif index == total:
+            # Pipes/files cannot show a live animation; one final completion line.
+            render_progress(index, total, label, int(time.monotonic() - started), complete=True)
 
 
 def compose(*args, capture=False, quiet=False):
@@ -1033,9 +1107,9 @@ def optional_ssh_guard(s):
             log(run("journalctl", "-u", "fail2ban", "-n", "50", "--no-pager", capture=True, timeout=15))
         except Failure:
             pass
-        note(f"WARNING: Fail2ban could not be verified ({exc}). Application setup will continue. Retry from SSH & firewall security.", important=True)
+        note("WARNING: Fail2ban not ready; applications will continue installing. Retry from SSH & firewall security.", important=True)
         if LOG_FILE:
-            note(f"Fail2ban diagnostics: {LOG_FILE}", important=True)
+            note(f"Details: {LOG_FILE}", important=True)
         return False
 
 
@@ -1718,6 +1792,17 @@ def confirm_security(nonce):
         note("Security confirmation accepted. Rollback timer cancelled; firewall persistence enabled.")
 
 
+def configure_ufw_ingress(ports, active):
+    for port in sorted(set(ports + [80, 443])):
+        # UFW's prepend works on an empty ruleset and orders each IP family.
+        # Existing earlier broad denies cannot override the required SSH allow.
+        run("ufw", "prepend", "allow", f"{port}/tcp", "comment", "ServerMaker")
+    if not active:
+        run("ufw", "default", "deny", "incoming")
+        run("ufw", "default", "allow", "outgoing")
+    run("ufw", "--force", "enable")
+
+
 def secure_host(s, approved=False, interactive_keys=True):
     require(s["phase"] == "complete", "Complete application provisioning before securing the host.")
     previous = CONFIRMED.exists()
@@ -1751,10 +1836,12 @@ def secure_host(s, approved=False, interactive_keys=True):
     effective = ssh_effective(user, connection)
     ports = sorted(set([int(connection[3])] + [int(p) for p in effective.get("port", [])]))
     require(all(0 < p <= 65535 for p in ports), "Invalid SSH ports.")
-    note(f"Security plan: retain SSH port(s) {ports}; permit TCP 80/443; preserve local NPM access via SSH tunnel.")
-    if previous:
-        note("The existing firewall remains unchanged; upgrade SSH to key-only authentication.")
-    note("When activated, a new SSH session must confirm within 8 minutes or SSH/UFW/Docker rules will roll back.")
+    plan = f"SSH ports {ports}; TCP 80/443; local NPM via SSH tunnel; automatic 8-minute rollback."
+    log("Security plan: " + plan)
+    if not approved:
+        note("Security plan: " + plan)
+        if previous:
+            note("The existing firewall remains unchanged; upgrade SSH to key-only authentication.")
     if not approved:
         require(yes("Apply host firewall and SSH hardening with timed rollback?"), "Security setup skipped.")
     key_only = public_key_setup(user, effective) if interactive_keys else False
@@ -1765,7 +1852,7 @@ def secure_host(s, approved=False, interactive_keys=True):
         note("Key-only upgrade skipped. Existing confirmed security configuration retained.")
         return
     if not key_only:
-        note("No confirmed key-only setup requested. Password login will remain unchanged to prevent lockout.")
+        log("SSH password login retained to protect existing access.")
     # Install UFW before snapshot (Ubuntu package defaults to inactive). Never reset existing active rules.
     if not shutil.which("ufw"):
         run("apt-get", "update")
@@ -1775,82 +1862,81 @@ def secure_host(s, approved=False, interactive_keys=True):
     if previous:
         require(active, "Previously confirmed UFW is inactive; inspect before upgrading SSH.")
     if active:
-        note("Existing active UFW policy/rules will be preserved; only required allow rules are added.")
+        log("Existing UFW rules/policy retained; adding required allow rules.")
     else:
-        note("UFW inactive: enabling deny-incoming / allow-outgoing policy. Existing rules are retained.")
+        log("UFW inactive: enabling deny-incoming / allow-outgoing while retaining existing rules.")
     nonce = secrets.token_hex(12)
     unit = "servermaker-security-rollback-" + nonce[:12]
-    with security_lock():
-        snapshot = SECURITY_DIR / ("snapshot-" + nonce)
-        snapshot.mkdir(mode=0o700)
-        shutil.copytree("/etc/ufw", snapshot / "ufw", symlinks=True)
-        shutil.copy2("/etc/default/ufw", snapshot / "ufw-default")
-        if previous or retained_ssh:
-            shutil.copy2(SSH_DROPIN, snapshot / "ssh-dropin")
-        if previous:
-            shutil.copy2(CONFIRMED, snapshot / "confirmed")
-        d = {"nonce": nonce, "unit": unit, "user": user, "ports": ports, "ufw_active": active,
-             "key_only": key_only, "connection": connection, "stage": "armed", "previous_confirmed": previous,
-             "retained_ssh": retained_ssh}
-        atomic_text(PENDING, json.dumps(d))
-        # Arm BEFORE changing either sshd or UFW; survives the current session disconnecting.
-        try:
-            run("systemd-run", "--unit=" + unit, "--on-active=8min", "--timer-property=AccuracySec=1s",
-                "/usr/local/sbin/servermaker", "--rollback-security", nonce)
-            require(ok("systemctl", "is-active", "--quiet", unit + ".timer"), "Rollback timer did not activate.")
-        except Failure:
-            PENDING.unlink()
-            raise
-        try:
-            if not previous:
-                for port in sorted(set(ports + [80, 443])):
-                    # Insert allow rules first; existing earlier broad denies cannot lock SSH out.
-                    run("ufw", "insert", "1", "allow", f"{port}/tcp", "comment", "ServerMaker")
-                if not active:
-                    run("ufw", "default", "deny", "incoming")
-                    run("ufw", "default", "allow", "outgoing")
-                run("ufw", "--force", "enable")
-                docker_firewall_apply()
-            else:
-                docker_firewall_apply(allow_existing=True)
-            config = {"pubkeyauthentication": "yes", "permitemptypasswords": "no",
-                      "maxauthtries": "4", "logingracetime": "30",
-                      "x11forwarding": "no", "allowagentforwarding": "no",
-                      "allowtcpforwarding": "local"}
-            if key_only:
-                config.update({"passwordauthentication": "no", "kbdinteractiveauthentication": "no",
-                               "permitrootlogin": "prohibit-password"})
-            atomic_text(SSH_DROPIN, "# ServerMaker managed SSH policy\n" +
-                        "".join(f"{key} {value}\n" for key, value in config.items()), 0o644)
-            run("/usr/sbin/sshd", "-t", quiet=True)
-            effective = ssh_effective(user, connection)
-            for key, value in config.items():
-                actual = effective.get(key, [])
-                # OpenSSH's effective printout may canonicalize prohibit-password.
-                allowed = {value, "without-password"} if key == "permitrootlogin" else {value}
-                require(len(actual) == 1 and actual[0] in allowed,
-                        f"SSH effective setting {key} differs; another config takes precedence.")
-            run("systemctl", "reload", "ssh.service")
-            verify_origin(s)
-            d["stage"] = "awaiting-confirmation"
+    with stage(1, 1, "Applying SSH and firewall policy"):
+        with security_lock():
+            snapshot = SECURITY_DIR / ("snapshot-" + nonce)
+            snapshot.mkdir(mode=0o700)
+            shutil.copytree("/etc/ufw", snapshot / "ufw", symlinks=True)
+            shutil.copy2("/etc/default/ufw", snapshot / "ufw-default")
+            if previous or retained_ssh:
+                shutil.copy2(SSH_DROPIN, snapshot / "ssh-dropin")
+            if previous:
+                shutil.copy2(CONFIRMED, snapshot / "confirmed")
+            d = {"nonce": nonce, "unit": unit, "user": user, "ports": ports, "ufw_active": active,
+                 "key_only": key_only, "connection": connection, "stage": "armed", "previous_confirmed": previous,
+                 "retained_ssh": retained_ssh}
             atomic_text(PENDING, json.dumps(d))
-        except (Failure, OSError, KeyboardInterrupt) as exc:
-            note(f"Security change stopped: {exc if isinstance(exc, Failure) else type(exc).__name__}")
-            # Leave locked scope before rollback acquires the same lock.
-            failure = True
-        else:
-            failure = False
-    if failure:
-        rollback_security(nonce)
-        raise Failure("Security setup failed; previous policy restored.")
-    note("IMPORTANT: leave this SSH session open.", important=True)
+            # Arm BEFORE changing either sshd or UFW; survives the current session disconnecting.
+            try:
+                run("systemd-run", "--unit=" + unit, "--on-active=8min", "--timer-property=AccuracySec=1s",
+                    "/usr/local/sbin/servermaker", "--rollback-security", nonce)
+                require(ok("systemctl", "is-active", "--quiet", unit + ".timer"), "Rollback timer did not activate.")
+            except Failure:
+                PENDING.unlink()
+                raise
+            try:
+                if not previous:
+                    configure_ufw_ingress(ports, active)
+                    docker_firewall_apply()
+                else:
+                    docker_firewall_apply(allow_existing=True)
+                config = {"pubkeyauthentication": "yes", "permitemptypasswords": "no",
+                          "maxauthtries": "4", "logingracetime": "30",
+                          "x11forwarding": "no", "allowagentforwarding": "no",
+                          "allowtcpforwarding": "local"}
+                if key_only:
+                    config.update({"passwordauthentication": "no", "kbdinteractiveauthentication": "no",
+                                   "permitrootlogin": "prohibit-password"})
+                atomic_text(SSH_DROPIN, "# ServerMaker managed SSH policy\n" +
+                            "".join(f"{key} {value}\n" for key, value in config.items()), 0o644)
+                run("/usr/sbin/sshd", "-t", quiet=True)
+                effective = ssh_effective(user, connection)
+                for key, value in config.items():
+                    actual = effective.get(key, [])
+                    # OpenSSH's effective printout may canonicalize prohibit-password.
+                    allowed = {value, "without-password"} if key == "permitrootlogin" else {value}
+                    require(len(actual) == 1 and actual[0] in allowed,
+                            f"SSH effective setting {key} differs; another config takes precedence.")
+                run("systemctl", "reload", "ssh.service")
+                verify_origin(s)
+                d["stage"] = "awaiting-confirmation"
+                atomic_text(PENDING, json.dumps(d))
+            except (Failure, OSError, KeyboardInterrupt) as exc:
+                log(f"Security change stopped: {exc if isinstance(exc, Failure) else type(exc).__name__}")
+                # Leave locked scope before rollback acquires the same lock.
+                failure = exc
+            else:
+                failure = None
+        if failure is not None:
+            rollback_security(nonce)
+            reason = getattr(failure, "detail", None) or (str(failure) if isinstance(failure, Failure) else type(failure).__name__)
+            raise Failure("SSH/firewall security could not be applied.", detail=reason,
+                          recovery="Previous SSH and firewall settings restored; applications unaffected.")
+    print("\n" + style("  Verify a second SSH connection (8 minutes)", "bold"))
+    print("  Keep this terminal open. In a separate terminal run:")
     method = "-o PreferredAuthentications=publickey -o PasswordAuthentication=no " if key_only else ""
-    note(f"Open a SECOND terminal and connect: ssh {method}-p {connection[3]} {user}@{s['public_ip']}", important=True)
-    note("In that NEW SSH session run:", important=True)
-    print(f'  sudo env SSH_CONNECTION="$SSH_CONNECTION" /usr/local/sbin/servermaker --confirm-security {nonce}', flush=True)
+    print(f"    ssh {method}-p {connection[3]} {user}@{s['public_ip']}", flush=True)
+    print("  Then in the NEW ssh session run:")
     if user == "root":
-        print(f"  (as root: /usr/local/sbin/servermaker --confirm-security {nonce})", flush=True)
-    note("Waiting up to 8 minutes. If a new session cannot connect, do nothing; timed rollback restores access.", important=True)
+        print(f"    /usr/local/sbin/servermaker --confirm-security {nonce}", flush=True)
+    else:
+        print(f'    sudo env SSH_CONNECTION="$SSH_CONNECTION" /usr/local/sbin/servermaker --confirm-security {nonce}', flush=True)
+    print("  If connection fails, wait for automatic rollback.", flush=True)
     deadline = time.monotonic() + 480
     try:
         while PENDING.exists() and time.monotonic() < deadline:
@@ -2011,8 +2097,8 @@ def provision(release, public_ip=None):
         write_results(s)
         s["phase"] = "complete"
         save_state(s)
-    print(style("  [" + "━" * 24 + "] 100%  Application installation complete", "green"))
-    print("\n" + style("  Host security verification", "bold"))
+    print(style("  ✓ Application installed", "green"))
+    print("\n" + style("  SSH & firewall verification", "bold"))
     try:
         # Keep the second-SSH instructions visible; suppress routine package output only.
         if s.get("mode") == "simple":
@@ -2021,11 +2107,16 @@ def provision(release, public_ip=None):
             secure_host(s)
     except Failure as exc:
         show_failure(exc)
-        note("Application setup is complete. Host security is not newly verified; retry from the menu.")
-    print("\n" + style("  Installation complete", "green"))
-    note(f"Panel: https://{s['panel']}{s['panel_path']}")
-    note("Run sermake to manage this server. Use the credentials menu to view private details.")
-    note("For the current Bash session: source ~/.bashrc")
+    print("\n" + style("  Installation summary", "bold"))
+    print("  " + style("✓", "green") + " Applications / HTTPS / DNS: ready")
+    security_verified = CONFIRMED.exists()
+    print("  " + style("✓" if security_verified else "!", "green" if security_verified else "yellow")
+          + (" SSH / firewall: verified" if security_verified else " SSH / firewall: not verified — retry from menu"))
+    guard = s.get("ssh_guard_status", "not verified")
+    print("  " + style("✓" if guard == "active" else "!", "green" if guard == "active" else "yellow")
+          + f" Fail2ban: {guard}")
+    print(f"  Panel  https://{s['panel']}{s['panel_path']}")
+    print("  Command: sermake   |   Alias: c (source ~/.bashrc for this session)")
     return True
 
 
@@ -2325,7 +2416,7 @@ def cleanup(s, reset=False, confirmed=False):
         shutil.rmtree(ROOT)
         if not reset:
             uninstall_manager_files()
-    print(style("  [" + "━" * 24 + "] 100%  Managed cleanup complete", "green"))
+    print(style("  ✓ Managed cleanup complete", "green"))
     if remaining_dns:
         note(f"WARNING: {len(remaining_dns)} DNS record(s) were not removed. IDs saved in {archived / 'dns-records.json'}.")
     if reset:
@@ -2512,7 +2603,7 @@ def main():
             note("Host preflight passed. No changes were made.")
         return
     start_log()
-    with main_lock(takeover=args.reset or args.uninstall):
+    with main_lock(takeover=args.reset or args.uninstall or args.security):
         if args.reset or args.uninstall:
             if args.reset:
                 # The shell convenience must survive reset and any interrupted installation.
@@ -2552,7 +2643,7 @@ def main():
                     if s.get("ssh_guard") and s.get("ssh_guard_status") != "active":
                         with stage(1, 1, "Verifying Fail2ban"):
                             optional_ssh_guard(s)
-                    secure_host(s)
+                    secure_host(s, approved=True, interactive_keys=s.get("mode") != "simple")
             return
         # Bootstrap, or the legacy downloaded Python script, starts/resumes the wizard.
         # Installed CLI opens the persistent menu instead.
@@ -2575,7 +2666,7 @@ if __name__ == "__main__":
     try:
         main()
     except SessionReplaced:
-        print("\n  SERMAKE session replaced by a newer reset/uninstall request.", flush=True)
+        print("\n  SERMAKE session replaced by a newer maintenance request.", flush=True)
         sys.exit(0)
     except (Failure, KeyboardInterrupt, EOFError, ValueError, OSError, SyntaxError) as exc:
         show_failure(exc)
