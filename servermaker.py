@@ -40,7 +40,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -1162,8 +1162,20 @@ def forget_tokens():
         TOKEN_DIR.rmdir()
 
 
+def simple_ssl_zone_check(s, dns_token, zone_id):
+    """Do not automatically change SSL for a zone hosting unrelated proxied sites."""
+    records = cf(dns_token, f"/zones/{zone_id}/dns_records?proxied=true&per_page=100&page=1")
+    require(isinstance(records, list) and len(records) < 100 and
+            all(isinstance(r, dict) and r.get("proxied") is True
+                and r.get("type") == "A" and r.get("name") == s["proxy"]
+                and r.get("content") == s["public_ip"] for r in records),
+            "Simple Install cannot safely change this zone to Full (strict): "
+            "other proxied DNS records exist or could not be verified. "
+            "Use Advanced Install to review the change, or verify those origins and set Full (strict) in Cloudflare.")
+
+
 def cloudflare_ssl_plan(s, dns_token, zone_id):
-    """Read the real zone mode; request authority before any zone-wide change.
+    """Read the real zone mode; in Simple mode safely plan an automatic upgrade.
 
     A separate settings token is optional and is never handed to NPM.
     Verified tokens are stored locally in the root-only credential store.
@@ -1206,10 +1218,16 @@ def cloudflare_ssl_plan(s, dns_token, zone_id):
     if auto == "auto":
         require(automatic.get("editable") is not False, "Automatic SSL mode cannot be changed on this zone.")
     note(f"Cloudflare automatic SSL setting: {auto}.")
-    require(yes(f"Change the WHOLE zone {s['zone']} SSL mode from {mode} to Full (strict) after origin TLS passes? "
-                "Other proxied origins must already have valid certificates"),
-            "SSL change declined; orange-cloud provisioning stopped without changing zone settings.")
-    return {"token": token, "original": mode, "auto": auto}
+    simple = s.get("mode") == "simple"
+    if simple:
+        simple_ssl_zone_check(s, dns_token, zone_id)
+        note("Full (strict) will be set automatically after origin TLS verification.")
+    else:
+        require(yes(f"Change the WHOLE zone {s['zone']} SSL mode from {mode} to Full (strict) after origin TLS passes? "
+                    "Other proxied origins must already have valid certificates"),
+                "SSL change declined; orange-cloud provisioning stopped without changing zone settings.")
+    return {"token": token, "original": mode, "auto": auto,
+            "simple_dns_token": dns_token if simple else None}
 
 
 def cloudflare_ssl_apply(s, zone_id, plan):
@@ -1227,6 +1245,8 @@ def cloudflare_ssl_apply(s, zone_id, plan):
             "Cloudflare SSL mode changed since preflight; rerun to review the new setting.")
     auto = cf(token, auto_path).get("value")
     require(auto == plan["auto"], "Cloudflare automatic SSL mode changed since preflight; rerun to review.")
+    if plan.get("simple_dns_token"):
+        simple_ssl_zone_check(s, plan["simple_dns_token"], zone_id)
     switched_auto = False
     try:
         if auto == "auto":
@@ -2805,7 +2825,8 @@ def provision(release, public_ip=None):
         print(f"  Fail2ban          {'Enabled' if s['ssh_guard'] else 'Skipped'}")
         print("  SSH / Firewall    Preserve SSH ports, automatic local checks and rollback")
         print("  Certificates      Let's Encrypt DNS-01 / automatic renewal")
-        require(yes("Start installation?"), "Installation cancelled before creating state.")
+        if s.get("mode") != "simple":
+            require(yes("Start installation?"), "Installation cancelled before creating state.")
         ROOT.mkdir(mode=0o700)
         save_state(s)
     install_local_command()

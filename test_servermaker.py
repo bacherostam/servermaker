@@ -289,6 +289,45 @@ class OfflineTests(unittest.TestCase):
             with self.assertRaises(sm.Failure):
                 sm.cloudflare_ssl_plan(s, "fake", "zone")
 
+    def test_simple_ssl_automatically_upgrades_only_after_origin_stage(self):
+        s = state()
+        s.update(mode="simple", proxied=True)
+        values = {"ssl": "full", "ssl_automatic_mode": "auto"}
+        writes = []
+        def mock(token, path, method="GET", body=None):
+            name = path.rsplit("/", 1)[-1]
+            if name.startswith("dns_records?"):
+                return [{"type": "A", "name": s["proxy"], "content": s["public_ip"], "proxied": True}]
+            if method == "PATCH":
+                writes.append((name, body["value"]))
+                values[name] = body["value"]
+            return {"value": values[name], "editable": True}
+        with patch.object(sm, "cf", side_effect=mock), patch.object(sm, "yes") as ask:
+            plan = sm.cloudflare_ssl_plan(s, "fake", "zone")
+            self.assertEqual(writes, [])
+            sm.cloudflare_ssl_apply(s, "zone", plan)
+            self.assertEqual(writes, [("ssl_automatic_mode", "custom"), ("ssl", "strict")])
+            ask.assert_not_called()
+
+    def test_simple_ssl_does_not_change_other_proxied_hosts(self):
+        s = state()
+        s.update(mode="simple", proxied=True)
+        records = [{"type": "CNAME", "name": "other.example.com", "content": "other.net", "proxied": True}]
+        def mock(token, path, method="GET", body=None):
+            self.assertEqual(method, "GET")
+            if "dns_records?" in path:
+                return records
+            return {"value": "full" if path.endswith("/ssl") else "auto", "editable": True}
+        with patch.object(sm, "cf", side_effect=mock), patch.object(sm, "yes") as ask:
+            with self.assertRaisesRegex(sm.Failure, "other proxied DNS"):
+                sm.cloudflare_ssl_plan(s, "fake", "zone")
+            records.clear()
+            plan = sm.cloudflare_ssl_plan(s, "fake", "zone")
+            records.append({"type": "A", "name": "*.example.com", "content": "192.0.2.1", "proxied": True})
+            with self.assertRaisesRegex(sm.Failure, "other proxied DNS"):
+                sm.cloudflare_ssl_apply(s, "zone", plan)
+            ask.assert_not_called()
+
     def test_ssl_failed_update_restores_automatic_if_original_unchanged(self):
         s = state()
         s["proxied"] = True
@@ -378,6 +417,22 @@ class SermakeTests(unittest.TestCase):
             self.assertEqual(s["public_ip"], "8.8.8.8")
             self.assertEqual(s["mode"], "simple")
             self.assertEqual(s["ports"], {})
+
+    def test_simple_install_skips_redundant_start_confirmation(self):
+        s = state()
+        s.update(mode="simple", phase="prepared", ssh_guard=True, proxied=True)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)/"managed"
+            with patch.multiple(sm, ROOT=root, STATE=root/"state.json", PENDING=root/"pending.json"), \
+                 patch.object(sm, "install_mode", return_value="simple"), patch.object(sm, "new_state", return_value=s), \
+                 patch.object(sm, "check_ports"), patch.object(sm, "check_launcher_paths"), \
+                 patch.object(sm, "dns_token_for", return_value=("fake", "zone")), patch.object(sm, "resolve_admin_email"), \
+                 patch.object(sm, "dns_plan"), patch.object(sm, "cloudflare_ssl_plan"), patch.object(sm, "save_state") as save, \
+                 patch.object(sm, "yes") as ask, patch.object(sm, "install_local_command", side_effect=sm.Failure("stop before install")):
+                with self.assertRaisesRegex(sm.Failure, "stop before install"):
+                    sm.provision({})
+                ask.assert_not_called()
+                save.assert_called_once_with(s)
 
     def test_advanced_ports_drive_compose_and_local_npm(self):
         with patch.object(sm, "ask", side_effect=["example.com", "panel.example.com", "node.example.com",
