@@ -241,6 +241,84 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(network["driver_opts"]["com.docker.network.bridge.name"], "br-servermaker")
         self.assertFalse(network["enable_ipv6"])
 
+    def test_ssl_mode_dns_only_skips_cf_settings(self):
+        s = state()
+        s["proxied"] = False
+        with patch.object(sm, "cf") as cf:
+            plan = sm.cloudflare_ssl_plan(s, "fake", "zone")
+            sm.cloudflare_ssl_apply(s, "zone", plan)
+            cf.assert_not_called()
+
+    def test_ssl_strict_no_patch(self):
+        s = state()
+        s["proxied"] = True
+        with patch.object(sm, "cf", return_value={"value": "strict"}) as cf, patch.object(sm, "yes") as ask:
+            plan = sm.cloudflare_ssl_plan(s, "fake", "zone")
+            sm.cloudflare_ssl_apply(s, "zone", plan)
+            self.assertEqual(cf.call_count, 2)
+            self.assertTrue(all(len(c.args) == 2 for c in cf.call_args_list))
+            ask.assert_not_called()
+
+    def test_ssl_automatic_mode_change_deferred_and_verified(self):
+        s = state()
+        s["proxied"] = True
+        values = {"ssl":"flexible", "ssl_automatic_mode":"auto"}
+        writes = []
+        def mock(token, path, method="GET", body=None):
+            name = path.rsplit("/", 1)[-1]
+            if method == "PATCH":
+                writes.append((name, body["value"]))
+                values[name] = body["value"]
+            return {"value": values[name], "editable":True}
+        with patch.object(sm, "cf", side_effect=mock), patch.object(sm, "yes", return_value=True):
+            plan = sm.cloudflare_ssl_plan(s, "fake", "zone")
+            self.assertEqual(writes, [])
+            sm.cloudflare_ssl_apply(s, "zone", plan)
+            self.assertEqual(writes, [("ssl_automatic_mode","custom"), ("ssl","strict")])
+            self.assertEqual(values["ssl"], "strict")
+            sm.cloudflare_ssl_apply(s, "zone", plan)
+            self.assertEqual(len(writes), 2)
+
+    def test_ssl_plan_declined_is_read_only(self):
+        s = state()
+        s["proxied"] = True
+        def mock(token, path, method="GET", body=None):
+            self.assertEqual(method, "GET")
+            return {"value":"full" if path.endswith("/ssl") else "custom"}
+        with patch.object(sm, "cf", side_effect=mock), patch.object(sm, "yes", return_value=False):
+            with self.assertRaises(sm.Failure):
+                sm.cloudflare_ssl_plan(s, "fake", "zone")
+
+    def test_ssl_failed_update_restores_automatic_if_original_unchanged(self):
+        s = state()
+        s["proxied"] = True
+        values = {"ssl":"full","ssl_automatic_mode":"auto"}
+        def mock(token, path, method="GET", data=None):
+            name = path.rsplit("/", 1)[-1]
+            if method == "PATCH":
+                if name == "ssl":
+                    raise sm.Failure("mock denied edit")
+                values[name] = data["value"]
+            return {"value":values[name], "editable":True}
+        with patch.object(sm, "cf", side_effect=mock), patch.object(sm, "yes", return_value=True):
+            plan = sm.cloudflare_ssl_plan(s, "fake", "zone")
+            with self.assertRaises(sm.Failure):
+                sm.cloudflare_ssl_apply(s, "zone", plan)
+            self.assertEqual(values, {"ssl":"full","ssl_automatic_mode":"auto"})
+
+    def test_ssl_separate_settings_token(self):
+        s = state()
+        s["proxied"] = True
+        def mock(token, path, method="GET", body=None):
+            if token == "dns":
+                raise sm.Failure("HTTP 403")
+            self.assertEqual(token, "settings")
+            return {"value":"strict"}
+        with patch.object(sm, "cf", side_effect=mock), patch.object(sm.getpass,"getpass",return_value="settings"):
+            plan = sm.cloudflare_ssl_plan(s, "dns", "zone")
+            self.assertEqual(plan["token"], "settings")
+            sm.cloudflare_ssl_apply(s, "zone", plan)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
