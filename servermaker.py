@@ -18,6 +18,7 @@ import re
 import secrets
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -35,7 +36,9 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.0.0"
+VERSION = "2.0.1"
+TOKEN_DIR = Path("/etc/sermake")
+TOKEN_FILE = TOKEN_DIR / "cloudflare.json"
 REPO_RAW = "https://raw.githubusercontent.com/bacherostam/servermaker/main/"
 LOG_DIR = Path("/var/log/sermake")
 ARCHIVE_DIR = Path("/var/backups/sermake")
@@ -378,22 +381,148 @@ def dns_plan(s, token, zone_id):
     return plan
 
 
-def cloudflare_preflight(s, token):
+def resolve_cloudflare_zone(token, zone):
     require(bool(token) and "\n" not in token and "\r" not in token,
             "A scoped Cloudflare API token is required.")
-    zones = cf(token, "/zones?" + urllib.parse.urlencode({"name": s["zone"], "status": "active"}))
-    zones = [z for z in zones if z["name"] == s["zone"]]
+    zones = cf(token, "/zones?" + urllib.parse.urlencode({"name": zone, "status": "active"}))
+    zones = [z for z in zones if z["name"] == zone]
     require(len(zones) == 1, "Cloudflare zone not found/active; verify nameservers and permissions.")
-    zone_id = zones[0]["id"]
+    return zones[0]["id"]
+
+
+def cloudflare_preflight(s, token):
+    zone_id = resolve_cloudflare_zone(token, s["zone"])
     dns_plan(s, token, zone_id)
     return zone_id
+
+
+def read_private_text(path, max_bytes=65536):
+    # No symlink traversal of the final file, and never read group/world-readable
+    # credentials. The caller must likewise trust the enclosing directory.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding="utf-8") as f:
+        info = os.fstat(f.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and not info.st_mode & 0o077 and info.st_size <= max_bytes,
+                f"Unsafe credential file: {path}")
+        return f.read(max_bytes + 1)
+
+
+def token_cache():
+    if not TOKEN_FILE.exists() and not TOKEN_FILE.is_symlink():
+        return {}
+    private_directory(TOKEN_DIR)
+    data = json.loads(read_private_text(TOKEN_FILE, 1024 * 1024))
+    require(isinstance(data, dict) and all(isinstance(v, dict) for v in data.values()),
+            "Invalid Cloudflare credential store.")
+    # Register secrets before any operation can emit diagnostics.
+    for values in data.values():
+        for key in ("dns", "settings"):
+            if isinstance(values.get(key), str):
+                REDACTIONS.add(values[key])
+    return data
+
+
+def remember_token(zone, kind, token):
+    require(kind in {"dns", "settings"} and re.fullmatch(r"[A-Za-z0-9_-]+", token),
+            "Invalid Cloudflare token format.")
+    private_directory(TOKEN_DIR)
+    data = token_cache()
+    data.setdefault(fqdn(zone), {})[kind] = token
+    REDACTIONS.add(token)
+    atomic_text(TOKEN_FILE, json.dumps(data, indent=2) + "\n", 0o600)
+
+
+def legacy_npm_tokens():
+    """Recover previous SERMAKE DNS-01 tokens from NPM's private renewal files."""
+    directory = ROOT / "npm" / "letsencrypt" / "credentials"
+    if any(p.is_symlink() for p in (ROOT, ROOT / "npm", ROOT / "npm" / "letsencrypt", directory)):
+        return []
+    tokens = []
+    def collect(content):
+        if not isinstance(content, str):
+            return
+        matches = re.findall(r"(?m)^\s*dns_cloudflare_api_token\s*=\s*([A-Za-z0-9_-]+)\s*$", content)
+        for token in matches:
+            REDACTIONS.add(token)
+            if token not in tokens:
+                tokens.append(token)
+    if directory.is_dir():
+        for path in sorted(directory.glob("credentials-*")):
+            if not re.fullmatch(r"credentials-\d+", path.name):
+                continue
+            try:
+                collect(read_private_text(path))
+            except (OSError, Failure, UnicodeError):
+                continue
+    # Fallback: NPM stores the certificate provider credentials in its own SQLite
+    # metadata, even if a renewal file has been removed. Read only the managed
+    # database, with a read-only connection; the value never reaches logs/stdout.
+    data_dir = ROOT / "npm" / "data"
+    database = data_dir / "database.sqlite"
+    try:
+        if (ROOT.is_dir() and ROOT.stat().st_uid == os.geteuid()
+                and not ROOT.stat().st_mode & 0o077 and not data_dir.is_symlink()
+                and database.is_file() and not database.is_symlink()
+                and database.stat().st_uid == os.geteuid()):
+            with contextlib.closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("PRAGMA trusted_schema=OFF")
+                rows = db.execute("SELECT meta FROM certificate WHERE provider = 'letsencrypt' AND is_deleted = 0 LIMIT 200")
+                for (raw,) in rows:
+                    try:
+                        meta = json.loads(raw)
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(meta, dict) and meta.get("dns_provider") == "cloudflare":
+                        collect(meta.get("dns_provider_credentials"))
+    except (OSError, sqlite3.Error):
+        pass
+    return tokens
+
+
+def dns_token_for(zone, *, allow_prompt=True, expected_zone_id=None):
+    """Reuse a verified cached or legacy Certbot token; never prompt on cleanup."""
+    zone = fqdn(zone)
+    stored = token_cache().get(zone, {}).get("dns")
+    candidates = ([stored] if isinstance(stored, str) else []) + legacy_npm_tokens()
+    for token in dict.fromkeys(candidates):
+        try:
+            zone_id = resolve_cloudflare_zone(token, zone)
+            require(expected_zone_id is None or zone_id == expected_zone_id, "Cloudflare zone ID changed.")
+            # A zone lookup alone does not establish DNS access.
+            cf(token, f"/zones/{zone_id}/dns_records?per_page=1")
+        except Failure:
+            continue
+        remember_token(zone, "dns", token)
+        note(f"Reusing saved Cloudflare credentials for {zone}.")
+        return token, zone_id
+    if not allow_prompt:
+        return None, None
+    token = getpass.getpass(f"Cloudflare API token for {zone} (Zone Read, DNS Edit, Zone Settings Read/Edit): ").strip()
+    require(bool(re.fullmatch(r"[A-Za-z0-9_-]+", token)), "Invalid Cloudflare token format.")
+    REDACTIONS.add(token)
+    zone_id = resolve_cloudflare_zone(token, zone)
+    cf(token, f"/zones/{zone_id}/dns_records?per_page=1")
+    remember_token(zone, "dns", token)
+    return token, zone_id
+
+
+def forget_tokens():
+    if TOKEN_FILE.exists() or TOKEN_FILE.is_symlink():
+        private_directory(TOKEN_DIR)
+        # Validate the file before unlinking it; never follow a symlink.
+        read_private_text(TOKEN_FILE, 1024 * 1024)
+        TOKEN_FILE.unlink()
+    if TOKEN_DIR.is_dir() and not TOKEN_DIR.is_symlink() and not any(TOKEN_DIR.iterdir()):
+        TOKEN_DIR.rmdir()
 
 
 def cloudflare_ssl_plan(s, dns_token, zone_id):
     """Read the real zone mode; request authority before any zone-wide change.
 
     A separate settings token is optional and is never handed to NPM.
-    No token or plan is persisted.
+    Verified tokens are stored locally in the root-only credential store.
     """
     if not s.get("proxy") or not s.get("proxied"):
         return None
@@ -403,11 +532,22 @@ def cloudflare_ssl_plan(s, dns_token, zone_id):
     try:
         setting = cf(token, ssl_path)
     except Failure:
-        note("DNS token could not read SSL settings. A separate scoped Zone Settings Read/Edit token can be used.")
-        token = getpass.getpass("Cloudflare settings token (Zone Settings Read/Edit): ").strip()
-        REDACTIONS.add(token)
-        require(bool(token), "SSL verification requires Zone Settings Read or Edit for this zone.")
-        setting = cf(token, ssl_path)
+        saved = token_cache().get(s["zone"], {}).get("settings")
+        setting = None
+        if isinstance(saved, str):
+            try:
+                setting = cf(saved, ssl_path)
+                token = saved
+            except Failure:
+                pass
+        if setting is None:
+            note("DNS token could not read SSL settings. A separate scoped Zone Settings Read/Edit token can be used.")
+            token = getpass.getpass("Cloudflare settings token (Zone Settings Read/Edit): ").strip()
+            REDACTIONS.add(token)
+            require(bool(re.fullmatch(r"[A-Za-z0-9_-]+", token)),
+                    "SSL verification requires a valid Zone Settings Read or Edit token.")
+            setting = cf(token, ssl_path)
+            remember_token(s["zone"], "settings", token)
     mode = setting.get("value")
     require(mode in {"off", "flexible", "full", "strict"}, "Cloudflare returned an unrecognized SSL mode.")
     note(f"Cloudflare SSL mode for {s['zone']}: {mode}")
@@ -469,7 +609,7 @@ def cloudflare_ssl_apply(s, zone_id, plan):
 
 
 
-def check_os():
+def check_os(require_resources=True):
     release = {}
     for line in Path("/etc/os-release").read_text().splitlines():
         if "=" in line:
@@ -478,9 +618,10 @@ def check_os():
     require(release.get("ID") == "ubuntu" and release.get("VERSION_ID") in {"22.04", "24.04", "26.04"},
             "Supported Ubuntu LTS versions: 22.04, 24.04, 26.04.")
     require(os.uname().machine in {"x86_64", "aarch64"}, "Use amd64 or arm64.")
-    require(shutil.disk_usage("/").free >= 3 * 1024**3, "At least 3 GiB free disk space required.")
-    mem = int(re.search(r"MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text()).group(1))
-    require(mem >= 900000, "At least 1 GiB RAM required; 2 GiB+ recommended.")
+    if require_resources:
+        require(shutil.disk_usage("/").free >= 3 * 1024**3, "At least 3 GiB free disk space required.")
+        mem = int(re.search(r"MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text()).group(1))
+        require(mem >= 900000, "At least 1 GiB RAM required; 2 GiB+ recommended.")
     return release
 
 
@@ -577,27 +718,57 @@ def prepare_stack(s):
     compose("up", "-d")
 
 
+FAIL2BAN_JAIL = Path("/etc/fail2ban/jail.d/servermaker-sshd.local")
+FAIL2BAN_CONFIG = "[sshd]\nenabled = true\nbackend = systemd\nmaxretry = 6\nfindtime = 10m\nbantime = 30m\n"
+
+
+def fail2ban_ready():
+    run("fail2ban-client", "ping", capture=True, timeout=10)
+    run("fail2ban-client", "status", "sshd", capture=True, timeout=10)
+    return True
+
+
 def optional_ssh_guard(s):
     if not s.get("ssh_guard"):
-        return
-    config = Path("/etc/fail2ban/jail.d/servermaker-sshd.local")
-    if s.get("ssh_guard_started") or not shutil.which("fail2ban-client"):
-        s["ssh_guard_started"] = True
+        s["ssh_guard_status"] = "skipped"
         save_state(s)
-        note("Installing Fail2ban for SSH only (no SSH configuration or firewall policy changes).")
-        run("apt-get", "update")
-        run("apt-get", "install", "-y", "fail2ban", "python3-systemd")
-        expected = "[sshd]\nenabled = true\nbackend = systemd\nmaxretry = 6\nfindtime = 10m\nbantime = 30m\n"
-        if config.exists():
-            require(config.read_text() == expected, "Existing Fail2ban configuration differs.")
-        else:
-            atomic_text(config, expected, 0o644)
-        run("fail2ban-client", "-t", quiet=True)
-        run("systemctl", "enable", "--now", "fail2ban")
-        run("systemctl", "restart", "fail2ban")
-        run("fail2ban-client", "status", "sshd")
-    else:
-        note("Existing Fail2ban installation detected; preserving it unchanged.")
+        return True
+    try:
+        # A previous interrupted installation may already have the packages.
+        if not shutil.which("fail2ban-client"):
+            s["ssh_guard_started"] = True
+            save_state(s)
+            run("apt-get", "update")
+            run("apt-get", "install", "-y", "fail2ban", "python3-systemd")
+        if FAIL2BAN_JAIL.is_file() and not FAIL2BAN_JAIL.is_symlink() and FAIL2BAN_JAIL.read_text() == FAIL2BAN_CONFIG:
+            s["ssh_guard_started"] = True
+        if s.get("ssh_guard_started"):
+            if FAIL2BAN_JAIL.exists() or FAIL2BAN_JAIL.is_symlink():
+                require(not FAIL2BAN_JAIL.is_symlink() and FAIL2BAN_JAIL.read_text() == FAIL2BAN_CONFIG,
+                        "Existing Fail2ban configuration differs.")
+            else:
+                atomic_text(FAIL2BAN_JAIL, FAIL2BAN_CONFIG, 0o644)
+            run("fail2ban-client", "-t", quiet=True)
+            run("systemctl", "enable", "--now", "fail2ban")
+            run("systemctl", "restart", "fail2ban")
+        # systemctl is asynchronous: the socket/jail may take several seconds.
+        wait_for("Fail2ban SSH jail", fail2ban_ready, seconds=60)
+        s["ssh_guard_status"] = "active"
+        save_state(s)
+        return True
+    except (Failure, OSError) as exc:
+        # Do not fail a successfully configured proxy stack over an optional SSH jail.
+        s["ssh_guard_status"] = "failed"
+        save_state(s)
+        log(f"Fail2ban setup: {exc}")
+        try:
+            log(run("journalctl", "-u", "fail2ban", "-n", "50", "--no-pager", capture=True, timeout=15))
+        except Failure:
+            pass
+        note(f"WARNING: Fail2ban could not be verified ({exc}). Application setup will continue. Retry from SSH & firewall security.", important=True)
+        if LOG_FILE:
+            note(f"Fail2ban diagnostics: {LOG_FILE}", important=True)
+        return False
 
 
 ALIAS_BLOCK = "\n# >>> SERMAKE clear alias >>>\nalias c='clear'\n# <<< SERMAKE clear alias <<<\n"
@@ -986,9 +1157,8 @@ def add_domain(s):
         proxied = bool(proxy and yes("Enable Cloudflare orange cloud for the additional client hostname?"))
         d = {"zone": zone, "panel": panel, "proxy": proxy, "proxied": proxied,
              "public_ip": s["public_ip"], "phase": "pending"}
-    token = getpass.getpass("Cloudflare token for this zone (Zone Read + DNS Edit): ")
-    REDACTIONS.add(token)
-    zone_id = cloudflare_preflight(d, token)
+    token, zone_id = dns_token_for(d["zone"])
+    dns_plan(d, token, zone_id)
     ssl_plan = cloudflare_ssl_plan(d, token, zone_id)
     if not pending:
         require(yes("Create only these additional DNS records, certificate and proxy hosts?"),
@@ -1530,9 +1700,8 @@ def provision(release, public_ip=None):
         register_secrets(s)
         check_ports()
     check_launcher_paths()
-    token = getpass.getpass("Cloudflare API token (Zone Read, DNS Edit, Zone Settings Read/Edit): ").strip()
-    REDACTIONS.add(token)
-    zone_id = cloudflare_preflight(s, token)
+    token, zone_id = dns_token_for(s["zone"])
+    dns_plan(s, token, zone_id)
     ssl_plan = cloudflare_ssl_plan(s, token, zone_id)
     if not STATE.exists():
         print("\n" + style("  Installation plan", "bold"))
@@ -1630,6 +1799,7 @@ def host_status(s):
     print(f"  Public IPv4   {s['public_ip']}")
     print(f"  Phase         {s['phase']}")
     print(f"  Host security {'PENDING' if PENDING.exists() else 'Confirmed' if CONFIRMED.exists() else 'Not verified'}")
+    print(f"  Fail2ban      {s.get('ssh_guard_status', 'Not verified')}")
     if COMPOSE.exists() and shutil.which("docker"):
         print(compose("ps", capture=True))
     if s["phase"] == "complete":
@@ -1701,29 +1871,39 @@ def verify_managed_compose(s):
 def remove_owned_dns(s):
     records = s.get("owned_dns", [])
     if not records:
-        note("No recorded DNS ownership; existing Cloudflare records will be preserved.")
-        return
-    print("  Only DNS records created by SERMAKE and still matching their saved IDs/values can be deleted.")
-    if ask("Type DELETE DNS to remove these records, or Enter to keep all DNS") != "DELETE DNS":
-        return
+        note("No recorded DNS ownership; existing Cloudflare records will be preserved.", important=True)
+        return []
+    remaining = []
     groups = {}
     for entry in records:
-        groups.setdefault(entry["zone"], []).append(entry)
-    for zone, entries in groups.items():
-        token = getpass.getpass(f"Cloudflare DNS Edit token for {zone}: ").strip()
-        REDACTIONS.add(token)
+        groups.setdefault((entry["zone"], entry["zone_id"]), []).append(entry)
+    for (zone, zone_id), entries in groups.items():
+        try:
+            token, _ = dns_token_for(zone, allow_prompt=False, expected_zone_id=zone_id)
+        except (Failure, OSError, ValueError):
+            token = None
+        if not token:
+            remaining.extend(entries)
+            note(f"WARNING: no valid saved DNS credential for {zone}; its DNS records remain unchanged.", important=True)
+            continue
         for entry in entries:
             path = f"/zones/{entry['zone_id']}/dns_records/{entry['id']}"
+            name = entry["record"]["name"]
             try:
                 current = cf(token, path)
-            except Failure as exc:
-                note(f"Could not verify DNS record {entry['record']['name']}; left unchanged ({exc}).")
-                continue
-            if all(current.get(k) == v for k, v in entry["record"].items()):
+                if not all(current.get(k) == v for k, v in entry["record"].items()):
+                    remaining.append(entry)
+                    note(f"DNS record {name} was modified; left unchanged.", important=True)
+                    continue
                 cf(token, path, "DELETE")
-                note(f"Removed managed DNS record {entry['record']['name']}")
-            else:
-                note(f"DNS record {entry['record']['name']} was modified; left unchanged.")
+                note(f"Removed managed DNS record {name}")
+            except Failure as exc:
+                # A missing ID is already removed; other errors are preserved for review.
+                if "HTTP 404" in str(exc):
+                    continue
+                remaining.append(entry)
+                note(f"Could not remove DNS record {name}; left unchanged ({exc}).", important=True)
+    return remaining
 
 
 def safe_cleanup_root():
@@ -1740,7 +1920,7 @@ def safe_cleanup_root():
                 "A filesystem is mounted inside the managed directory; unmount it before cleanup.")
 
 
-def cleanup(s, reset=False):
+def cleanup(s, reset=False, confirmed=False):
     require(not PENDING.exists(), "Security confirmation or rollback must finish before cleanup.")
     safe_cleanup_root()
     if COMPOSE.exists():
@@ -1753,20 +1933,33 @@ def cleanup(s, reset=False):
     print("  Deletes only the managed 3x-ui/NPM containers, clients, databases and certificates.")
     print("  Preserves OS, SSH access, UFW, shared packages/images, other projects and backup archives.")
     print("  Cloudflare SSL settings are never reverted globally.")
+    print("  Deletes unchanged DNS records created by SERMAKE using saved credentials.")
     if reset:
-        print("  DNS is preserved for reuse. After cleanup, run the fresh installation wizard.")
+        print("  Retains the SERMAKE launcher and root-only Cloudflare credentials for a future install.")
+    else:
+        print("  Removes the SERMAKE launcher and its local Cloudflare credential store.")
     phrase = "RESET SERVERMAKER" if reset else "UNINSTALL"
-    if ask(f"Type {phrase} to continue") != phrase:
+    if not confirmed and ask(f"Type {phrase} to continue") != phrase:
         note("Cancelled. Nothing deleted.")
         return False
-    if not reset:
-        remove_owned_dns(s)
     s["cleanup_started"] = True
     save_state(s)
-    with stage(1, 3, "Removing managed containers"):
+    with stage(1, 4, "Removing managed Cloudflare DNS records"):
+        remaining_dns = remove_owned_dns(s)
+        s["owned_dns"] = remaining_dns
+        save_state(s)
+        if reset:
+            # Even old installations without recorded DNS ownership may have usable
+            # credentials in the soon-to-be-removed NPM volume.
+            for zone in {d["zone"] for d in [s] + s.get("domains", [])}:
+                try:
+                    dns_token_for(zone, allow_prompt=False)
+                except (Failure, OSError, ValueError):
+                    note(f"Could not preserve a usable Cloudflare credential for {zone}.", important=True)
+    with stage(2, 4, "Removing managed containers"):
         if COMPOSE.exists():
             compose("down")
-    with stage(2, 3, "Removing managed Docker ingress configuration"):
+    with stage(3, 4, "Removing managed Docker ingress configuration"):
         if DOCKER_FIREWALL_UNIT.exists():
             require(CONFIRMED.exists() and DOCKER_FIREWALL_UNIT.is_file() and not DOCKER_FIREWALL_UNIT.is_symlink()
                     and "ExecStart=/usr/local/sbin/servermaker --docker-firewall" in DOCKER_FIREWALL_UNIT.read_text(),
@@ -1785,7 +1978,7 @@ def cleanup(s, reset=False):
             docker_firewall_remove()
         # The SSH drop-in, UFW and Fail2ban are intentionally retained. Restoring an old
         # whole-host firewall snapshot could overwrite newer rules or lock out the operator.
-    with stage(3, 3, "Archiving backups and deleting managed data"):
+    with stage(4, 4, "Archiving backups and deleting managed data"):
         private_directory(ARCHIVE_DIR)
         archived = ARCHIVE_DIR / ("cleanup-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3))
         archived.mkdir(mode=0o700)
@@ -1797,10 +1990,19 @@ def cleanup(s, reset=False):
         remove_alias(s)
         shutil.rmtree(ROOT)
         if not reset:
+            try:
+                forget_tokens()
+            except (Failure, OSError, ValueError):
+                note("WARNING: credential store could not be removed safely; inspect /etc/sermake.", important=True)
             if MENU_COMMAND.is_symlink() and MENU_COMMAND.readlink() == INSTALL:
                 MENU_COMMAND.unlink()
             if INSTALL.is_file() and not INSTALL.is_symlink() and INSTALL.read_text().startswith('#!/usr/bin/env python3\n"""ServerMaker'):
                 INSTALL.unlink()
+    print(style("  [" + "━" * 24 + "] 100%  Managed cleanup complete", "green"))
+    if remaining_dns:
+        note(f"WARNING: {len(remaining_dns)} DNS record(s) were not removed. IDs saved in {archived / 'dns-records.json'}.")
+    if reset:
+        note("Ready for a new installation. Run sermake and choose Install server; no installation was started.")
     note(f"Cleanup complete. Saved backups/security records: {archived}")
     note("SSH hardening, UFW, Fail2ban and shared Docker dependencies were preserved deliberately.")
     return True
@@ -1887,7 +2089,7 @@ def menu(release, public_ip=None):
                     if choice == "11":
                         return
                     configure_runtime({})
-                    provision(release, public_ip)
+                    return
             elif not s or s["phase"] != "complete":
                 if choice == "1":
                     provision(release, public_ip)
@@ -1907,6 +2109,9 @@ def menu(release, public_ip=None):
                     require(not PENDING.exists(), "Wait for SSH security confirmation or rollback.")
                     add_domain(s)
             elif choice == "6":
+                if s.get("ssh_guard") and s.get("ssh_guard_status") != "active":
+                    with stage(1, 1, "Verifying Fail2ban"):
+                        optional_ssh_guard(s)
                 secure_host(s)
             elif choice == "7":
                 for path in sorted((ROOT / "backups").glob("*.tar.gz")):
@@ -1935,6 +2140,8 @@ def main():
     parser = argparse.ArgumentParser(description="SERMAKE — Ubuntu server provisioning and management")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--install", action="store_true", help="install, resume or migrate an existing setup")
+    modes.add_argument("--reset", action="store_true", help="delete managed stack and DNS without prompting; retain launcher and Cloudflare credentials")
+    modes.add_argument("--uninstall", action="store_true", help="delete managed stack, DNS, launcher and stored Cloudflare credentials without prompting")
     modes.add_argument("--check", action="store_true", help="read-only host preflight")
     modes.add_argument("--status", action="store_true", help="show stack status and verify origin")
     modes.add_argument("--backup", action="store_true", help="consistent backup (brief downtime)")
@@ -1966,7 +2173,7 @@ def main():
         with security_lock():
             docker_firewall_apply(allow_existing=True)
         return
-    release = check_os()
+    release = check_os(require_resources=not (args.reset or args.uninstall))
     if args.check:
         if STATE.exists():
             s = read_state()
@@ -1982,6 +2189,14 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Failure("Another SERMAKE process is running.") from None
+        if args.reset or args.uninstall:
+            s = read_state()
+            configure_runtime(s)
+            register_secrets(s)
+            if args.reset:
+                install_local_command()
+            cleanup(s, reset=args.reset, confirmed=True)
+            return
         direct = args.status or args.backup or args.list_domains or args.add_domain or args.security
         if direct:
             s = read_state()
@@ -2002,6 +2217,9 @@ def main():
                     add_domain(s)
                 else:
                     install_local_command()
+                    if s.get("ssh_guard") and s.get("ssh_guard_status") != "active":
+                        with stage(1, 1, "Verifying Fail2ban"):
+                            optional_ssh_guard(s)
                     secure_host(s)
             return
         # Bootstrap, or the legacy downloaded Python script, starts/resumes the wizard.

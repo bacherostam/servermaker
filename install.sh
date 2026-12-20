@@ -33,7 +33,10 @@ if not expected or not re.fullmatch(r"[a-f0-9]{64}", expected[0]) or hashlib.sha
     sys.exit("SERMAKE checksum verification failed. Retry after the release finishes publishing.")
 compile(source, "servermaker.py", "exec")
 PY
-    if [[ -t 0 ]]; then
+    # Explicit noninteractive management operations need no terminal or input.
+    if [[ "${1:-}" == "--reset" || "${1:-}" == "--uninstall" || "${1:-}" == "--check" || "${1:-}" == "--self-test" ]]; then
+        "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" python3 "$tmp/servermaker.py" "$@"
+    elif [[ -t 0 ]]; then
         "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" python3 "$tmp/servermaker.py" "$@"
     elif [[ -r /dev/tty ]] && ( : </dev/tty ) 2>/dev/null; then
         "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" python3 "$tmp/servermaker.py" "$@" </dev/tty

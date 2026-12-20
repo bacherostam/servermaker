@@ -173,7 +173,7 @@ class OfflineTests(unittest.TestCase):
         answers = ["example.net", "panel.example.net", "node.example.net"]
         with patch.object(sm, "ask", side_effect=answers), patch.object(sm, "yes", side_effect=[False, True]), \
              patch.object(sm.getpass, "getpass", return_value="fake"), \
-             patch.object(sm, "cloudflare_preflight", return_value="zone"), \
+             patch.object(sm, "dns_token_for", return_value=("fake", "zone")), \
              patch.object(sm, "xui_session", return_value=(call, "csrf")), \
              patch.object(sm, "ensure_xui_host") as host, patch.object(sm, "ensure_npm_hosts") as npm, \
              patch.object(sm, "verify_panel"), patch.object(sm, "verify_ws"), \
@@ -314,9 +314,11 @@ class OfflineTests(unittest.TestCase):
                 raise sm.Failure("HTTP 403")
             self.assertEqual(token, "settings")
             return {"value":"strict"}
-        with patch.object(sm, "cf", side_effect=mock), patch.object(sm.getpass,"getpass",return_value="settings"):
+        with patch.object(sm, "cf", side_effect=mock), patch.object(sm.getpass,"getpass",return_value="settings"), \
+             patch.object(sm, "token_cache", return_value={}), patch.object(sm, "remember_token") as remember:
             plan = sm.cloudflare_ssl_plan(s, "dns", "zone")
             self.assertEqual(plan["token"], "settings")
+            remember.assert_called_once_with(s["zone"], "settings", "settings")
             sm.cloudflare_ssl_apply(s, "zone", plan)
 
     def test_xui_live_native_json_inbound_resume(self):
@@ -501,9 +503,12 @@ class SermakeTests(unittest.TestCase):
             calls.append((path, method))
             if method == "GET":
                 return want if path.endswith("/a") else dict(want, content="1.1.1.1")
-        with patch.object(sm, "ask", return_value="DELETE DNS"), patch.object(sm.getpass, "getpass", return_value="fake"), \
-             patch.object(sm, "cf", side_effect=cf):
-            sm.remove_owned_dns(s)
+        with patch.object(sm, "dns_token_for", return_value=("fake", "z")) as credentials, \
+             patch.object(sm.getpass, "getpass") as prompt, patch.object(sm, "cf", side_effect=cf):
+            remaining = sm.remove_owned_dns(s)
+            self.assertEqual([x["id"] for x in remaining], ["b"])
+            credentials.assert_called_once_with("example.com", allow_prompt=False, expected_zone_id="z")
+            prompt.assert_not_called()
         self.assertEqual(calls, [("/zones/z/dns_records/a", "GET"), ("/zones/z/dns_records/a", "DELETE"),
                                  ("/zones/z/dns_records/b", "GET")])
 
@@ -525,6 +530,133 @@ class SermakeTests(unittest.TestCase):
             sm.factory_reset()
             delete.assert_not_called()
             run.assert_not_called()
+
+
+class CredentialResetTests(unittest.TestCase):
+    def tearDown(self):
+        sm.REDACTIONS.clear()
+
+    def test_private_token_store_and_reuse(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d) / "secrets"
+            with patch.object(sm, "TOKEN_DIR", folder), patch.object(sm, "TOKEN_FILE", folder/"cloudflare.json"), \
+                 patch.object(sm, "legacy_npm_tokens", return_value=[]), \
+                 patch.object(sm, "resolve_cloudflare_zone", return_value="zone-id"), \
+                 patch.object(sm, "cf", return_value=[]), patch.object(sm.getpass, "getpass") as password:
+                sm.remember_token("example.com", "dns", "test-token")
+                self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((folder/"cloudflare.json").stat().st_mode & 0o777, 0o600)
+                self.assertEqual(sm.dns_token_for("example.com", allow_prompt=False), ("test-token", "zone-id"))
+                password.assert_not_called()
+                sm.forget_tokens()
+                self.assertFalse((folder/"cloudflare.json").exists())
+
+    def test_legacy_npm_token_recovered_without_prompt(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            root = p/"servermaker"
+            credentials = root/"npm"/"letsencrypt"/"credentials"
+            credentials.mkdir(parents=True)
+            sm.atomic_text(credentials/"credentials-3", "# Cloudflare\ndns_cloudflare_api_token = previous-token\n")
+            sm.atomic_text(credentials/"credentials-4", "dns_cloudflare_api_token = wrong-zone\n")
+            (credentials/"credentials-6").symlink_to(credentials/"credentials-3")
+            folder = p/"store"
+            with patch.object(sm, "ROOT", root), patch.object(sm, "TOKEN_DIR", folder), \
+                 patch.object(sm, "TOKEN_FILE", folder/"cloudflare.json"), \
+                 patch.object(sm, "resolve_cloudflare_zone", return_value="zone"), \
+                 patch.object(sm, "cf", return_value=[]), patch.object(sm.getpass, "getpass") as prompt:
+                self.assertEqual(sm.legacy_npm_tokens(), ["previous-token","wrong-zone"])
+                self.assertEqual(sm.dns_token_for("example.com", allow_prompt=False, expected_zone_id="zone"), ("previous-token","zone"))
+                self.assertEqual(sm.token_cache()["example.com"]["dns"], "previous-token")
+                prompt.assert_not_called()
+
+    def test_legacy_npm_sqlite_fallback(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)/"servermaker"
+            root.mkdir(mode=0o700)
+            data = root/"npm"/"data"
+            data.mkdir(parents=True)
+            with sqlite3.connect(data/"database.sqlite") as db:
+                db.execute("CREATE TABLE certificate (provider TEXT,is_deleted INTEGER,meta TEXT)")
+                for deleted, provider, token in [(0,"cloudflare","database-token"),(1,"cloudflare","deleted-token"),(0,"other","unrelated")]:
+                    db.execute("INSERT INTO certificate VALUES (?,?,?)", ("letsencrypt",deleted,json.dumps(
+                        {"dns_provider":provider,"dns_provider_credentials":f"dns_cloudflare_api_token = {token}"})))
+            with patch.object(sm,"ROOT",root):
+                self.assertEqual(sm.legacy_npm_tokens(), ["database-token"])
+
+    def test_bad_cached_token_does_not_prompt_in_cleanup(self):
+        with patch.object(sm, "token_cache", return_value={"example.com":{"dns":"expired"}}), \
+             patch.object(sm, "legacy_npm_tokens", return_value=[]), \
+             patch.object(sm, "resolve_cloudflare_zone", side_effect=sm.Failure("HTTP 403")), \
+             patch.object(sm.getpass, "getpass") as prompt:
+            self.assertEqual(sm.dns_token_for("example.com", allow_prompt=False), (None,None))
+            prompt.assert_not_called()
+
+    def test_dns_cleanup_continues_if_no_valid_cached_token(self):
+        s = state()
+        row = {"zone":"example.com","zone_id":"z","id":"a","record":{"name":"node.example.com"}}
+        s["owned_dns"] = [row]
+        with patch.object(sm, "dns_token_for", return_value=(None,None)), patch.object(sm, "cf") as cf, \
+             patch.object(sm.getpass, "getpass") as prompt:
+            self.assertEqual(sm.remove_owned_dns(s), [row])
+            cf.assert_not_called()
+            prompt.assert_not_called()
+
+    def test_fail2ban_retries_socket_startup(self):
+        s = state()
+        s.update(ssh_guard=True, ssh_guard_started=True)
+        with tempfile.TemporaryDirectory() as d:
+            jail = Path(d)/"jail.local"
+            jail.write_text(sm.FAIL2BAN_CONFIG)
+            attempted = []
+            def run(*a, **kw):
+                if a[:2] == ("fail2ban-client","ping"):
+                    attempted.append(1)
+                    if len(attempted) == 1:
+                        raise sm.Failure("Socket not ready")
+                return ""
+            with patch.object(sm, "FAIL2BAN_JAIL", jail), patch.object(sm.shutil, "which", return_value="/usr/bin/fail2ban-client"), \
+                 patch.object(sm, "run", side_effect=run), patch.object(sm, "save_state"), patch.object(sm.time, "sleep"):
+                self.assertTrue(sm.optional_ssh_guard(s))
+                self.assertEqual(s["ssh_guard_status"], "active")
+                self.assertEqual(len(attempted), 2)
+
+    def test_fail2ban_failure_does_not_abort_application(self):
+        s = state()
+        s.update(ssh_guard=True, ssh_guard_started=True)
+        with tempfile.TemporaryDirectory() as d:
+            jail = Path(d)/"jail.local"
+            jail.write_text(sm.FAIL2BAN_CONFIG)
+            with patch.object(sm, "FAIL2BAN_JAIL", jail), patch.object(sm.shutil, "which", return_value="/usr/bin/fail2ban-client"), \
+                 patch.object(sm, "run", return_value=""), patch.object(sm, "save_state"), \
+                 patch.object(sm, "wait_for", side_effect=sm.Failure("no socket")):
+                self.assertFalse(sm.optional_ssh_guard(s))
+                self.assertEqual(s["ssh_guard_status"], "failed")
+
+    def test_confirmed_reset_no_prompt_or_reinstall(self):
+        s = state()
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            root = p/"servermaker"
+            root.mkdir()
+            compose = root/"compose.json"
+            compose.write_text(json.dumps(sm.compose_spec(s), indent=2) + "\n")
+            (root/"state.json").write_text("{}")
+            with patch.object(sm, "ROOT", root), patch.object(sm, "COMPOSE", compose), \
+                 patch.object(sm, "PENDING", p/"pending"), patch.object(sm, "CONFIRMED", p/"confirmed"), \
+                 patch.object(sm, "DOCKER_FIREWALL_UNIT", p/"unit"), patch.object(sm, "ARCHIVE_DIR", p/"archive"), \
+                 patch.object(sm, "safe_cleanup_root"), patch.object(sm, "save_state"), patch.object(sm, "compose") as command, \
+                 patch.object(sm, "remove_alias"), patch.object(sm, "remove_owned_dns", return_value=[]) as dns, \
+                 patch.object(sm, "dns_token_for", return_value=("fake","zone")), patch.object(sm, "ask") as ask, \
+                 patch.object(sm.getpass, "getpass") as getpass, patch.object(sm, "forget_tokens") as forget:
+                self.assertTrue(sm.cleanup(s, reset=True, confirmed=True))
+                self.assertFalse(root.exists())
+                command.assert_called_once_with("down")
+                dns.assert_called_once()
+                ask.assert_not_called()
+                getpass.assert_not_called()
+                forget.assert_not_called()
 
 
 if __name__ == "__main__":
