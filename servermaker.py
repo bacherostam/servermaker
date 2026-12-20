@@ -526,6 +526,30 @@ def ensure_xui_host(s, call, csrf, inbound_id, hostname, remark):
             "3x-ui public host rule not found or differs; refusing overwrite.")
 
 
+def xui_json_object(value, label):
+    """3x-ui accepts JSON strings on write but may return native objects on read."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            raise Failure(f"3x-ui {label} is not valid JSON.") from None
+    require(isinstance(value, dict), f"3x-ui {label} must be a JSON object.")
+    return value
+
+
+def validate_xui_inbound(s, inbound):
+    cfg = xui_json_object(inbound.get("settings"), "inbound settings")
+    transport = xui_json_object(inbound.get("streamSettings"), "inbound streamSettings")
+    clients = cfg.get("clients")
+    ws = transport.get("wsSettings")
+    require(inbound.get("remark") == "servermaker-ws" and inbound.get("protocol") == "vless" and
+            inbound.get("port") == INBOUND_PORT and inbound.get("enable") and
+            transport.get("network") == "ws" and isinstance(ws, dict) and ws.get("path") == s["ws_path"] and
+            isinstance(clients, list) and
+            any(isinstance(c, dict) and c.get("id") == s["client_uuid"] and c.get("enable") for c in clients),
+            "Existing inbound differs from managed settings; refusing replacement.")
+
+
 def setup_xui(s):
     base = f"http://127.0.0.1:{PANEL_PORT}"
     # Wait until the first user and SQLite migration exist before changing credentials.
@@ -574,11 +598,7 @@ def setup_xui(s):
     matched = [x for x in inbounds if x.get("port") == INBOUND_PORT]
     require(len(matched) == 1, "Managed inbound was not found or duplicated.")
     b = matched[0]
-    cfg, transport = json.loads(b["settings"]), json.loads(b["streamSettings"])
-    require(b.get("remark") == "servermaker-ws" and b.get("protocol") == "vless" and b.get("enable") and
-            transport.get("network") == "ws" and transport.get("wsSettings", {}).get("path") == s["ws_path"] and
-            any(c.get("id") == s["client_uuid"] and c.get("enable") for c in cfg.get("clients", [])),
-            "Existing inbound differs from managed settings; refusing replacement.")
+    validate_xui_inbound(s, b)
     # Override advertised address/port/TLS for future panel-generated client links.
     # Xray itself listens on plain WS; NPM terminates TLS.
     ensure_xui_host(s, call, csrf, b["id"], s["proxy"], "servermaker-public-tls")
@@ -804,11 +824,7 @@ def add_domain(s):
                  if b.get("port") == INBOUND_PORT and b.get("remark") == "servermaker-ws"]
         require(len(found) == 1 and found[0].get("enable"), "Managed inbound unavailable.")
         b = found[0]
-        require(b.get("protocol") == "vless" and
-                json.loads(b["streamSettings"]).get("wsSettings", {}).get("path") == s["ws_path"] and
-                any(c.get("id") == s["client_uuid"] and c.get("enable")
-                    for c in json.loads(b["settings"]).get("clients", [])),
-                "Managed inbound no longer matches the original path/client.")
+        validate_xui_inbound(s, b)
         remark = "servermaker-host-" + hashlib.sha256(d["proxy"].encode()).hexdigest()[:12]
         ensure_xui_host(s, call, csrf, b["id"], d["proxy"], remark)
         call("/logout", "POST", {}, csrf)
