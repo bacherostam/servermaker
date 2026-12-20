@@ -40,7 +40,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.1.1"
+VERSION = "2.2.0"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -846,6 +846,190 @@ def legacy_npm_tokens():
     return tokens
 
 
+# These are public client identifiers, never credentials. The redirect is fixed.
+OAUTH_CLIENT_ID = "c3f6dea187a4fa30f8b5ced86ff07e49"
+OAUTH_RELAY = "https://sermake-auth.pages.dev"
+OAUTH_DASH = "https://dash.cloudflare.com/oauth2"
+OAUTH_SCOPES = "zone.read dns.write zone-settings.write account-api-tokens.write user-details.read"
+OAUTH_EMAILS = {}
+
+
+class OAuthMintUncertain(Failure):
+    """A persistent token may have been created; never silently create another."""
+
+
+def oauth_form(endpoint, fields, *, parse=True):
+    require(endpoint in {"token", "revoke"}, "Invalid OAuth endpoint.")
+    req = urllib.request.Request(OAUTH_DASH + "/" + endpoint,
+        data=urllib.parse.urlencode(fields).encode("ascii"), method="POST",
+        headers={"Content-Type":"application/x-www-form-urlencoded", "Accept":"application/json", "User-Agent":UA})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(req, timeout=30) as res:
+            raw = res.read(65536)
+            return json.loads(raw) if parse else None
+    except urllib.error.HTTPError as ex:
+        raise Failure(f"Cloudflare OAuth {endpoint}: HTTP {ex.code}.", http_status=ex.code) from None
+    except (OSError, ValueError, urllib.error.URLError):
+        raise Failure(f"Cloudflare OAuth {endpoint} unavailable.") from None
+
+
+def oauth_authorize_url(state, verifier):
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+    return OAUTH_DASH + "/auth?" + urllib.parse.urlencode({
+        "client_id": OAUTH_CLIENT_ID, "redirect_uri": OAUTH_RELAY + "/callback",
+        "response_type": "code", "scope": OAUTH_SCOPES, "state": state,
+        "code_challenge": challenge, "code_challenge_method":"S256"})
+
+
+def oauth_session():
+    state, poll_secret, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(32), secrets.token_urlsafe(64)
+    REDACTIONS.update((state, poll_secret, verifier))
+    ack = request(OAUTH_RELAY + "/api/session", "POST", {
+        "state":state, "poll_hash":hashlib.sha256(poll_secret.encode("ascii")).hexdigest()}, timeout=15)
+    require(isinstance(ack,dict) and ack.get("status")=="pending" and ack.get("expires_in")==600,
+            "Cloudflare browser connection service is unavailable.")
+    return state, poll_secret, verifier
+
+
+def oauth_access_token(state, poll_secret, verifier):
+    url = oauth_authorize_url(state, verifier)
+    # The authorization URL contains a one-time state and PKCE challenge, not the verifier.
+    print("\n  " + style("╭─ Connect Cloudflare ───────────────────╮", "blue"))
+    print("  Open the official Cloudflare authorization page.")
+    print("  Select the account containing your chosen zone and review consent.")
+    print("  Temporary account access: DNS, Zone Settings, Zone Read and API token creation.")
+    print("  On the Cloudflare consent screen, enable Account API Tokens Write.")
+    print("  SERMAKE creates a persistent token restricted to your selected zone.")
+    if copy_public_link(url):
+        print("  Clipboard copy requested (requires terminal OSC 52 support).")
+    print("  " + url)
+    print_qr(url)
+    print("  Waiting for authorization (10 minutes). Type m + Enter for manual token.")
+    deadline = time.monotonic() + 600
+    # Mark polling as an interruptible interactive boundary, not a package operation.
+    with interactive_prompt():
+        while time.monotonic() < deadline:
+            data = request(OAUTH_RELAY + "/api/poll", "POST", {"state":state,"poll_secret":poll_secret}, timeout=15)
+            require(isinstance(data,dict), "Invalid authorization service response.")
+            if data.get("status") == "complete":
+                require(not data.get("error"), "Cloudflare authorization was declined.")
+                code = data.get("code")
+                require(isinstance(code,str) and 1 <= len(code) <= 2048 and all(32 < ord(c) < 127 for c in code),
+                        "Invalid authorization code.")
+                REDACTIONS.add(code)
+                result = oauth_form("token", {"grant_type":"authorization_code", "client_id": OAUTH_CLIENT_ID,
+                    "redirect_uri":OAUTH_RELAY+"/callback", "code":code, "code_verifier":verifier})
+                token = result.get("access_token") if isinstance(result,dict) else None
+                require(isinstance(token,str) and re.fullmatch(r"[A-Za-z0-9._~-]+",token), "No valid Cloudflare access token.")
+                REDACTIONS.add(token)
+                required = set(OAUTH_SCOPES.split()) - {"user-details.read"}
+                granted = set(str(result.get("scope", "")).split())
+                if not required <= granted:
+                    try: oauth_form("revoke", {"client_id":OAUTH_CLIENT_ID,"token":token,"token_type_hint":"access_token"},parse=False)
+                    except Failure: note("Could not revoke temporary Cloudflare access. It was not saved; revoke SERMAKE in Cloudflare Connected Applications.", important=True)
+                    raise Failure("Required Cloudflare permissions were not granted. Enable Account API Tokens Write on the consent screen.")
+                if isinstance(result.get("refresh_token"), str):
+                    REDACTIONS.add(result["refresh_token"])
+                return token
+            require(data.get("status") == "pending", "Cloudflare authorization session expired.")
+            if sys.stdin.isatty():
+                import select
+                if select.select([sys.stdin],[],[],3)[0]:
+                    if sys.stdin.readline().strip().lower() in ("m", "manual"):
+                        raise Failure("Manual token requested.")
+            else:
+                time.sleep(3)
+    raise Failure("Cloudflare authorization timed out.")
+
+
+def oauth_zone_policy(groups, zone_id):
+    require(isinstance(groups,list) and re.fullmatch(r"[a-f0-9]{32}",zone_id), "Invalid Cloudflare permission groups or zone ID.")
+    selected = []
+    for names in ({"Zone Read"}, {"DNS Write", "DNS Edit"}, {"Zone Settings Write", "Zone Settings Edit"}):
+        matching = [g for g in groups if isinstance(g,dict) and g.get("name") in names
+                    and re.fullmatch(r"[a-f0-9]{32}", str(g.get("id", "")))
+                    and g.get("is_selectable") is True and isinstance(g.get("scopes"),list)
+                    and "com.cloudflare.api.account.zone" in g["scopes"]]
+        require(len(matching)==1, "Required zone-scoped Cloudflare permission group not available: " + "/".join(sorted(names)))
+        selected.append({"id":matching[0]["id"]})
+    require(len({g["id"] for g in selected})==3, "Invalid Cloudflare permission group IDs.")
+    return {"effect":"allow","resources":{"com.cloudflare.api.account.zone."+zone_id:"*"},"permission_groups":selected}
+
+
+def oauth_policy_matches(actual, intended):
+    if not isinstance(actual, list) or len(actual) != 1 or not isinstance(actual[0],dict):
+        return False
+    p = actual[0]
+    groups = p.get("permission_groups")
+    return (p.get("effect") == "allow" and p.get("resources") == intended["resources"]
+            and isinstance(groups,list) and len(groups)==len(intended["permission_groups"])
+            and all(isinstance(g,dict) and isinstance(g.get("id"),str) for g in groups)
+            and {g["id"] for g in groups} == {g["id"] for g in intended["permission_groups"]})
+
+
+def oauth_create_zone_token(access, zone, expected_zone_id=None):
+    """Create exactly one account-owned API token, restricted to one active zone."""
+    zones = cf(access, "/zones?" + urllib.parse.urlencode({"name":zone,"status":"active"}))
+    matches = [z for z in zones if z.get("name")==zone and z.get("status")=="active"]
+    require(len(matches)==1, "Selected zone is not available in the authorized account.")
+    z=matches[0]; zone_id=z.get("id", ""); account_id=z.get("account",{}).get("id", "")
+    require(re.fullmatch(r"[a-f0-9]{32}",zone_id) and re.fullmatch(r"[a-f0-9]{32}",account_id), "Invalid Cloudflare zone/account IDs.")
+    require(expected_zone_id is None or zone_id==expected_zone_id, "Cloudflare zone ID changed.")
+    endpoint=f"/accounts/{account_id}/tokens"
+    groups=cf(access,endpoint+"/permission_groups")
+    policy=oauth_zone_policy(groups,zone_id)
+    # Capture email while temporary OAuth access is available. It is optional.
+    try:
+        user=cf(access,"/user")
+        email=user.get("email") if isinstance(user,dict) else None
+        if isinstance(email,str) and re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email) and all(ch.isprintable() for ch in email):
+            OAUTH_EMAILS[zone]=email
+    except Failure:
+        pass
+    # Preflight local credential store before creating a persistent remote credential.
+    private_directory(TOKEN_DIR); token_cache()
+    name=("SERMAKE "+zone[:80]+" "+secrets.token_hex(4))
+    try:
+        result=cf(access,endpoint,"POST",{"name":name,"policies":[policy]})
+    except Failure as exc:
+        if exc.http_status in (400,401,403,404,422):
+            raise Failure("Cloudflare did not permit creating the zone-scoped API token.", http_status=exc.http_status) from None
+        raise OAuthMintUncertain("API token creation result is uncertain. Check Cloudflare Account API Tokens before retrying.") from None
+    token=result.get("value") if isinstance(result,dict) else None
+    token_id=result.get("id") if isinstance(result,dict) else None
+    if isinstance(token,str): REDACTIONS.add(token)
+    if not (isinstance(token,str) and re.fullmatch(r"[A-Za-z0-9_-]+",token) and isinstance(token_id,str) and re.fullmatch(r"[a-f0-9]{32}",token_id)):
+        raise OAuthMintUncertain("Cloudflare returned incomplete API token details. Check Account API Tokens before retrying.")
+    try:
+        actual = result.get("policies")
+        if actual is None:
+            actual = cf(access,endpoint+"/"+token_id).get("policies")
+        require(oauth_policy_matches(actual,policy), "Created token does not have the exact expected zone-only policy.")
+        require(resolve_cloudflare_zone(token,zone)==zone_id,"Created token could not identify the selected zone.")
+        cf(token,f"/zones/{zone_id}/dns_records?per_page=1")
+        cf(token,f"/zones/{zone_id}/settings/ssl")
+        remember_token(zone,"dns",token)
+    except (Failure,OSError):
+        try: cf(access,endpoint+"/"+token_id,"DELETE")
+        except Failure:
+            raise OAuthMintUncertain("New token could not be validated or revoked. Check Cloudflare Account API Tokens before retrying.") from None
+        raise Failure("The new scoped token failed validation and was revoked. Use a manual token.") from None
+    return token, zone_id
+
+
+def oauth_connect(zone, expected_zone_id=None):
+    prepare_qr()
+    state, poll_secret, verifier=oauth_session()
+    access=oauth_access_token(state,poll_secret,verifier)
+    try:
+        return oauth_create_zone_token(access,zone,expected_zone_id)
+    finally:
+        # Never request offline access or retain a refresh token. Revoke the bootstrap access token.
+        try: oauth_form("revoke", {"client_id":OAUTH_CLIENT_ID,"token":access,"token_type_hint":"access_token"},parse=False)
+        except Failure: note("Could not revoke temporary Cloudflare access. It was not saved; revoke SERMAKE in Cloudflare Connected Applications.", important=True)
+
+
 def cf_token_url(zone, *, settings_only=False):
     """Official template link, not an OAuth consent flow; scope must be reviewed."""
     zone = fqdn(zone)
@@ -865,8 +1049,7 @@ def copy_public_link(url):
         return True
     return False
 
-def display_cf_token_link(zone, *, settings_only=False):
-    url = cf_token_url(zone, settings_only=settings_only)
+def prepare_qr():
     if not shutil.which("qrencode") and live_terminal():
         try:
             with stage(1, 1, "Preparing local QR generator"):
@@ -874,6 +1057,18 @@ def display_cf_token_link(zone, *, settings_only=False):
                 run("apt-get", "install", "-y", "--no-install-recommends", "qrencode", timeout=120)
         except Failure:
             log("QR generator unavailable; link remains usable.")
+
+def print_qr(url):
+    if shutil.which("qrencode") and live_terminal():
+        try:
+            qr = run("qrencode", "-t", "ANSIUTF8", "-l", "L", "-m", "2", url, capture=True, quiet=True, timeout=10)
+            print(qr, end="" if qr.endswith("\n") else "\n")
+        except Failure:
+            log("QR rendering unavailable.")
+
+def display_cf_token_link(zone, *, settings_only=False):
+    url = cf_token_url(zone, settings_only=settings_only)
+    prepare_qr()
     print("\n  " + style("╭─ Connect Cloudflare ───────────────────╮", "blue"))
     print("  Open the official Cloudflare token setup page.")
     print(f"  IMPORTANT: select ONLY the zone {zone} before creating the token.")
@@ -882,17 +1077,16 @@ def display_cf_token_link(zone, *, settings_only=False):
     if copy_public_link(url):
         print("  Clipboard copy requested (requires terminal OSC 52 support).")
     print("  " + url)
-    if shutil.which("qrencode") and live_terminal():
-        try:
-            qr = run("qrencode", "-t", "ANSIUTF8", "-l", "L", "-m", "2", url, capture=True, quiet=True, timeout=10)
-            print(qr, end="" if qr.endswith("\n") else "\n")
-        except Failure:
-            log("QR rendering unavailable.")
+    print_qr(url)
     print("  Create the scoped token in Cloudflare, then paste it here.")
     print("  " + style("╰───────────────────────────────────────╯", "blue"))
 
 def resolve_admin_email(s, token):
     if s.get("email"):
+        return
+    if s.get("zone") in OAUTH_EMAILS:
+        s["email"] = OAUTH_EMAILS.pop(s["zone"])
+        note(f"Cloudflare account email detected: {s['email']}")
         return
     try:
         user = cf(token, "/user")
@@ -928,6 +1122,16 @@ def dns_token_for(zone, *, allow_prompt=True, expected_zone_id=None):
         return token, zone_id
     if not allow_prompt:
         return None, None
+    if os.environ.get("SERMAKE_CLOUDFLARE_MANUAL") != "1" and live_terminal():
+        try:
+            token, zone_id = oauth_connect(zone, expected_zone_id)
+            note("Cloudflare connected. Zone-scoped API token saved on this server.")
+            return token, zone_id
+        except OAuthMintUncertain:
+            raise
+        except Failure as exc:
+            note("Browser connection unavailable: " + redact(str(exc)), important=True)
+            note("Continuing with a manual zone-scoped API token.", important=True)
     display_cf_token_link(zone)
     while True:
         token = prompt_secret(f"Waiting for Cloudflare token for {zone} (paste, Enter; Ctrl+C cancels): ").strip()

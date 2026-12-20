@@ -5,7 +5,7 @@ umask 077
 
 main() {
     local base="https://raw.githubusercontent.com/bacherostam/servermaker/main"
-    local release="2.1.1"
+    local release="2.2.0"
     tmp="$(mktemp -d)"
     trap 'rm -rf -- "${tmp:-}"' EXIT
     local -a root=()
@@ -36,11 +36,11 @@ compile(source, "servermaker.py", "exec")
 PY
     # Explicit noninteractive management operations need no terminal or input.
     if [[ "${1:-}" == "--reset" || "${1:-}" == "--uninstall" || "${1:-}" == "--check" || "${1:-}" == "--self-test" ]]; then
-        "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" python3 "$tmp/servermaker.py" "$@"
+        "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" "SERMAKE_CLOUDFLARE_MANUAL=${SERMAKE_CLOUDFLARE_MANUAL:-0}" python3 "$tmp/servermaker.py" "$@"
     elif [[ -t 0 ]]; then
-        "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" python3 "$tmp/servermaker.py" "$@"
+        "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" "SERMAKE_CLOUDFLARE_MANUAL=${SERMAKE_CLOUDFLARE_MANUAL:-0}" python3 "$tmp/servermaker.py" "$@"
     elif [[ -r /dev/tty ]] && ( : </dev/tty ) 2>/dev/null; then
-        "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" python3 "$tmp/servermaker.py" "$@" </dev/tty
+        "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" "SERMAKE_CLOUDFLARE_MANUAL=${SERMAKE_CLOUDFLARE_MANUAL:-0}" python3 "$tmp/servermaker.py" "$@" </dev/tty
     else
         echo "  An interactive SSH terminal is required." >&2
         return 1

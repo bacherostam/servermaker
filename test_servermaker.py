@@ -1011,3 +1011,77 @@ class QuietUiAndUfwTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+class OAuthTests(unittest.TestCase):
+    def setUp(self):
+        self.zone_id = 'a'*32
+        self.account_id = 'b'*32
+        self.groups = [{'id':c*32,'name':name,'scopes':['com.cloudflare.api.account.zone'],'is_selectable':True}
+                       for c,name in [('c','Zone Read'),('d','DNS Write'),('e','Zone Settings Write')]]
+
+    def test_oauth_pkce_url(self):
+        from urllib.parse import urlsplit, parse_qs
+        import hashlib, base64
+        state = 's'*43; verifier = 'v'*86
+        parts = urlsplit(sm.oauth_authorize_url(state, verifier)); q=parse_qs(parts.query)
+        self.assertEqual(parts.netloc,'dash.cloudflare.com')
+        self.assertEqual(q['redirect_uri'],['https://sermake-auth.pages.dev/callback'])
+        self.assertEqual(q['code_challenge_method'],['S256'])
+        self.assertEqual(q['code_challenge'],[base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')])
+        self.assertNotIn(verifier,parts.query)
+        self.assertEqual(set(q['scope'][0].split()),{'account-api-tokens.write','zone.read','dns.write','zone-settings.write','user-details.read'})
+
+    def test_policy_exact_zone_only(self):
+        policy=sm.oauth_zone_policy(self.groups,self.zone_id)
+        self.assertEqual(policy['resources'],{'com.cloudflare.api.account.zone.'+self.zone_id:'*'})
+        self.assertEqual(policy['permission_groups'],[{'id':g['id']} for g in self.groups])
+        self.assertTrue(sm.oauth_policy_matches([policy],policy))
+        bad={**policy,'resources':{'com.cloudflare.api.account.'+self.account_id:'*'}}
+        self.assertFalse(sm.oauth_policy_matches([bad],policy))
+        self.assertFalse(sm.oauth_policy_matches([policy,policy],policy))
+        self.groups[0]['is_selectable']=False
+        with self.assertRaises(sm.Failure): sm.oauth_zone_policy(self.groups,self.zone_id)
+
+    def test_persistent_token_has_exact_policy(self):
+        zone='example.com'; endpoint=f'/accounts/{self.account_id}/tokens'; policy=sm.oauth_zone_policy(self.groups,self.zone_id)
+        zone_row={'name':zone,'status':'active','id':self.zone_id,'account':{'id':self.account_id}}
+        calls=[]
+        def cf(token,path,method='GET',body=None):
+            calls.append((token,path,method,body))
+            if path.startswith('/zones?'):return [zone_row]
+            if path==endpoint+'/permission_groups':return self.groups
+            if path=='/user':return {'email':'owner@example.com'}
+            if path==endpoint and method=='POST':return {'value':'scoped-token','id':'f'*32,'policies':[policy]}
+            if path.startswith('/zones/'):return []
+            self.fail(path)
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)/'secrets'
+            with patch.object(sm,'TOKEN_DIR',folder),patch.object(sm,'TOKEN_FILE',folder/'cloudflare.json'),patch.object(sm,'cf',side_effect=cf),patch.object(sm,'resolve_cloudflare_zone',return_value=self.zone_id):
+                self.assertEqual(sm.oauth_create_zone_token('temporary-oauth',zone),("scoped-token",self.zone_id))
+                self.assertEqual(sm.token_cache()[zone]['dns'],'scoped-token')
+                self.assertNotIn('temporary-oauth',(folder/'cloudflare.json').read_text())
+                payload=next(c[3] for c in calls if c[2]=='POST')
+                self.assertEqual(payload['policies'],[policy])
+        sm.OAUTH_EMAILS.clear()
+
+    def test_oauth_rejects_broader_token_policy_and_revokes(self):
+        zone='example.com'; endpoint=f'/accounts/{self.account_id}/tokens'; policy=sm.oauth_zone_policy(self.groups,self.zone_id)
+        zone_row={'name':zone,'status':'active','id':self.zone_id,'account':{'id':self.account_id}}
+        calls=[]
+        def cf(token,path,method='GET',body=None):
+            calls.append((path,method))
+            if path.startswith('/zones?'):return [zone_row]
+            if path==endpoint+'/permission_groups':return self.groups
+            if path=='/user':return {}
+            if path==endpoint and method=='POST':return {'value':'scoped-token','id':'f'*32,'policies':[{**policy,'resources':{'com.cloudflare.api.account.*':'*'}}]}
+            if path==endpoint+'/'+'f'*32 and method=='DELETE':return {}
+            self.fail(path)
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)/'secrets'
+            with patch.object(sm,'TOKEN_DIR',folder),patch.object(sm,'TOKEN_FILE',folder/'cloudflare.json'),patch.object(sm,'cf',side_effect=cf):
+                with self.assertRaisesRegex(sm.Failure,'revoked'):sm.oauth_create_zone_token('temporary-oauth',zone)
+                self.assertFalse((folder/'cloudflare.json').exists())
+        self.assertIn((endpoint+'/'+'f'*32,'DELETE'),calls)
+
+if __name__ == "__main__":
+    unittest.main()
