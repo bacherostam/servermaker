@@ -360,5 +360,172 @@ class OfflineTests(unittest.TestCase):
                 sm.xui_json_object(v, "test")
 
 
+class SermakeTests(unittest.TestCase):
+    def tearDown(self):
+        sm.configure_runtime({})
+        sm.REDACTIONS.clear()
+
+    def test_simple_mode_asks_only_essential_fields(self):
+        with patch.object(sm, "ask", side_effect=["example.com", "panel.example.com", "node.example.com", "admin@example.com"]) as ask, \
+             patch.object(sm, "detect_public_ipv4", return_value="8.8.8.8"), \
+             patch.object(sm, "yes") as yes:
+            s = sm.new_state(mode="simple")
+            self.assertEqual(ask.call_count, 4)
+            yes.assert_not_called()
+            self.assertTrue(s["proxied"] and s["ssh_guard"])
+            self.assertEqual(s["public_ip"], "8.8.8.8")
+            self.assertEqual(s["mode"], "simple")
+            self.assertEqual(s["ports"], {})
+
+    def test_advanced_ports_drive_compose_and_local_npm(self):
+        with patch.object(sm, "ask", side_effect=["example.com", "panel.example.com", "node.example.com",
+                                                  "admin@example.com", "n", "8443", "8180", "12000"]), \
+             patch.object(sm, "detect_public_ipv4", return_value="8.8.8.8"), \
+             patch.object(sm, "yes", return_value=False):
+            s = sm.new_state(mode="advanced")
+        sm.configure_runtime(s)
+        spec = sm.compose_spec(s)["services"]
+        self.assertIn("127.0.0.1:8180:81", spec["npm"]["ports"])
+        self.assertEqual(spec["xui"]["ports"], ["127.0.0.1:8443:8443"])
+        self.assertEqual(sm.INBOUND_PORT, 12000)
+        self.assertEqual(sm.NPM, "http://127.0.0.1:8180/api")
+        self.assertFalse(s["proxied"])
+        self.assertFalse(s["ssh_guard"])
+
+    def test_advanced_disallows_conflicting_ports(self):
+        for conf in ({"panel":443}, {"panel":10000}, {"inbound":65536}, {"npm":22}, {"panel":80}):
+            with self.assertRaises(sm.Failure):
+                sm.configure_runtime({"ports": conf})
+
+    def test_bashrc_alias_is_idempotent_and_removable(self):
+        import os
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            rc = Path(d) / ".bashrc"
+            orig = "# user customization\nalias c='custom'\n"
+            rc.write_text(orig)
+            account = SimpleNamespace(pw_dir=d, pw_uid=os.getuid(), pw_gid=os.getgid())
+            sm.update_bashrc(account)
+            sm.update_bashrc(account)
+            self.assertEqual(rc.read_text().count(sm.ALIAS_BLOCK), 1)
+            self.assertTrue(rc.read_text().endswith(sm.ALIAS_BLOCK))
+            sm.update_bashrc(account, remove=True)
+            self.assertEqual(rc.read_text(), orig)
+            target = Path(d) / "target"
+            target.write_text("unchanged")
+            rc.unlink()
+            rc.symlink_to(target)
+            with self.assertRaises(sm.Failure):
+                sm.update_bashrc(account)
+            self.assertEqual(target.read_text(), "unchanged")
+
+    def test_managed_launcher_and_symlink_are_idempotent(self):
+        with tempfile.TemporaryDirectory() as d:
+            install = Path(d) / "servermaker"
+            menu = Path(d) / "sermake"
+            with patch.object(sm, "INSTALL", install), patch.object(sm, "MENU_COMMAND", menu):
+                sm.install_local_command()
+                sm.install_local_command()
+                self.assertEqual(install.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(menu.readlink(), install)
+                menu.unlink()
+                menu.write_text("another project")
+                with self.assertRaises(sm.Failure):
+                    sm.install_local_command()
+                self.assertEqual(menu.read_text(), "another project")
+
+    def test_redaction_and_quiet_stage_log(self):
+        import io
+        import contextlib
+        with tempfile.TemporaryDirectory() as d:
+            file = Path(d) / "test.log"
+            sm.REDACTIONS.add("credential123")
+            with patch.object(sm, "LOG_FILE", file), contextlib.redirect_stdout(io.StringIO()) as output:
+                with sm.stage(1, 2, "Installing"):
+                    sm.run("printf", "%s", "credential123 ordinary command output")
+                self.assertNotIn("ordinary command output", output.getvalue())
+                self.assertIn("Installing", output.getvalue())
+            self.assertNotIn("credential123", file.read_text())
+            self.assertIn("[redacted] ordinary command output", file.read_text())
+
+    def test_migration_of_completed_stack_never_reprovisions(self):
+        s = state()
+        s["phase"] = "complete"
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "state.json"
+            path.touch()
+            with patch.object(sm, "STATE", path), patch.object(sm, "PENDING", Path(d)/"pending"), \
+                 patch.object(sm, "read_state", return_value=s), patch.object(sm, "install_local_command") as install, \
+                 patch.object(sm, "install_alias") as alias, patch.object(sm, "write_results"), \
+                 patch.object(sm, "install_docker") as docker, patch.object(sm, "setup_xui") as xui:
+                self.assertTrue(sm.provision({}))
+                install.assert_called_once()
+                alias.assert_called_once_with(s)
+                docker.assert_not_called()
+                xui.assert_not_called()
+
+    def test_dns_ownership_only_records_created(self):
+        s = state()
+        record = {"type":"A", "name":s["proxy"], "content":"8.8.8.8", "ttl":1, "proxied":False}
+        with patch.object(sm, "dns_plan", return_value=[record]), patch.object(sm, "cf", return_value={"id":"created"}), \
+             patch.object(sm, "save_state") as save:
+            sm.create_dns_records(s, s, "token", "zone")
+            save.assert_called_once()
+        self.assertEqual(s["owned_dns"][0]["id"], "created")
+        self.assertEqual(s["owned_dns"][0]["record"], record)
+
+    def test_cleanup_refuses_unknown_compose_and_requires_exact_confirmation(self):
+        s = state()
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            compose = p / "compose.json"
+            compose.write_text("unmanaged")
+            with patch.object(sm, "COMPOSE", compose), patch.object(sm, "PENDING", p/"pending"), \
+                 patch.object(sm, "safe_cleanup_root"), patch.object(sm, "run") as run:
+                with self.assertRaises(sm.Failure):
+                    sm.cleanup(s)
+                run.assert_not_called()
+                compose.write_text(json.dumps(sm.compose_spec(s), indent=2) + "\n")
+                with patch.object(sm, "ask", return_value="yes"), patch.object(sm, "save_state") as save:
+                    self.assertFalse(sm.cleanup(s))
+                    save.assert_not_called()
+                    run.assert_not_called()
+
+    def test_dns_cleanup_preserves_modified_and_untracked_records(self):
+        s = state()
+        want = {"type":"A", "name":"node.example.com", "content":"8.8.8.8", "ttl":1, "proxied":False}
+        s["owned_dns"] = [{"zone":"example.com", "zone_id":"z", "id":"a", "record":want},
+                          {"zone":"example.com", "zone_id":"z", "id":"b", "record":want}]
+        calls = []
+        def cf(token, path, method="GET"):
+            calls.append((path, method))
+            if method == "GET":
+                return want if path.endswith("/a") else dict(want, content="1.1.1.1")
+        with patch.object(sm, "ask", return_value="DELETE DNS"), patch.object(sm.getpass, "getpass", return_value="fake"), \
+             patch.object(sm, "cf", side_effect=cf):
+            sm.remove_owned_dns(s)
+        self.assertEqual(calls, [("/zones/z/dns_records/a", "GET"), ("/zones/z/dns_records/a", "DELETE"),
+                                 ("/zones/z/dns_records/b", "GET")])
+
+    def test_menu_routes_credentials_and_exits(self):
+        s = state()
+        s["phase"] = "complete"
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            (p/"state").touch()
+            with patch.object(sm, "STATE", p/"state"), patch.object(sm, "PENDING", p/"pending"), \
+                 patch.object(sm, "CONFIRMED", p/"confirmed"), patch.object(sm, "read_state", return_value=s), \
+                 patch.object(sm, "choose", side_effect=["2", "0"]), patch("builtins.input", return_value=""), \
+                 patch.object(sm, "details") as details:
+                sm.menu({})
+                details.assert_called_once_with(s, "xui")
+
+    def test_factory_reset_guide_is_non_destructive(self):
+        with patch.object(sm, "run") as run, patch.object(sm.shutil, "rmtree") as delete:
+            sm.factory_reset()
+            delete.assert_not_called()
+            run.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

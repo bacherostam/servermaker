@@ -2,6 +2,8 @@
 """ServerMaker — fresh Ubuntu host provisioning. Standard library only."""
 import argparse
 import datetime
+import contextlib
+import stat
 import fcntl
 import getpass
 import hashlib
@@ -21,6 +23,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -31,6 +34,14 @@ ROOT = Path("/opt/servermaker")
 STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
+MENU_COMMAND = Path("/usr/local/sbin/sermake")
+VERSION = "2.0.0"
+REPO_RAW = "https://raw.githubusercontent.com/bacherostam/servermaker/main/"
+LOG_DIR = Path("/var/log/sermake")
+ARCHIVE_DIR = Path("/var/backups/sermake")
+LOG_FILE = None
+PROGRESS_ACTIVE = False
+REDACTIONS = set()
 XUI_IMAGE = "ghcr.io/mhsanaei/3x-ui:3.12.0"
 NPM_IMAGE = "jc21/nginx-proxy-manager:2.17.1"
 PANEL_PORT, NPM_PORT, INBOUND_PORT = 2053, 81, 10000
@@ -44,8 +55,46 @@ class Failure(Exception):
     pass
 
 
-def note(message):
-    print(f"[servermaker] {message}", flush=True)
+def style(value, color):
+    codes = {"blue": "36", "green": "32", "yellow": "33", "red": "31", "dim": "90", "bold": "1"}
+    return f"\033[{codes[color]}m{value}\033[0m" if sys.stdout.isatty() and not os.getenv("NO_COLOR") and os.getenv("TERM") != "dumb" else str(value)
+
+
+def private_directory(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(not path.is_symlink() and path.is_dir() and path.stat().st_uid == os.geteuid()
+            and not path.stat().st_mode & 0o077, f"Unsafe directory: {path}")
+
+
+def start_log():
+    global LOG_FILE
+    private_directory(LOG_DIR)
+    fd, filename = tempfile.mkstemp(prefix=datetime.datetime.now().strftime("%Y%m%d-%H%M%S-"), suffix=".log", dir=LOG_DIR)
+    os.close(fd)
+    LOG_FILE = Path(filename)
+    log("SERMAKE " + VERSION)
+
+
+def redact(value):
+    value = str(value)
+    for secret in sorted(REDACTIONS, key=len, reverse=True):
+        if secret:
+            value = value.replace(secret, "[redacted]")
+    value = re.sub(r"(?i)(authorization|password|api[_ -]?token|secret|dns_cloudflare_api_token)(\s*[:=]\s*|\s+)[^\r\n]+", r"\1\2[redacted]", value)
+    value = re.sub(r"(?i)(?:vless|trojan|vmess)://[^\s]+", "[redacted URI]", value)
+    return "".join(ch for ch in value if ch in "\n\t" or (ord(ch) >= 32 and ord(ch) != 127))
+
+
+def log(message):
+    if LOG_FILE:
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(redact(message).rstrip() + "\n")
+
+
+def note(message, important=False):
+    log(message)
+    if important or not PROGRESS_ACTIVE:
+        print(style("  › ", "blue") + str(message), flush=True)
 
 
 def require(condition, message):
@@ -54,19 +103,73 @@ def require(condition, message):
 
 
 def run(*args, capture=False, timeout=1200, quiet=False):
-    """No shell evaluation; never echo arguments (credentials may be present)."""
+    """Suppress commands during provisioning; never log arguments or private API output."""
     try:
         p = subprocess.run(
             list(map(str, args)), check=False, text=True, timeout=timeout,
-            stdout=subprocess.PIPE if capture or quiet else None,
-            stderr=subprocess.PIPE if capture or quiet else None,
+            stdout=subprocess.PIPE if capture or quiet or PROGRESS_ACTIVE or LOG_FILE else None,
+            stderr=subprocess.PIPE if capture or quiet or PROGRESS_ACTIVE or LOG_FILE else None,
+            errors="replace",
             env={**os.environ, "DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"},
         )
     except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"{args[0]}: {type(e).__name__}")
         raise Failure(f"{args[0]} could not complete ({type(e).__name__})") from None
+    if not capture and not quiet:
+        log((p.stdout or "") + (p.stderr or ""))
+    elif p.returncode and not quiet and args[0] in ("apt-get", "docker", "ufw", "systemctl"):
+        # Captured/quiet commands may contain credentials; only ordinary diagnostics are logged.
+        log(p.stderr or "")
+    log(f"{args[0]}: exit {p.returncode}")
     if p.returncode:
-        raise Failure(f"{args[0]} exited with code {p.returncode}; inspect service logs.")
+        raise Failure(f"{args[0]} exited with code {p.returncode}.")
     return p.stdout if capture else ""
+
+
+def show_failure(exc):
+    message = str(exc) if isinstance(exc, Failure) else type(exc).__name__
+    print(style("  ERROR: ", "red") + message, file=sys.stderr)
+    log("ERROR: " + message)
+    if LOG_FILE:
+        print(style("  Recent diagnostic log:", "dim"), file=sys.stderr)
+        for line in LOG_FILE.read_text(errors="replace").splitlines()[-18:]:
+            print("  " + line[:500], file=sys.stderr)
+        print(f"  Full log: {LOG_FILE}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def stage(index, total, label):
+    global PROGRESS_ACTIVE
+    old = PROGRESS_ACTIVE
+    PROGRESS_ACTIVE = True
+    width = 24
+    count = (index - 1) * width // total
+    bar = style("━" * count, "green") + style("─" * (width - count), "dim")
+    line = f"  [{bar}] {(index-1)*100//total:3d}%  {label} ..."
+    print(line, flush=True)
+    log(f"STEP {index}/{total}: {label}")
+    # Discrete progress reflects completed stages, not invented download percentages.
+    # A heartbeat keeps long certificate requests/downloads visibly alive.
+    stop = threading.Event()
+    started = time.monotonic()
+    def heartbeat():
+        while not stop.wait(10):
+            print(f"    {label}: still working ({int(time.monotonic() - started)}s)", flush=True)
+    worker = threading.Thread(target=heartbeat, daemon=True)
+    if sys.stdout.isatty():
+        worker.start()
+    try:
+        yield
+    except BaseException:
+        log(f"FAILED: {label}")
+        raise
+    else:
+        log(f"OK: {label}")
+    finally:
+        stop.set()
+        if worker.is_alive():
+            worker.join()
+        PROGRESS_ACTIVE = old
 
 
 def compose(*args, capture=False, quiet=False):
@@ -205,7 +308,18 @@ def detect_public_ipv4(override=None):
     require(False, "Public IPv4 detection could not be verified; check outbound HTTPS/NAT or use --public-ip.")
 
 
-def new_state(public_ip=None):
+def configure_runtime(s):
+    global PANEL_PORT, NPM_PORT, INBOUND_PORT, NPM
+    ports = s.get("ports", {})
+    values = (ports.get("panel", 2053), ports.get("npm", 81), ports.get("inbound", 10000))
+    require(all(type(v) is int and 1 <= v <= 65535 and v not in (22, 80, 443) for v in values)
+            and values[0] >= 1024 and values[2] >= 1024 and len(set(values)) == 3,
+            "Ports must be distinct; panel/inbound require 1024–65535; SSH/HTTP/HTTPS ports are reserved.")
+    PANEL_PORT, NPM_PORT, INBOUND_PORT = values
+    NPM = f"http://127.0.0.1:{NPM_PORT}/api"
+
+
+def new_state(public_ip=None, mode="advanced"):
     zone = fqdn(ask("Cloudflare zone (example.com)"))
     panel = fqdn(ask("3x-ui panel hostname", f"panel.{zone}"))
     proxy = fqdn(ask("Client hostname", f"node.{zone}"))
@@ -214,10 +328,19 @@ def new_state(public_ip=None):
     ip = detect_public_ipv4(public_ip)
     email = ask("NPM administrator / Let's Encrypt email")
     require(re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email), "Invalid email.")
-    proxied = yes("Enable Cloudflare orange-cloud proxy for the client hostname?")
-    ssh_guard = ask("Install an SSH Fail2ban jail if not already installed? (y/n)", "y").lower() in {"y", "yes"}
+    proxied = True if mode == "simple" else yes("Enable Cloudflare orange-cloud proxy for the client hostname?")
+    ssh_guard = True if mode == "simple" else ask("Install an SSH Fail2ban jail if not already installed? (y/n)", "y").lower() in {"y", "yes"}
+    ports = {}
+    if mode == "advanced":
+        try:
+            ports = {"panel": int(ask("Local 3x-ui panel port", "2053")),
+                     "npm": int(ask("Local NPM admin port", "81")),
+                     "inbound": int(ask("Private VLESS WebSocket inbound port", "10000"))}
+        except ValueError:
+            raise Failure("Ports must be integers.") from None
+        configure_runtime({"ports": ports})
     return {
-        "ssh_guard": ssh_guard, "bridge_name": "br-servermaker", "domains": [], "schema": 1, "phase": "prepared", "zone": zone, "panel": panel, "proxy": proxy,
+        "mode": mode, "ports": ports, "ssh_guard": ssh_guard, "bridge_name": "br-servermaker", "domains": [], "schema": 1, "phase": "prepared", "zone": zone, "panel": panel, "proxy": proxy,
         "public_ip": str(ip), "email": email, "proxied": proxied,
         "panel_user": "sm-" + secrets.token_hex(4),
         "panel_password": secrets.token_urlsafe(27),
@@ -282,6 +405,7 @@ def cloudflare_ssl_plan(s, dns_token, zone_id):
     except Failure:
         note("DNS token could not read SSL settings. A separate scoped Zone Settings Read/Edit token can be used.")
         token = getpass.getpass("Cloudflare settings token (Zone Settings Read/Edit): ").strip()
+        REDACTIONS.add(token)
         require(bool(token), "SSL verification requires Zone Settings Read or Edit for this zone.")
         setting = cf(token, ssl_path)
     mode = setting.get("value")
@@ -423,7 +547,7 @@ def compose_spec(s):
     logs = {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}}
     spec = {"services": {
         "npm": {"image": s["images"]["npm"], "restart": "unless-stopped",
-                "ports": ["0.0.0.0:80:80", "0.0.0.0:443:443", "127.0.0.1:81:81"],
+                "ports": ["0.0.0.0:80:80", "0.0.0.0:443:443", f"127.0.0.1:{NPM_PORT}:81"],
                 "volumes": ["./npm/data:/data", "./npm/letsencrypt:/etc/letsencrypt"],
                 "environment": {"DISABLE_IPV6": "true"}, "logging": logs},
         "xui": {"image": s["images"]["xui"], "restart": "unless-stopped",
@@ -476,14 +600,65 @@ def optional_ssh_guard(s):
         note("Existing Fail2ban installation detected; preserving it unchanged.")
 
 
-def install_alias():
+ALIAS_BLOCK = "\n# >>> SERMAKE clear alias >>>\nalias c='clear'\n# <<< SERMAKE clear alias <<<\n"
+LEGACY_ALIAS = "\n# ServerMaker: clear terminal\nif ! alias c >/dev/null 2>&1; then alias c='clear'; fi\n"
+
+
+def update_bashrc(account, remove=False):
+    rc = Path(account.pw_dir) / ".bashrc"
+    if remove and not rc.exists():
+        return
+    require(not rc.is_symlink(), f"Unsafe Bash RC symlink: {rc}")
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    created = not rc.exists()
+    if created:
+        flags |= os.O_CREAT | os.O_EXCL
+    fd = os.open(rc, flags, 0o644)
+    with os.fdopen(fd, "r+", encoding="utf-8", errors="surrogateescape") as f:
+        info = os.fstat(f.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and (info.st_uid == account.pw_uid or created and info.st_uid == 0),
+                f"Unsafe Bash RC ownership: {rc}")
+        if info.st_uid != account.pw_uid:
+            require(created and info.st_size == 0, f"Refusing to edit a root-owned user RC: {rc}")
+            os.fchown(f.fileno(), account.pw_uid, account.pw_gid)
+        before = f.read()
+        after = before.replace(ALIAS_BLOCK, "")
+        if not remove:
+            after += ALIAS_BLOCK
+        if after != before:
+            f.seek(0)
+            f.write(after)
+            f.truncate()
+
+
+def install_alias(s=None):
+    names = {"root"}
+    if os.environ.get("SUDO_USER"):
+        names.add(os.environ["SUDO_USER"])
+    if s is not None:
+        names.update(s.get("alias_users", []))
+    done = []
+    for name in sorted(names):
+        try:
+            update_bashrc(pwd.getpwnam(name))
+            done.append(name)
+        except (KeyError, OSError, Failure) as exc:
+            note(f"Alias skipped for {name}: {type(exc).__name__}", important=True)
+    if s is not None:
+        s["alias_users"] = done
+        save_state(s)
+
+
+def remove_alias(s):
+    for name in set(s.get("alias_users", [])) | {"root"}:
+        try:
+            update_bashrc(pwd.getpwnam(name), remove=True)
+        except (KeyError, OSError, Failure):
+            note(f"Could not remove managed alias for {name}; inspect manually.")
     rc = Path("/etc/bash.bashrc")
-    old = rc.read_text()
-    marker = "# ServerMaker: clear terminal"
-    if marker not in old:
-        # Preserve an explicitly configured alias (including per-user aliases loaded later).
-        with rc.open("a") as f:
-            f.write("\n" + marker + "\nif ! alias c >/dev/null 2>&1; then alias c='clear'; fi\n")
+    if rc.is_file() and not rc.is_symlink() and LEGACY_ALIAS in rc.read_text():
+        atomic_text(rc, rc.read_text().replace(LEGACY_ALIAS, ""), rc.stat().st_mode & 0o777)
 
 
 def xui_session(s):
@@ -720,6 +895,8 @@ def client_uri(s, hostname=None):
 
 def write_results(s):
     uri = client_uri(s)
+    connection = os.environ.get("SSH_CONNECTION", "").split()
+    ssh_port = connection[3] if len(connection) == 4 and connection[3].isdigit() else "22"
     summary = f"""ServerMaker setup
 Panel URL: https://{s["panel"]}{s["panel_path"]}
 Panel username: {s["panel_user"]}
@@ -727,7 +904,7 @@ Panel password: {s["panel_password"]}
 NPM admin (SSH tunnel): http://127.0.0.1:8181/
 NPM email: {s["email"]}
 NPM password: {s["npm_password"]}
-NPM SSH tunnel from your computer: ssh -L 8181:127.0.0.1:81 USER@{s["public_ip"]}
+NPM SSH tunnel from your computer: ssh -N -L 8181:127.0.0.1:{NPM_PORT} -p {ssh_port} USER@{s["public_ip"]}
 Client hostname: {s["proxy"]}
 Client URI: {uri}
 """
@@ -745,7 +922,7 @@ Client URI: {uri}
 
 
 def status(s):
-    compose("ps")
+    print(compose("ps", capture=True))
     wait_for("origin HTTPS/WebSocket", lambda: verify_origin(s), seconds=45)
     note("Origin TLS + HTTP panel + WebSocket upgrade verified.")
     note(f"Credentials and client link: {ROOT}/credentials.txt (root-only).")
@@ -810,6 +987,7 @@ def add_domain(s):
         d = {"zone": zone, "panel": panel, "proxy": proxy, "proxied": proxied,
              "public_ip": s["public_ip"], "phase": "pending"}
     token = getpass.getpass("Cloudflare token for this zone (Zone Read + DNS Edit): ")
+    REDACTIONS.add(token)
     zone_id = cloudflare_preflight(d, token)
     ssl_plan = cloudflare_ssl_plan(d, token, zone_id)
     if not pending:
@@ -837,9 +1015,7 @@ def add_domain(s):
             verify_ws(s, d["proxy"])
     wait_for("additional domain HTTPS/WebSocket", verify, seconds=120)
     cloudflare_ssl_apply(d, zone_id, ssl_plan)
-    for record in dns_plan(d, token, zone_id):
-        cf(token, f"/zones/{zone_id}/dns_records", "POST", record)
-        note(f"Created additional DNS record: {record['name']}")
+    create_dns_records(s, d, token, zone_id)
     d["phase"] = "complete"
     save_state(s)
     write_results(s)
@@ -1040,7 +1216,7 @@ def rollback_security(nonce):
                 errors.append(label)
                 note(f"Rollback warning: {label}: {type(exc).__name__}")
         previous = d.get("previous_confirmed", False)
-        if previous:
+        if previous or d.get("retained_ssh"):
             attempt("restore previous SSH policy", lambda: shutil.copy2(snapshot / "ssh-dropin", SSH_DROPIN))
         elif SSH_DROPIN.exists():
             attempt("remove SSH hardening drop-in", lambda: SSH_DROPIN.unlink())
@@ -1084,6 +1260,7 @@ def confirm_security(nonce):
         require("Status: active" in run("ufw", "status", capture=True), "UFW is not active.")
         docker_firewall_apply(allow_existing=True)
         s = read_state()
+        configure_runtime(s)
         verify_origin(s)
         if d["key_only"]:
             effective = ssh_effective(d["user"], conn)
@@ -1100,7 +1277,7 @@ def confirm_security(nonce):
         note("Security confirmation accepted. Rollback timer cancelled; firewall persistence enabled.")
 
 
-def secure_host(s):
+def secure_host(s, approved=False, interactive_keys=True):
     require(s["phase"] == "complete", "Complete application provisioning before securing the host.")
     previous = CONFIRMED.exists()
     if previous and json.loads(CONFIRMED.read_text()).get("key_only"):
@@ -1111,10 +1288,15 @@ def secure_host(s):
     user = os.environ.get("SUDO_USER") or pwd.getpwuid(os.getuid()).pw_name
     require(re.fullmatch(r"[a-zA-Z0-9_.-]+", user) is not None, "Unsupported SSH account name.")
     require(ok("systemctl", "is-active", "--quiet", "ssh.service"), "OpenSSH service is not active.")
+    retained_ssh = not previous and SSH_DROPIN.exists()
     if previous:
         require(SSH_DROPIN.is_file() and DOCKER_FIREWALL_UNIT.is_file(), "Previously managed security files missing.")
     else:
-        require(not SSH_DROPIN.exists() and not DOCKER_FIREWALL_UNIT.exists(), "Existing security configuration conflicts; inspect manually.")
+        require(not DOCKER_FIREWALL_UNIT.exists(), "Existing security configuration conflicts; inspect manually.")
+        if retained_ssh:
+            require(SSH_DROPIN.is_file() and not SSH_DROPIN.is_symlink() and
+                    SSH_DROPIN.read_text().startswith("# ServerMaker managed SSH policy\n"),
+                    "Existing SSH configuration conflicts; inspect manually.")
     require(not ok("systemctl", "is-active", "--quiet", "firewalld.service") and
             not ok("systemctl", "is-active", "--quiet", "nftables.service"),
             "Other host firewall manager is active; refusing to combine it with UFW automatically.")
@@ -1132,8 +1314,12 @@ def secure_host(s):
     if previous:
         note("The existing firewall remains unchanged; upgrade SSH to key-only authentication.")
     note("When activated, a new SSH session must confirm within 8 minutes or SSH/UFW/Docker rules will roll back.")
-    require(yes("Apply host firewall and SSH hardening with timed rollback?"), "Security setup skipped.")
-    key_only = public_key_setup(user, effective)
+    if not approved:
+        require(yes("Apply host firewall and SSH hardening with timed rollback?"), "Security setup skipped.")
+    key_only = public_key_setup(user, effective) if interactive_keys else False
+    if retained_ssh and "passwordauthentication no" in SSH_DROPIN.read_text().splitlines():
+        # Never weaken a key-only policy retained by an earlier cleanup.
+        key_only = True
     if previous and not key_only:
         note("Key-only upgrade skipped. Existing confirmed security configuration retained.")
         return
@@ -1158,11 +1344,13 @@ def secure_host(s):
         snapshot.mkdir(mode=0o700)
         shutil.copytree("/etc/ufw", snapshot / "ufw", symlinks=True)
         shutil.copy2("/etc/default/ufw", snapshot / "ufw-default")
-        if previous:
+        if previous or retained_ssh:
             shutil.copy2(SSH_DROPIN, snapshot / "ssh-dropin")
+        if previous:
             shutil.copy2(CONFIRMED, snapshot / "confirmed")
         d = {"nonce": nonce, "unit": unit, "user": user, "ports": ports, "ufw_active": active,
-             "key_only": key_only, "connection": connection, "stage": "armed", "previous_confirmed": previous}
+             "key_only": key_only, "connection": connection, "stage": "armed", "previous_confirmed": previous,
+             "retained_ssh": retained_ssh}
         atomic_text(PENDING, json.dumps(d))
         # Arm BEFORE changing either sshd or UFW; survives the current session disconnecting.
         try:
@@ -1214,14 +1402,14 @@ def secure_host(s):
     if failure:
         rollback_security(nonce)
         raise Failure("Security setup failed; previous policy restored.")
-    note("IMPORTANT: leave this SSH session open.")
+    note("IMPORTANT: leave this SSH session open.", important=True)
     method = "-o PreferredAuthentications=publickey -o PasswordAuthentication=no " if key_only else ""
-    note(f"Open a SECOND terminal and connect: ssh {method}-p {connection[3]} {user}@{s['public_ip']}")
-    note("In that NEW SSH session run:")
+    note(f"Open a SECOND terminal and connect: ssh {method}-p {connection[3]} {user}@{s['public_ip']}", important=True)
+    note("In that NEW SSH session run:", important=True)
     print(f'  sudo env SSH_CONNECTION="$SSH_CONNECTION" /usr/local/sbin/servermaker --confirm-security {nonce}', flush=True)
     if user == "root":
         print(f"  (as root: /usr/local/sbin/servermaker --confirm-security {nonce})", flush=True)
-    note("Waiting up to 8 minutes. If a new session cannot connect, do nothing; timed rollback restores access.")
+    note("Waiting up to 8 minutes. If a new session cannot connect, do nothing; timed rollback restores access.", important=True)
     deadline = time.monotonic() + 480
     try:
         while PENDING.exists() and time.monotonic() < deadline:
@@ -1236,11 +1424,20 @@ def secure_host(s):
     note("SSH hardening and UFW/Docker firewall verified by a second SSH connection.")
 
 
-def install_local_command():
-    if INSTALL.exists():
-        require(INSTALL.read_text().startswith('#!/usr/bin/env python3\n"""ServerMaker'),
+def check_launcher_paths():
+    if INSTALL.exists() or INSTALL.is_symlink():
+        require(INSTALL.is_file() and not INSTALL.is_symlink() and INSTALL.read_text().startswith('#!/usr/bin/env python3\n"""ServerMaker'),
                 f"{INSTALL} already belongs to another application.")
+    require(not MENU_COMMAND.exists() and not MENU_COMMAND.is_symlink() or
+            MENU_COMMAND.is_symlink() and MENU_COMMAND.readlink() == INSTALL,
+            f"{MENU_COMMAND} belongs to another application.")
+
+
+def install_local_command():
+    check_launcher_paths()
     atomic_text(INSTALL, Path(__file__).read_text(), 0o755)
+    if not MENU_COMMAND.is_symlink():
+        MENU_COMMAND.symlink_to(INSTALL)
 
 
 def self_test():
@@ -1259,9 +1456,485 @@ def self_test():
     print("Self-test passed (input validation, compose isolation, URI encoding).")
 
 
+def banner(subtitle="Server management"):
+    if sys.stdout.isatty():
+        print("\033[2J\033[H", end="")
+    width = 54
+    print(style("╔" + "═" * width + "╗", "blue"))
+    print(style("║" + "  S E R M A K E".ljust(width) + "║", "blue"))
+    print(style("║" + ("  Server provisioning & management     v" + VERSION).ljust(width) + "║", "blue"))
+    print(style("╚" + "═" * width + "╝", "blue"))
+    print("  " + style(subtitle, "bold") + "\n")
+
+
+def choose(options, prompt="Select an option", default=None):
+    for number, label in options:
+        print(f"  {style(str(number).rjust(2), 'blue')}  {label}")
+    print()
+    allowed = {str(n) for n, _ in options}
+    while True:
+        answer = ask(prompt, default)
+        if answer in allowed:
+            return answer
+        print(style("  Invalid option. Try again.", "yellow"))
+
+
+def install_mode():
+    banner("Choose installation mode")
+    return {"1": "simple", "2": "advanced", "0": None}[choose([
+        ("1", "Simple Install  —  Recommended / automatic defaults"),
+        ("2", "Advanced Install —  Customize ports, proxy and SSH"),
+        ("0", "Exit"),
+    ], default="1")]
+
+
+def register_secrets(s):
+    REDACTIONS.update(str(s[k]) for k in ("panel_password", "npm_password", "client_uuid", "ws_path", "panel_path")
+                     if s.get(k))
+
+
+def create_dns_records(s, domain, token, zone_id):
+    for record in dns_plan(domain, token, zone_id):
+        result = cf(token, f"/zones/{zone_id}/dns_records", "POST", record)
+        if isinstance(result, dict) and result.get("id"):
+            s.setdefault("owned_dns", []).append({"zone": domain["zone"], "zone_id": zone_id,
+                                                 "id": result["id"], "record": record})
+            save_state(s)
+        log(f"DNS created: {record['name']}")
+
+
+def provision(release, public_ip=None):
+    require(not PENDING.exists(), "A security transaction is pending. Wait for confirmation or rollback.")
+    if STATE.exists():
+        s = read_state()
+        configure_runtime(s)
+        register_secrets(s)
+        require(not s.get("cleanup_started"), "Cleanup was interrupted. Finish cleanup from the management menu.")
+        if s["phase"] == "complete":
+            install_local_command()
+            install_alias(s)
+            write_results(s)
+            note("Existing installation updated; applications and credentials preserved.")
+            return True
+        banner("Resume installation")
+        note(f"Resuming phase: {s['phase']}; existing settings and client will be retained.")
+    else:
+        require(not ROOT.exists(), f"{ROOT} exists without managed state; inspect manually.")
+        mode = install_mode()
+        if mode is None:
+            return False
+        banner("Simple installation" if mode == "simple" else "Advanced installation")
+        configure_runtime({})
+        s = new_state(public_ip, mode)
+        configure_runtime(s)
+        register_secrets(s)
+        check_ports()
+    check_launcher_paths()
+    token = getpass.getpass("Cloudflare API token (Zone Read, DNS Edit, Zone Settings Read/Edit): ").strip()
+    REDACTIONS.add(token)
+    zone_id = cloudflare_preflight(s, token)
+    ssl_plan = cloudflare_ssl_plan(s, token, zone_id)
+    if not STATE.exists():
+        print("\n" + style("  Installation plan", "bold"))
+        print(f"  Public IPv4       {s['public_ip']} (detected)")
+        print(f"  Panel             https://{s['panel']}")
+        print(f"  Client            {s['proxy']}  |  VLESS + WS + TLS")
+        print(f"  Cloudflare        {'Proxied client / Full (strict)' if s['proxied'] else 'DNS-only'}")
+        print(f"  Private ports     Panel {PANEL_PORT} / NPM {NPM_PORT} / Inbound {INBOUND_PORT}")
+        print(f"  Fail2ban          {'Enabled' if s['ssh_guard'] else 'Skipped'}")
+        print("  SSH / Firewall    Preserve SSH ports, verify second connection, automatic rollback")
+        print("  Certificates      Let's Encrypt DNS-01 / automatic renewal")
+        require(yes("Start installation?"), "Installation cancelled before creating state.")
+        ROOT.mkdir(mode=0o700)
+        save_state(s)
+    install_local_command()
+    banner("Installing server")
+    with stage(1, 8, "Installing Docker and Compose"):
+        install_docker(release)
+    with stage(2, 8, "Downloading images and starting services"):
+        prepare_stack(s)
+    with stage(3, 8, "Configuring 3x-ui and initial client"):
+        if s["phase"] in ("prepared", "panel-configured"):
+            setup_xui(s)
+    with stage(4, 8, "Configuring Nginx Proxy Manager and certificates"):
+        if s["phase"] in ("inbound-configured", "proxy-configured"):
+            setup_npm(s, token)
+    with stage(5, 8, "Verifying HTTPS and WebSocket"):
+        wait_for("HTTPS and WebSocket origin", lambda: verify_origin(s), seconds=120)
+    with stage(6, 8, "Configuring Cloudflare SSL and DNS"):
+        cloudflare_ssl_apply(s, zone_id, ssl_plan)
+        create_dns_records(s, s, token, zone_id)
+    with stage(7, 8, "Setting up Fail2ban"):
+        optional_ssh_guard(s)
+    with stage(8, 8, "Saving configuration and shell alias"):
+        install_alias(s)
+        write_results(s)
+        s["phase"] = "complete"
+        save_state(s)
+    print(style("  [" + "━" * 24 + "] 100%  Application installation complete", "green"))
+    print("\n" + style("  Host security verification", "bold"))
+    try:
+        # Keep the second-SSH instructions visible; suppress routine package output only.
+        if s.get("mode") == "simple":
+            secure_host(s, approved=True, interactive_keys=False)
+        else:
+            secure_host(s)
+    except Failure as exc:
+        show_failure(exc)
+        note("Application setup is complete. Host security is not newly verified; retry from the menu.")
+    print("\n" + style("  Installation complete", "green"))
+    note(f"Panel: https://{s['panel']}{s['panel_path']}")
+    note("Run sermake to manage this server. Use the credentials menu to view private details.")
+    note("For the current Bash session: source ~/.bashrc")
+    return True
+
+
+def list_domains(s):
+    print(f"  {'Primary':12} {s['panel']}  |  {s['proxy']}")
+    for d in s.get("domains", []):
+        print(f"  {d.get('phase', '?'):12} {d.get('panel') or '-'}  |  {d.get('proxy') or '-'}")
+
+
+def details(s, target):
+    require(s["phase"] == "complete", "Complete installation first.")
+    if target == "xui":
+        print(f"  Panel URL       https://{s['panel']}{s['panel_path']}")
+        print(f"  Username        {s['panel_user']}")
+        print(f"  Password        {s['panel_password']}")
+        print("\n  Initial client URLs (one for each completed client domain):")
+        print("  " + client_uri(s))
+        for d in s.get("domains", []):
+            if d.get("phase") == "complete":
+                if d.get("panel"):
+                    print(f"  Panel alias     https://{d['panel']}{s['panel_path']}")
+                if d.get("proxy"):
+                    print("  " + client_uri(s, d["proxy"]))
+    else:
+        print("  NPM admin       http://127.0.0.1:8181/")
+        print(f"  Email           {s['email']}")
+        print(f"  Password        {s['npm_password']}")
+        user = os.environ.get("SUDO_USER") or "root"
+        conn = os.environ.get("SSH_CONNECTION", "").split()
+        port = conn[3] if len(conn) == 4 and conn[3].isdigit() else "22"
+        print(f"  From your computer: ssh -N -L 8181:127.0.0.1:{NPM_PORT} -p {port} {user}@{s['public_ip']}")
+    print("\n  Private credentials. Do not share screenshots or terminal logs.")
+
+
+def host_status(s):
+    mem = Path("/proc/meminfo").read_text()
+    m = {a: int(b) for a, b in re.findall(r"^(MemTotal|MemAvailable):\s+(\d+)", mem, re.M)}
+    disk = shutil.disk_usage("/")
+    print(f"  CPU cores     {os.cpu_count()}")
+    print(f"  RAM           {(m.get('MemTotal', 0)-m.get('MemAvailable', 0))/1024**2:.1f} / {m.get('MemTotal', 0)/1024**2:.1f} GiB")
+    print(f"  Disk          {disk.used/1024**3:.1f} / {disk.total/1024**3:.1f} GiB")
+    print(f"  Public IPv4   {s['public_ip']}")
+    print(f"  Phase         {s['phase']}")
+    print(f"  Host security {'PENDING' if PENDING.exists() else 'Confirmed' if CONFIRMED.exists() else 'Not verified'}")
+    if COMPOSE.exists() and shutil.which("docker"):
+        print(compose("ps", capture=True))
+    if s["phase"] == "complete":
+        wait_for("origin HTTPS/WebSocket", lambda: verify_origin(s), seconds=45)
+        print(style("  HTTPS and WebSocket origin: OK", "green"))
+        note("External DNS reachability and real client traffic require an off-server test.")
+
+
+def xui_menu(s):
+    require(s["phase"] == "complete", "Complete installation first.")
+    while True:
+        banner("3x-ui management")
+        choice = choose([("1", "Show panel and client credentials"),
+                         ("2", "Native 3x-ui settings (read-only)"),
+                         ("3", "Start panel"), ("4", "Stop panel"), ("5", "Restart panel"),
+                         ("6", "View panel logs (last 100 lines)"),
+                         ("7", "Open native x-ui terminal menu, if supported by the image"),
+                         ("0", "Back")])
+        if choice == "0":
+            return
+        if choice == "1":
+            details(s, "xui")
+        elif choice == "2":
+            # Native binary output may contain private credentials; display only, never log it.
+            print(compose("exec", "-T", "xui", "/app/x-ui", "setting", "-show", capture=True))
+        elif choice in {"3", "4", "5"}:
+            require(not PENDING.exists(), "Wait for SSH security confirmation or rollback.")
+            action = {"3": "start", "4": "stop", "5": "restart"}[choice]
+            if action == "stop" and not yes("Stop 3x-ui and disconnect clients?"):
+                continue
+            with stage(1, 1, action.capitalize() + " 3x-ui"):
+                compose(action, "xui")
+            note("Done.")
+        elif choice == "6":
+            print(compose("logs", "--tail", "100", "xui", capture=True))
+        elif choice == "7":
+            require(not PENDING.exists(), "Wait for SSH security confirmation or rollback.")
+            path = compose("exec", "-T", "xui", "sh", "-c", "command -v x-ui || true", capture=True).strip()
+            if path in ("/usr/bin/x-ui", "/usr/local/bin/x-ui", "/usr/local/sbin/x-ui"):
+                note("The native menu may change settings managed by SERMAKE. Changing credentials, ports or paths can break automation.")
+                if yes("Open the native menu?"):
+                    subprocess.run(["docker", "compose", "-p", "servermaker", "-f", str(COMPOSE),
+                                    "exec", "xui", path], check=False)
+            else:
+                note("This container image does not provide the native system-service shell menu. Use the Docker-aware options above.")
+        input("\n  Press Enter to continue...")
+
+
+def repair(s):
+    require(s["phase"] == "complete" and not PENDING.exists(), "Complete installation and security verification first.")
+    verify_managed_compose(s)
+    if not yes("Recreate only managed containers using current pinned images and existing databases? Brief downtime"):
+        return
+    with stage(1, 3, "Pulling pinned images"):
+        compose("pull")
+    with stage(2, 3, "Recreating managed containers"):
+        compose("up", "-d", "--force-recreate")
+    with stage(3, 3, "Checking origin"):
+        wait_for("origin", lambda: verify_origin(s), seconds=120)
+    note("Repair finished. Existing client UUIDs, certificates and configuration retained.")
+
+
+def verify_managed_compose(s):
+    require(COMPOSE.is_file() and not COMPOSE.is_symlink() and
+            COMPOSE.read_text() == json.dumps(compose_spec(s), indent=2) + "\n",
+            "Compose file differs from the managed template; refusing destructive action.")
+
+
+def remove_owned_dns(s):
+    records = s.get("owned_dns", [])
+    if not records:
+        note("No recorded DNS ownership; existing Cloudflare records will be preserved.")
+        return
+    print("  Only DNS records created by SERMAKE and still matching their saved IDs/values can be deleted.")
+    if ask("Type DELETE DNS to remove these records, or Enter to keep all DNS") != "DELETE DNS":
+        return
+    groups = {}
+    for entry in records:
+        groups.setdefault(entry["zone"], []).append(entry)
+    for zone, entries in groups.items():
+        token = getpass.getpass(f"Cloudflare DNS Edit token for {zone}: ").strip()
+        REDACTIONS.add(token)
+        for entry in entries:
+            path = f"/zones/{entry['zone_id']}/dns_records/{entry['id']}"
+            try:
+                current = cf(token, path)
+            except Failure as exc:
+                note(f"Could not verify DNS record {entry['record']['name']}; left unchanged ({exc}).")
+                continue
+            if all(current.get(k) == v for k, v in entry["record"].items()):
+                cf(token, path, "DELETE")
+                note(f"Removed managed DNS record {entry['record']['name']}")
+            else:
+                note(f"DNS record {entry['record']['name']} was modified; left unchanged.")
+
+
+def safe_cleanup_root():
+    require(ROOT.is_dir() and not ROOT.is_symlink() and ROOT.stat().st_uid == 0,
+            "Managed directory is missing or unsafe.")
+    allowed = {"state.json", "compose.json", "credentials.txt", "client.txt", "npm", "xui", "security", "backups"}
+    require(not ({item.name for item in ROOT.iterdir()} - allowed),
+            "Unknown files exist in the managed directory; move them before cleanup.")
+    # Never traverse bind mounts or separately mounted disks during a recursive deletion.
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        mount = line.split()[4]
+        mount = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), mount)
+        require(not (mount == str(ROOT) or mount.startswith(str(ROOT) + "/")),
+                "A filesystem is mounted inside the managed directory; unmount it before cleanup.")
+
+
+def cleanup(s, reset=False):
+    require(not PENDING.exists(), "Security confirmation or rollback must finish before cleanup.")
+    safe_cleanup_root()
+    if COMPOSE.exists():
+        verify_managed_compose(s)
+    else:
+        require(not shutil.which("docker") or not run("docker", "ps", "-a", "--filter",
+                "label=com.docker.compose.project=servermaker", "--format", "{{.ID}}", capture=True).strip(),
+                "Managed containers exist but Compose configuration is missing.")
+    print(style("  DESTRUCTIVE ACTION", "red"))
+    print("  Deletes only the managed 3x-ui/NPM containers, clients, databases and certificates.")
+    print("  Preserves OS, SSH access, UFW, shared packages/images, other projects and backup archives.")
+    print("  Cloudflare SSL settings are never reverted globally.")
+    if reset:
+        print("  DNS is preserved for reuse. After cleanup, run the fresh installation wizard.")
+    phrase = "RESET SERVERMAKER" if reset else "UNINSTALL"
+    if ask(f"Type {phrase} to continue") != phrase:
+        note("Cancelled. Nothing deleted.")
+        return False
+    if not reset:
+        remove_owned_dns(s)
+    s["cleanup_started"] = True
+    save_state(s)
+    with stage(1, 3, "Removing managed containers"):
+        if COMPOSE.exists():
+            compose("down")
+    with stage(2, 3, "Removing managed Docker ingress configuration"):
+        if DOCKER_FIREWALL_UNIT.exists():
+            require(CONFIRMED.exists() and DOCKER_FIREWALL_UNIT.is_file() and not DOCKER_FIREWALL_UNIT.is_symlink()
+                    and "ExecStart=/usr/local/sbin/servermaker --docker-firewall" in DOCKER_FIREWALL_UNIT.read_text(),
+                    "Unknown firewall unit; inspect before continuing.")
+            run("systemctl", "disable", "--now", "servermaker-docker-firewall.service")
+            DOCKER_FIREWALL_UNIT.unlink()
+            run("systemctl", "daemon-reload")
+        if CONFIRMED.exists():
+            if ok("iptables", "-w", "10", "-S", DOCKER_CHAIN):
+                rules = [line for line in ipt("-S", DOCKER_CHAIN, capture=True).splitlines() if line.startswith("-A ")]
+                expected = [["-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "RETURN"],
+                            ["-p", "tcp", "-m", "multiport", "--dports", "80,443", "-j", "RETURN"],
+                            ["-j", "DROP"]]
+                require(len(rules) == len(expected) and all(ok("iptables", "-w", "10", "-C", DOCKER_CHAIN, *r) for r in expected),
+                        "Managed firewall chain has changed; refusing to remove it.")
+            docker_firewall_remove()
+        # The SSH drop-in, UFW and Fail2ban are intentionally retained. Restoring an old
+        # whole-host firewall snapshot could overwrite newer rules or lock out the operator.
+    with stage(3, 3, "Archiving backups and deleting managed data"):
+        private_directory(ARCHIVE_DIR)
+        archived = ARCHIVE_DIR / ("cleanup-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3))
+        archived.mkdir(mode=0o700)
+        for name in ("backups", "security"):
+            if (ROOT / name).exists():
+                require(not (ROOT / name).is_symlink(), f"Unsafe managed archive: {name}")
+                shutil.move(str(ROOT / name), str(archived / name))
+        atomic_text(archived / "dns-records.json", json.dumps(s.get("owned_dns", []), indent=2))
+        remove_alias(s)
+        shutil.rmtree(ROOT)
+        if not reset:
+            if MENU_COMMAND.is_symlink() and MENU_COMMAND.readlink() == INSTALL:
+                MENU_COMMAND.unlink()
+            if INSTALL.is_file() and not INSTALL.is_symlink() and INSTALL.read_text().startswith('#!/usr/bin/env python3\n"""ServerMaker'):
+                INSTALL.unlink()
+    note(f"Cleanup complete. Saved backups/security records: {archived}")
+    note("SSH hardening, UFW, Fail2ban and shared Docker dependencies were preserved deliberately.")
+    return True
+
+
+def factory_reset():
+    print(style("  FACTORY OS RESET", "red"))
+    print("  A real factory reset means reinstalling Ubuntu from your VPS provider's control panel.")
+    print("  It cannot safely be performed from the running operating system.")
+    print("  1. Export your backups and SSH public key to a different machine.")
+    print("  2. Open your provider's VPS console and select Reinstall / Rebuild OS.")
+    print("  3. Choose Ubuntu LTS and verify the new SSH access before installing SERMAKE.")
+    print("  No files or disks have been changed by this option.")
+
+
+def update_program():
+    require(not PENDING.exists(), "Wait for security confirmation or rollback before updating.")
+    if not yes("Download and execute the latest SERMAKE code from the public GitHub main branch?"):
+        return False
+    with tempfile.TemporaryDirectory(prefix="sermake-update-") as directory:
+        folder = Path(directory)
+        candidate = folder / "servermaker.py"
+        digest = folder / "servermaker.sha256"
+        with stage(1, 3, "Downloading update"):
+            for name, target in (("servermaker.py", candidate), ("servermaker.sha256", digest)):
+                run("curl", "--fail", "--silent", "--show-error", "--proto", "=https", "--max-time", "120",
+                    REPO_RAW + name, "-o", target)
+        with stage(2, 3, "Verifying checksum and self-test"):
+            parts = digest.read_text().split()
+            require(bool(parts), "Missing release checksum.")
+            wanted = parts[0]
+            require(re.fullmatch(r"[a-f0-9]{64}", wanted) and hashlib.sha256(candidate.read_bytes()).hexdigest() == wanted,
+                    "Downloaded checksum does not match; retry after release publication.")
+            compile(candidate.read_text(), str(candidate), "exec")
+            run(sys.executable, candidate, "--self-test")
+        with stage(3, 3, "Installing updated launcher"):
+            require(INSTALL.is_file() and not INSTALL.is_symlink() and
+                    INSTALL.read_text().startswith('#!/usr/bin/env python3\n"""ServerMaker'),
+                    "Installed launcher is missing or unsafe.")
+            private_directory(ARCHIVE_DIR)
+            atomic_text(ARCHIVE_DIR / "previous-servermaker.py", INSTALL.read_text(), 0o700)
+            atomic_text(INSTALL, candidate.read_text(), 0o755)
+    note("Update installed. Run sermake again; your containers and data were not modified.")
+    return True
+
+
+def menu(release, public_ip=None):
+    while True:
+        s = read_state() if STATE.exists() else None
+        if s:
+            configure_runtime(s)
+            register_secrets(s)
+        banner(f"{socket.gethostname()}  |  " + ("Installed" if s and s["phase"] == "complete" else "Setup required"))
+        if s:
+            print(f"  IPv4: {s['public_ip']}     Phase: {s['phase']}     Security: " +
+                  ("Pending" if PENDING.exists() else "Verified" if CONFIRMED.exists() else "Not verified"))
+            print()
+        if not s:
+            options = [("1", "Install server"), ("9", "Update SERMAKE"), ("13", "Factory OS reset guide"), ("0", "Exit")]
+        elif s.get("cleanup_started"):
+            options = [("11", "Resume clean uninstall"), ("12", "Resume managed reset"), ("0", "Exit")]
+        elif s["phase"] != "complete":
+            options = [("1", "Resume installation"), ("8", "View server status"),
+                       ("9", "Update SERMAKE"), ("11", "Clean uninstall"), ("12", "Reset managed setup"),
+                       ("13", "Factory OS reset guide"), ("0", "Exit")]
+        else:
+            options = [("1", "Server status & health"), ("2", "View 3x-ui details"), ("3", "View NPM details"),
+                       ("4", "3x-ui terminal management"), ("5", "Manage domains"),
+                       ("6", "SSH & firewall security"), ("7", "Create / list backups"),
+                       ("8", "Reinstall / repair services"), ("9", "Update SERMAKE"),
+                       ("10", "View latest diagnostic log"), ("11", "Clean uninstall"),
+                       ("12", "Reset managed setup"), ("13", "Factory OS reset guide"), ("0", "Exit")]
+        choice = choose(options)
+        if choice == "0":
+            return
+        try:
+            if choice == "13":
+                factory_reset()
+            elif choice == "9":
+                if update_program():
+                    return
+            elif choice in {"11", "12"}:
+                if cleanup(s, reset=choice == "12"):
+                    if choice == "11":
+                        return
+                    configure_runtime({})
+                    provision(release, public_ip)
+            elif not s or s["phase"] != "complete":
+                if choice == "1":
+                    provision(release, public_ip)
+                elif choice == "8":
+                    host_status(s)
+            elif choice == "1":
+                host_status(s)
+            elif choice == "2":
+                details(s, "xui")
+            elif choice == "3":
+                details(s, "npm")
+            elif choice == "4":
+                xui_menu(s)
+            elif choice == "5":
+                list_domains(s)
+                if choose([("1", "Add panel and/or client domain"), ("0", "Back")]) == "1":
+                    require(not PENDING.exists(), "Wait for SSH security confirmation or rollback.")
+                    add_domain(s)
+            elif choice == "6":
+                secure_host(s)
+            elif choice == "7":
+                for path in sorted((ROOT / "backups").glob("*.tar.gz")):
+                    print(f"  {path.name}  ({path.stat().st_size/1024**2:.1f} MiB)")
+                if choose([("1", "Create backup (brief downtime)"), ("0", "Back")]) == "1":
+                    require(not PENDING.exists(), "Wait for security confirmation or rollback.")
+                    with stage(1, 1, "Creating a consistent backup"):
+                        backup(s)
+                    note(f"Saved in {ROOT / 'backups'}")
+            elif choice == "8":
+                repair(s)
+            elif choice == "10":
+                logs = sorted(LOG_DIR.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True)
+                if logs:
+                    recent = next((f for f in logs if f != LOG_FILE), logs[0])
+                    print(f"  {recent}")
+                    print("\n".join(recent.read_text(errors="replace").splitlines()[-80:]))
+                else:
+                    note("No diagnostic logs found.")
+        except (Failure, OSError, ValueError, KeyboardInterrupt) as exc:
+            show_failure(exc)
+        input("\n  Press Enter to return to the menu...")
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="SERMAKE — Ubuntu server provisioning and management")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--install", action="store_true", help="install, resume or migrate an existing setup")
     modes.add_argument("--check", action="store_true", help="read-only host preflight")
     modes.add_argument("--status", action="store_true", help="show stack status and verify origin")
     modes.add_argument("--backup", action="store_true", help="consistent backup (brief downtime)")
@@ -1277,6 +1950,10 @@ def main():
     if args.self_test:
         self_test()
         return
+    if os.geteuid() != 0 and not (args.check or args.confirm_security or args.rollback_security or args.docker_firewall):
+        # Preserve the SSH connection metadata, not arbitrary caller environment variables.
+        os.execvp("sudo", ["sudo", "env", "SSH_CONNECTION=" + os.environ.get("SSH_CONNECTION", ""),
+                          sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
     require(os.geteuid() == 0, "Run with sudo or as root.")
     if args.confirm_security:
         confirm_security(args.confirm_security)
@@ -1299,91 +1976,53 @@ def main():
             check_ports()
             note("Host preflight passed. No changes were made.")
         return
-
-    # Lock for the whole run, including backup. Never allow concurrent installers.
+    start_log()
     with open("/run/lock/servermaker.lock", "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise Failure("Another ServerMaker process is running.") from None
-        if STATE.exists():
+            raise Failure("Another SERMAKE process is running.") from None
+        direct = args.status or args.backup or args.list_domains or args.add_domain or args.security
+        if direct:
             s = read_state()
-            if args.backup:
-                require(not PENDING.exists(), "Wait for security confirmation or rollback before backing up.")
-                backup(s)
-                return
-            if args.list_domains:
-                note(f'Primary panel: {s["panel"]}; primary client: {s["proxy"]}')
-                for d in s.get("domains", []):
-                    note(f'{d.get("phase")}: panel={d.get("panel") or "-"}; client={d.get("proxy") or "-"}')
-                return
-            if args.add_domain or args.security or args.status or s["phase"] == "complete":
-                require(s["phase"] == "complete", "Provisioning incomplete. Rerun without options.")
-                if args.status:
-                    status(s)
-                    return
-                require(not PENDING.exists(), "A security transaction is pending; verify or let it roll back before further changes.")
-                install_local_command()
-                if args.add_domain:
+            configure_runtime(s)
+            register_secrets(s)
+            require(s["phase"] == "complete" and not s.get("cleanup_started"),
+                    "Provisioning or cleanup incomplete. Run sermake to resume.")
+            if args.status:
+                host_status(s)
+            elif args.list_domains:
+                list_domains(s)
+            else:
+                require(not PENDING.exists(), "Wait for security confirmation or rollback.")
+                if args.backup:
+                    backup(s)
+                elif args.add_domain:
+                    install_local_command()
                     add_domain(s)
-                elif args.security:
-                    secure_host(s)
                 else:
-                    status(s)
-                    if not CONFIRMED.exists():
-                        secure_host(s)
+                    install_local_command()
+                    secure_host(s)
+            return
+        # Bootstrap, or the legacy downloaded Python script, starts/resumes the wizard.
+        # Installed CLI opens the persistent menu instead.
+        if args.install or Path(__file__).resolve() != INSTALL.resolve():
+            if STATE.exists() and read_state().get("cleanup_started"):
+                install_local_command()
+                note("Cleanup is incomplete. Use the management menu to resume.")
+            elif not provision(release, args.public_ip):
                 return
-            note(f"Resuming existing setup at phase: {s['phase']}.")
+        if sys.stdin.isatty():
+            menu(release, args.public_ip)
         else:
-            require(not any((args.backup, args.status, args.add_domain, args.list_domains, args.security)), "No managed stack yet.")
-            require(not ROOT.exists(), f"{ROOT} exists without managed state; inspect manually.")
-            check_ports()
-            s = new_state(args.public_ip)
-
-        if INSTALL.exists():
-            require(INSTALL.read_text().startswith("#!/usr/bin/env python3\n\"\"\"ServerMaker"),
-                    f"{INSTALL} already belongs to another application.")
-        # Token is never put into CLI/history/compose/state; NPM retains it for DNS-01 renewal.
-        token = getpass.getpass("Cloudflare token (Zone Read + DNS Edit, this zone only): ")
-        zone_id = cloudflare_preflight(s, token)
-        ssl_plan = cloudflare_ssl_plan(s, token, zone_id)
-        if not STATE.exists():
-            note(f"Plan: {s['panel']}, {s['proxy']} -> {s['public_ip']}; public ports 80/443.")
-            require(yes("Install Docker/Compose if needed, provision these services and create DNS records?"),
-                    "Cancelled; no stack or DNS changes made.")
-            ROOT.mkdir(mode=0o700)
-            save_state(s)
-        install_docker(release)
-        prepare_stack(s)
-        if s["phase"] in ("prepared", "panel-configured"):
-            setup_xui(s)
-        if s["phase"] in ("inbound-configured", "proxy-configured"):
-            setup_npm(s, token)
-        wait_for("HTTPS and WebSocket origin", lambda: verify_origin(s), seconds=120)
-        cloudflare_ssl_apply(s, zone_id, ssl_plan)
-        # Re-read before creating DNS records. Only create records not already present.
-        for record in dns_plan(s, token, zone_id):
-            cf(token, f"/zones/{zone_id}/dns_records", "POST", record)
-            note(f"Created Cloudflare DNS A record: {record['name']}")
-        optional_ssh_guard(s)
-        install_alias()
-        # A local installed command is useful for future status and backups.
-        install_local_command()
-        write_results(s)
-        s["phase"] = "complete"
-        save_state(s)
-        status(s)
-        note("Provisioning finished. Open credentials.txt as root; alias c works in new Bash shells.")
-        note("For the existing shell, run: alias c='clear'.")
-        secure_host(s)
+            require(args.install or STATE.exists(), "Use a terminal to open the interactive menu.")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (Failure, KeyboardInterrupt, EOFError, ValueError, OSError) as exc:
-        # Avoid dumping JSON bodies, traceback locals, or any secret.
-        print(f"[servermaker] STOP: {exc if isinstance(exc, Failure) else type(exc).__name__}", file=sys.stderr)
+    except (Failure, KeyboardInterrupt, EOFError, ValueError, OSError, SyntaxError) as exc:
+        show_failure(exc)
         if STATE.exists():
-            print("[servermaker] Managed state retained; rerun the same installer to resume.", file=sys.stderr)
+            print("  Managed state retained. Run sermake to resume or inspect status.", file=sys.stderr)
         sys.exit(1)

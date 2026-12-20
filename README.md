@@ -1,6 +1,6 @@
-# ServerMaker
+# SERMAKE — ServerMaker
 
-A reusable, interactive one-command installer for a **fresh Ubuntu VPS**. It provisions Docker Engine/Compose, 3x-ui, Nginx Proxy Manager (NPM), a VLESS/WebSocket inbound and initial client, HTTPS, Cloudflare DNS records, additional domains after installation, timed-rollback SSH/UFW/Docker hardening, and a Bash clear-screen alias.
+A reusable, interactive one-command terminal manager and installer for a **fresh Ubuntu VPS**. It provisions Docker Engine/Compose, 3x-ui, Nginx Proxy Manager (NPM), a VLESS/WebSocket inbound and initial client, HTTPS, Cloudflare DNS records, additional domains after installation, timed-rollback SSH/UFW/Docker hardening, and a Bash clear-screen alias.
 
 ## Quick start
 
@@ -9,30 +9,38 @@ Requirements:
 - Ubuntu 22.04, 24.04 or 26.04 LTS, amd64/arm64; root or sudo; at least 1 GiB RAM (2 GiB+ recommended), and at least 3 GiB free disk.
 - An active Cloudflare zone with nameservers delegated to Cloudflare.
 - A Cloudflare API token scoped **only to that zone** with Zone:Zone:Read and Zone:DNS:Edit. It is necessary for DNS records and certificate renewal. For orange-cloud hostnames, the installer also requires Zone:Zone Settings:Read and Zone:Zone Settings:Edit to inspect/change SSL mode (Edit is required only when a change is needed). Prefer a separate settings-scoped token: if the DNS token cannot read SSL settings, the installer prompts for a settings token that is used only in memory and never provided to NPM. Do not send tokens in chat or commit them to GitHub.
-- As this repository is private, obtain a GitHub **fine-grained Personal Access Token** with repository access restricted to `servermaker`, Contents: Read-only. GitHub token is used only to download the installer.
+- This repository is public; no GitHub token is needed. The Cloudflare API token is still required and is never echoed.
 - A public IPv4 is detected automatically from the VPS (multiple IPv4-only HTTPS probes, with a default-route fallback). No manual IP prompt. Provider firewall/security group must allow TCP 80/443 and your existing SSH port. Ensure those ports and local 81/2053 are free. Outbound HTTPS and DNS must work. On unusual NAT/multiple-IP hosts, use the explicit `--public-ip 1.2.3.4` override only after verifying the inbound address.
 - Accept Let's Encrypt's applicable Subscriber Agreement before requesting certificates. No public ACME HTTP challenge is needed because DNS-01 is used.
 
-Run this **single command** on the VPS. It prompts for the GitHub token without echoing it, downloads a temporary installer over HTTPS, and runs it. It then asks for the server configuration and Cloudflare token. Review repository changes before executing the moving `main` branch as root; replace `main` with a tested commit SHA if you want a pinned release.
+Run this **single command** in an interactive SSH terminal:
 
 ```bash
-bash -c 'set -euo pipefail; umask 077; if ! command -v curl >/dev/null || ! command -v python3 >/dev/null; then if (( EUID == 0 )); then apt-get update && apt-get install -y curl python3 ca-certificates; else sudo apt-get update && sudo apt-get install -y curl python3 ca-certificates; fi; fi; read -rsp "GitHub read-only token: " token; echo; [[ "$token" =~ ^[A-Za-z0-9_]+$ ]] || { echo "Invalid token format"; exit 1; }; tmp=$(mktemp); trap "rm -f -- \"$tmp\"" EXIT; printf "header = \"Authorization: Bearer %s\"\n" "$token" | curl --config - --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 120 --header "Accept: application/vnd.github.raw+json" --header "X-GitHub-Api-Version: 2022-11-28" "https://api.github.com/repos/bacherostam/servermaker/contents/servermaker.py?ref=main" -o "$tmp"; unset token; if (( EUID == 0 )); then python3 "$tmp" "$@"; else sudo python3 "$tmp" "$@"; fi' servermaker
+bash <(curl -fsSL https://raw.githubusercontent.com/bacherostam/servermaker/main/install.sh)
 ```
 
-Append `--check` after the final `servermaker` if you want to inspect a fresh host without creating a stack or DNS records. The launcher can install curl/Python if they are missing; `--check` itself is read-only. You may instead clone and inspect the repository, then run `sudo python3 servermaker.py`.
+The public launcher downloads the Python program over HTTPS, verifies its repository checksum, checks Python syntax, and runs it with root privileges (sudo when necessary). Review the repository before executing the moving `main` branch as root. The checksum detects partial/mixed releases, not compromise of the repository itself. To pin an audited release, clone that commit and run `sudo python3 servermaker.py --install`.
 
-### Interactive inputs
+Add `--check` after the closing parenthesis for the read-only Python preflight (the launcher may install missing Python/curl prerequisites). On an already provisioned VPS, the same command installs the new SERMAKE manager and adds the alias without recreating the stack or changing client credentials. An incomplete installation resumes using its saved phase and settings.
 
-| Prompt | Example / behavior |
-|---|---|
-| Cloudflare zone | `example.com` |
-| Panel host | `panel.example.com` |
-| Client host | `node.example.com` |
-| Public IPv4 | Automatically discovered; not prompted |
-| Administrator email | NPM account and Let's Encrypt contact |
-| Cloudflare orange cloud | Optional for client only; DNS-only by default |
-| SSH Fail2ban | Recommended default; preserves any existing Fail2ban setup |
-| Cloudflare token | Hidden input |
+### Installation modes
+
+| Input | Simple (recommended) | Advanced |
+|---|---|---|
+| Cloudflare zone | Required | Required |
+| Panel and client hostnames | Defaults: panel/node under zone; editable | Editable |
+| Public IPv4 | Automatically discovered | Automatic; explicit `--public-ip` override available |
+| Administrator / ACME email | Required | Required |
+| Cloudflare API token | Hidden | Hidden |
+| Client orange cloud | Enabled | Select proxy or DNS-only |
+| Fail2ban | Enabled if not already present | Configurable |
+| SSH authentication | Retains existing auth to avoid lockout | Optional key-only login with verification |
+| Local ports | 2053 / 81 / 10000 | Custom panel, NPM admin and WS inbound ports |
+| Starter transport | VLESS + WebSocket + TLS | VLESS + WebSocket + TLS |
+
+Simple mode makes the routine decisions automatically. It still asks for one overall installation confirmation, a separate confirmation if changing zone-wide SSL mode, and a real second SSH session to confirm the firewall/SSH changes. The latter is mandatory for preventing accidental lockout. Additional protocols can be managed inside 3x-ui, but SERMAKE's managed reverse proxy and client URI automation use VLESS/WS/TLS.
+
+Routine install output is hidden behind stage-based progress bars, with a heartbeat during long operations. Failure diagnostics include a redacted tail and a root-only log path under `/var/log/sermake/`. Private API responses and sensitive arguments are not printed as logs.
 
 When orange-cloud is enabled for a client hostname, the installer reads the actual zone SSL mode through the Cloudflare API. If already Full (strict), no change is made. Otherwise it asks for approval to change the **entire zone**, verifies local origin HTTPS/WebSocket with certificate validation, then sets Full (strict) (switching Automatic SSL to custom first if needed). The new value is read back before DNS is created. This may affect other proxied services in the same zone; approve only when their origins have valid certificates. For DNS-only hostnames, the SSL mode is not queried or changed. The panel remains DNS-only. Existing A/AAAA/CNAME conflicts cause an explicit stop; matching records are reused, not overwritten.
 
@@ -57,9 +65,28 @@ NPM admin   -> 127.0.0.1:81   (SSH tunnel)
 - Published Docker ports may bypass UFW. A dedicated `DOCKER-USER` ingress chain permits established connections and TCP 80/443 only to the ServerMaker IPv4 bridge; it does not rewrite other networks or Docker-managed chains. A systemd unit re-applies the managed rule after Docker restarts. An unsupported firewall backend stops the security stage before mutation.
 - No SSH port changes, automatic account deletion, arbitrary Docker removal, unapproved global Cloudflare policy changes or public exposure of NPM management are performed.
 - The bundled 3x-ui IP-limit Fail2ban feature is disabled rather than granting the container NET_ADMIN/NET_RAW; the starter client has no IP limit, quota or expiry. Configure future limits intentionally.
-- The `c` alias is installed in system Bash configuration without replacing another existing alias. It works in a new interactive Bash session; in the current terminal run `alias c='clear'` once.
+- The `c` alias is written once into the root and initiating sudo user’s `~/.bashrc` in a marked block. It takes precedence over earlier definitions of `c` in that file. In the current Bash session, run `source ~/.bashrc` once; a subprocess cannot directly modify its parent shell.
 
 ## After installation
+
+The permanent command is:
+
+```bash
+sermake
+```
+
+The management menu provides server health/resource status, private 3x-ui and NPM credentials, the Docker-aware 3x-ui management submenu (including the upstream native `x-ui` menu when available), additional domains, SSH/firewall hardening, backups, reinstall/repair, SERMAKE self-update, recent diagnostics, clean uninstall, managed reset, and factory OS reset guidance.
+
+The legacy `servermaker` command and existing direct flags remain available.
+
+### Repair, update and cleanup
+
+- **Reinstall / repair:** pulls the pinned images and recreates only the managed containers, retaining configuration, databases, clients, passwords and certificates. Brief interruption is expected.
+- **Update SERMAKE:** downloads the public repository program, checks its checksum and self-test, and atomically replaces the installed launcher. A previous launcher is kept under `/var/backups/sermake/`. This is not a blind update of Docker image versions.
+- **Clean uninstall:** requires typing `UNINSTALL`. Stops and removes only the verified managed Compose stack and its private data; removes its dedicated Docker ingress unit/rules and marked Bash alias; removes the launcher. New DNS records are tracked by ID and can optionally be deleted, only if still identical to what SERMAKE created. Older/adopted DNS records remain untouched. Existing backup archives and security snapshots are moved into root-only `/var/backups/sermake/`.
+- **Reset managed setup:** requires typing `RESET SERVERMAKER`. Performs the application cleanup, preserves the launcher and DNS for reuse, and offers the installation wizard again.
+- **Factory OS reset:** explains how to reinstall Ubuntu through the VPS provider. It does not wipe the running filesystem or call a provider API. A true OS reset must be performed out of band.
+- **Safety boundary:** Clean uninstall and managed reset intentionally retain SSH access, SSH hardening, UFW policy/rules, Fail2ban, Docker packages and shared images, and unrelated projects or files. Automatically reverting a whole-host firewall or deleting packages on a live VPS can lock out the operator or damage other applications. Zone-wide Cloudflare SSL mode is not automatically reverted. A pending SSH transaction blocks destructive operations.
 
 Read the root-only credentials file (do not paste it into public logs):
 
@@ -125,7 +152,7 @@ sudo docker compose -p servermaker -f /opt/servermaker/compose.json ps
 
 - No unknown host/service is automatically replaced. On a clean host, conflicts (occupied ports or a managed directory without valid state) stop execution before deployment.
 - State is persisted under `/opt/servermaker/state.json` (root-only). If provisioning stops, correct the displayed error and run the same installer again. It resumes and reuses matching inbound, host rule, certificate, proxy hosts and DNS records. You will be asked for the Cloudflare token again.
-- Rerunning after successful installation validates the current managed stack rather than changing credentials or duplicating resources. It is not a general declarative reconciler or upgrade/uninstaller.
+- Rerunning after successful installation refreshes the manager and Bash alias without changing credentials or duplicating resources. Use the management menu for verification, repair, self-update or managed cleanup.
 - Partial installation may leave local containers, packages, configuration, an issued certificate or DNS records behind. This is intentional: no destructive blanket rollback. If you choose to abandon an interrupted installation, inspect state and DNS first; stop managed services using the Compose command below. Do not delete the directory until you have a verified copy and understand the consequences.
 - If the system Docker installation stopped partway through package installation, fix apt/dpkg or Docker/Compose first, then resume.
 - For certificate issuance errors, inspect NPM logs and review Cloudflare token permissions, active zone delegation, and outbound HTTPS. The token must remain valid for automatic renewal. Rotate it in NPM if needed; the issuer retains the scoped token in its certificate configuration.
@@ -152,7 +179,7 @@ python3 -m unittest -v test_servermaker.py
 python3 -m py_compile servermaker.py test_servermaker.py
 ```
 
-Offline tests mock Cloudflare/NPM/3x-ui API results and verify host/inbound reuse, additional domain behavior, conflicting DNS, automatic IP discovery, Cloudflare SSL mode read/write/rollback behavior, permissions, container port isolation, security timer ordering, and rejection of confirmation from the original SSH session. A real Ubuntu VPS with Docker and a Cloudflare zone is required for a live integration test. Do not consider mocked tests a live deployment certification.
+Offline tests cover the simple/advanced wizard, launcher, Bash alias, progress/log redaction, menu routing, migration, cleanup safeguards, DNS ownership, and mock Cloudflare/NPM/3x-ui API results to verify host/inbound reuse, additional domain behavior, conflicting DNS, automatic IP discovery, Cloudflare SSL mode read/write/rollback behavior, permissions, container port isolation, security timer ordering, and rejection of confirmation from the original SSH session. A real Ubuntu VPS with Docker and a Cloudflare zone is required for a live integration test. Do not consider mocked tests a live deployment certification.
 
 ## Upstream references
 
