@@ -164,7 +164,7 @@ class OfflineTests(unittest.TestCase):
         s = state()
         s.update(phase="complete", domains=[])
         existing = [{"id":1, "port":sm.INBOUND_PORT, "remark":"servermaker-ws", "enable":True,
-                     "protocol":"vless", "streamSettings":json.dumps({"wsSettings":{"path":s["ws_path"]}}),
+                     "protocol":"vless", "streamSettings":json.dumps({"network":"ws","wsSettings":{"path":s["ws_path"]}}),
                      "settings":json.dumps({"clients":[{"id":s["client_uuid"],"enable":True}]})}]
         def call(path, *args):
             if path == "/panel/api/inbounds/list":
@@ -318,6 +318,46 @@ class OfflineTests(unittest.TestCase):
             plan = sm.cloudflare_ssl_plan(s, "dns", "zone")
             self.assertEqual(plan["token"], "settings")
             sm.cloudflare_ssl_apply(s, "zone", plan)
+
+    def test_xui_live_native_json_inbound_resume(self):
+        # Real v3.12.0 GET /inbounds/list returns decoded objects, despite
+        # accepting strings on POST. An interrupted install must reuse the row.
+        s = state()
+        s["phase"] = "panel-configured"
+        b = {"id": 14, "port": sm.INBOUND_PORT, "remark": "servermaker-ws",
+             "protocol": "vless", "enable": True,
+             "settings": {"decryption": "none", "clients": [
+                 {"id": s["client_uuid"], "enable": True}]},
+             "streamSettings": {"network": "ws", "security": "none",
+                                "wsSettings": {"path": s["ws_path"]}}}
+        calls = []
+        def call(path, method="GET", data=None, csrf=None):
+            calls.append((path, method))
+            if path == "/panel/api/inbounds/list":
+                return [b]
+            if path == "/panel/api/inbounds/add":
+                raise AssertionError("existing inbound must not be duplicated")
+            return None
+        with patch.object(sm, "xui_session", return_value=(call, "csrf")), \
+                patch.object(sm, "ensure_xui_host") as host, patch.object(sm, "save_state"):
+            sm.setup_xui(s)
+            self.assertEqual(s["phase"], "inbound-configured")
+            self.assertNotIn(("/panel/api/inbounds/add","POST"), calls)
+            host.assert_called_once_with(s, call, "csrf", 14, s["proxy"], "servermaker-public-tls")
+            # A mixed return format also works.
+            b["settings"] = json.dumps(b["settings"])
+            sm.setup_xui(s)
+            # Mismatched client data still fails closed.
+            b["settings"] = {"clients":[{"id":"wrong","enable":True}]}
+            with self.assertRaises(sm.Failure):
+                sm.setup_xui(s)
+
+    def test_xui_object_validation_rejects_bad_shapes(self):
+        self.assertEqual(sm.xui_json_object({"foo":1}, "test"), {"foo":1})
+        self.assertEqual(sm.xui_json_object('{"foo":1}', "test"), {"foo":1})
+        for v in (None, [], "[]", "broken", 123):
+            with self.assertRaises(sm.Failure):
+                sm.xui_json_object(v, "test")
 
 
 if __name__ == "__main__":
