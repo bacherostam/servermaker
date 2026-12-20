@@ -40,7 +40,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -689,8 +689,13 @@ def configure_runtime(s):
 
 def new_state(public_ip=None, mode="advanced"):
     zone = fqdn(ask("Cloudflare zone (example.com)"))
-    panel = fqdn(ask("3x-ui panel hostname", f"panel.{zone}"))
-    proxy = fqdn(ask("Client hostname", f"node.{zone}"))
+    panel_default = fqdn(f"panel-{secrets.token_hex(4)}.{zone}")
+    proxy_default = fqdn(f"node-{secrets.token_hex(4)}.{zone}")
+    if mode == "simple":
+        panel, proxy = panel_default, proxy_default
+    else:
+        panel = fqdn(ask("3x-ui panel hostname", panel_default))
+        proxy = fqdn(ask("Client hostname", proxy_default))
     require(panel != proxy and panel.endswith("." + zone) and proxy.endswith("." + zone),
             "Use two distinct subdomains within the specified zone.")
     ip = detect_public_ipv4(public_ip)
@@ -788,12 +793,22 @@ def token_cache():
     return data
 
 
-def remember_token(zone, kind, token):
+def valid_admin_email(email):
+    return (isinstance(email, str) and len(email) <= 254
+            and bool(re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email))
+            and all(ch.isprintable() for ch in email))
+
+
+def remember_token(zone, kind, token, *, email=None):
     require(kind in {"dns", "settings"} and re.fullmatch(r"[A-Za-z0-9_-]+", token),
             "Invalid Cloudflare token format.")
     private_directory(TOKEN_DIR)
     data = token_cache()
-    data.setdefault(fqdn(zone), {})[kind] = token
+    entry = data.setdefault(fqdn(zone), {})
+    entry[kind] = token
+    if email is not None:
+        require(valid_admin_email(email), "Invalid Cloudflare administrator email.")
+        entry["email"] = email
     REDACTIONS.add(token)
     atomic_text(TOKEN_FILE, json.dumps(data, indent=2) + "\n", 0o600)
 
@@ -851,7 +866,6 @@ OAUTH_CLIENT_ID = "c3f6dea187a4fa30f8b5ced86ff07e49"
 OAUTH_RELAY = "https://sermake-auth.pages.dev"
 OAUTH_DASH = "https://dash.cloudflare.com/oauth2"
 OAUTH_SCOPES = "zone.read dns.write zone-settings.write account-api-tokens.write user-details.read"
-OAUTH_EMAILS = {}
 
 
 class OAuthMintUncertain(Failure):
@@ -900,6 +914,7 @@ def oauth_access_token(state, poll_secret, verifier):
     print("  Select the account containing your chosen zone and review consent.")
     print("  Temporary account access: DNS, Zone Settings, Zone Read and API token creation.")
     print("  On the Cloudflare consent screen, enable Account API Tokens Write.")
+    print("  Keep User Details Read enabled to detect your administrator email.")
     print("  SERMAKE creates a persistent token restricted to your selected zone.")
     if copy_public_link(url):
         print("  Clipboard copy requested (requires terminal OSC 52 support).")
@@ -980,11 +995,12 @@ def oauth_create_zone_token(access, zone, expected_zone_id=None):
     groups=cf(access,endpoint+"/permission_groups")
     policy=oauth_zone_policy(groups,zone_id)
     # Capture email while temporary OAuth access is available. It is optional.
+    email = None
     try:
         user=cf(access,"/user")
-        email=user.get("email") if isinstance(user,dict) else None
-        if isinstance(email,str) and re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email) and all(ch.isprintable() for ch in email):
-            OAUTH_EMAILS[zone]=email
+        candidate=user.get("email") if isinstance(user,dict) else None
+        if valid_admin_email(candidate):
+            email = candidate
     except Failure:
         pass
     # Preflight local credential store before creating a persistent remote credential.
@@ -1009,7 +1025,7 @@ def oauth_create_zone_token(access, zone, expected_zone_id=None):
         require(resolve_cloudflare_zone(token,zone)==zone_id,"Created token could not identify the selected zone.")
         cf(token,f"/zones/{zone_id}/dns_records?per_page=1")
         cf(token,f"/zones/{zone_id}/settings/ssl")
-        remember_token(zone,"dns",token)
+        remember_token(zone,"dns",token,email=email)
     except (Failure,OSError):
         try: cf(access,endpoint+"/"+token_id,"DELETE")
         except Failure:
@@ -1081,26 +1097,59 @@ def display_cf_token_link(zone, *, settings_only=False):
     print("  Create the scoped token in Cloudflare, then paste it here.")
     print("  " + style("╰───────────────────────────────────────╯", "blue"))
 
+def legacy_cloudflare_email(zone):
+    """Migrate email from private pre-2.2.2 logs only when tied to this exact zone."""
+    zone = fqdn(zone)
+    if not LOG_DIR.is_dir() or LOG_DIR.is_symlink():
+        return None
+    private_directory(LOG_DIR)
+    pattern = re.compile(r"(?m)^Cloudflare account email detected: ([^\r\n]+)\n"
+                         + r"Cloudflare SSL mode for " + re.escape(zone)
+                         + r": (?:off|flexible|full|strict)$")
+    for path in sorted(LOG_DIR.glob("*.log"), reverse=True)[:100]:
+        try:
+            data = read_private_text(path, 1024 * 1024)
+        except (OSError, Failure, UnicodeError):
+            continue
+        if not re.match(r"^SERMAKE 2\.(?:1\.[01]|2\.[01])\n", data):
+            continue
+        matches = [email for email in pattern.findall(data) if valid_admin_email(email)]
+        if matches and len(set(matches)) == 1:
+            return matches[0]
+    return None
+
+
 def resolve_admin_email(s, token):
-    if s.get("email"):
+    zone = s["zone"]
+    def save(email, source):
+        remember_token(zone, "dns", token, email=email)
+        s["email"] = email
+        note(source)
+    if valid_admin_email(s.get("email")):
+        remember_token(zone, "dns", token, email=s["email"])
         return
-    if s.get("zone") in OAUTH_EMAILS:
-        s["email"] = OAUTH_EMAILS.pop(s["zone"])
-        note(f"Cloudflare account email detected: {s['email']}")
+    cached = token_cache().get(zone, {}).get("email")
+    if valid_admin_email(cached):
+        s["email"] = cached
+        note("Reusing saved Cloudflare administrator email.")
         return
     try:
         user = cf(token, "/user")
-        email = user.get("email") if isinstance(user, dict) else None
-        if isinstance(email, str) and re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) and all(ch.isprintable() for ch in email):
-            s["email"] = email
-            note(f"Cloudflare account email detected: {email}")
-            return
     except Failure:
-        log("Cloudflare User Details permission unavailable; use manual email input.")
+        log("Cloudflare User Details permission unavailable.")
+        user = None
+    email = user.get("email") if isinstance(user, dict) else None
+    if valid_admin_email(email):
+        save(email, "Cloudflare administrator email detected and saved.")
+        return
+    recovered = legacy_cloudflare_email(zone)
+    if recovered:
+        save(recovered, "Previously detected Cloudflare administrator email recovered and saved.")
+        return
     while True:
         email = ask("NPM administrator / Let's Encrypt email")
-        if re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
-            s["email"] = email
+        if valid_admin_email(email):
+            save(email, "Administrator email saved for future installations.")
             return
         print(style("  Enter a valid email address.", "yellow"))
 

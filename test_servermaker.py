@@ -407,16 +407,21 @@ class SermakeTests(unittest.TestCase):
         sm.REDACTIONS.clear()
 
     def test_simple_mode_asks_only_essential_fields(self):
-        with patch.object(sm, "ask", side_effect=["example.com", "panel.example.com", "node.example.com"]) as ask, \
+        with patch.object(sm, "ask", return_value="example.com") as ask, \
              patch.object(sm, "detect_public_ipv4", return_value="8.8.8.8"), \
              patch.object(sm, "yes") as yes:
             s = sm.new_state(mode="simple")
-            self.assertEqual(ask.call_count, 3)
+            ask.assert_called_once_with("Cloudflare zone (example.com)")
+            self.assertRegex(s["panel"], r"^panel-[a-f0-9]{8}\.example\.com$")
+            self.assertRegex(s["proxy"], r"^node-[a-f0-9]{8}\.example\.com$")
             yes.assert_not_called()
             self.assertTrue(s["proxied"] and s["ssh_guard"])
             self.assertEqual(s["public_ip"], "8.8.8.8")
             self.assertEqual(s["mode"], "simple")
             self.assertEqual(s["ports"], {})
+            second = sm.new_state(mode="simple")
+            self.assertNotEqual(second["panel"], s["panel"])
+            self.assertNotEqual(second["proxy"], s["proxy"])
 
     def test_simple_install_skips_redundant_start_confirmation(self):
         s = state()
@@ -656,15 +661,24 @@ class SermakeTests(unittest.TestCase):
     def test_email_resolved_without_prompt(self):
         s = state()
         s["email"] = None
-        with patch.object(sm,"cf",return_value={"email":"owner@example.com"}) as cf, patch.object(sm,"ask") as ask:
-            sm.resolve_admin_email(s,"test-token")
-            cf.assert_called_once_with("test-token","/user")
-            ask.assert_not_called()
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)/"secrets"
+            with patch.object(sm,"TOKEN_DIR",folder), patch.object(sm,"TOKEN_FILE",folder/"cloudflare.json"), \
+                 patch.object(sm,"cf",return_value={"email":"owner@example.com"}) as cf, patch.object(sm,"ask") as ask:
+                sm.resolve_admin_email(s,"test-token")
+                cf.assert_called_once_with("test-token","/user")
+                self.assertEqual(sm.token_cache()[s["zone"]]["email"],"owner@example.com")
+                s["email"] = None
+                sm.resolve_admin_email(s,"test-token")
+                cf.assert_called_once()
+                ask.assert_not_called()
         self.assertEqual(s["email"],"owner@example.com")
 
     def test_email_fallback_and_existing_email_preserved(self):
         s = state()
-        with patch.object(sm,"cf",side_effect=sm.Failure("HTTP 403")) as cf, patch.object(sm,"ask",return_value="manual@example.com") as ask:
+        with patch.object(sm,"cf",side_effect=sm.Failure("HTTP 403")) as cf, patch.object(sm,"ask",return_value="manual@example.com") as ask, \
+             patch.object(sm,"remember_token") as remember, patch.object(sm,"token_cache",return_value={}), \
+             patch.object(sm,"legacy_cloudflare_email",return_value=None):
             sm.resolve_admin_email(s,"test-token")
             cf.assert_not_called()
             ask.assert_not_called()
@@ -672,6 +686,29 @@ class SermakeTests(unittest.TestCase):
             sm.resolve_admin_email(s,"test-token")
             ask.assert_called_once()
             self.assertEqual(s["email"],"manual@example.com")
+            remember.assert_called_with(s["zone"],"dns","test-token",email="manual@example.com")
+
+    def test_legacy_oauth_email_migrated_without_prompt_only_for_matching_zone(self):
+        s = state()
+        s["email"] = None
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)/"secrets"
+            logs=Path(d)/"logs"
+            logs.mkdir(mode=0o700)
+            sm.atomic_text(logs/"20261220-120000-test.log",
+                           "SERMAKE 2.2.0\nCloudflare account email detected: owner@example.com\n"
+                           "Cloudflare SSL mode for example.com: full\n")
+            sm.atomic_text(logs/"20261220-130000-wrong.log",
+                           "SERMAKE 2.2.0\nCloudflare account email detected: wrong@example.net\n"
+                           "Cloudflare SSL mode for unrelated.net: strict\n")
+            with patch.object(sm,"TOKEN_DIR",folder),patch.object(sm,"TOKEN_FILE",folder/"cloudflare.json"), \
+                 patch.object(sm,"LOG_DIR",logs), patch.object(sm,"cf",side_effect=sm.Failure("HTTP 403")), \
+                 patch.object(sm,"ask",side_effect=AssertionError("unexpected email prompt")):
+                sm.remember_token(s["zone"],"dns","legacy-token")
+                sm.resolve_admin_email(s,"legacy-token")
+                self.assertEqual(s["email"],"owner@example.com")
+                self.assertEqual(sm.token_cache()[s["zone"]]["email"],"owner@example.com")
+                self.assertIsNone(sm.legacy_cloudflare_email("missing.example.com"))
 
     def test_npm_502_checks_committed_host_before_repeating_put(self):
         s = state()
@@ -1114,10 +1151,10 @@ class OAuthTests(unittest.TestCase):
             with patch.object(sm,'TOKEN_DIR',folder),patch.object(sm,'TOKEN_FILE',folder/'cloudflare.json'),patch.object(sm,'cf',side_effect=cf),patch.object(sm,'resolve_cloudflare_zone',return_value=self.zone_id):
                 self.assertEqual(sm.oauth_create_zone_token('temporary-oauth',zone),("scoped-token",self.zone_id))
                 self.assertEqual(sm.token_cache()[zone]['dns'],'scoped-token')
+                self.assertEqual(sm.token_cache()[zone]['email'],'owner@example.com')
                 self.assertNotIn('temporary-oauth',(folder/'cloudflare.json').read_text())
                 payload=next(c[3] for c in calls if c[2]=='POST')
                 self.assertEqual(payload['policies'],[policy])
-        sm.OAUTH_EMAILS.clear()
 
     def test_oauth_rejects_broader_token_policy_and_revokes(self):
         zone='example.com'; endpoint=f'/accounts/{self.account_id}/tokens'; policy=sm.oauth_zone_policy(self.groups,self.zone_id)
