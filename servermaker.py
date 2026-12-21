@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.4.1"
+VERSION = "2.4.2"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2746,28 +2746,33 @@ progress{width:100%;height:14px}</style>
 <p id="detail">Keep Safari open for about 30 seconds.</p></main>
 <script nonce="NONCE">
 const statusEl=document.getElementById('status'),detail=document.getElementById('detail'),bar=document.getElementById('bar');
-const result={schema:1,ua:navigator.userAgent,started:Date.now(),http:[],ws:[],wsClose:null,error:null};
-const wait=ms=>new Promise(r=>setTimeout(r,ms));
+const result={schema:1,ua:navigator.userAgent,started:Date.now(),http:[],httpErrors:[],ws:[],wsClose:null,wsError:null};
+statusEl.textContent='Connected to SERMAKE through Cloudflare';
+statusEl.className='ok';detail.textContent='Testing HTTPS payload…';
 async function run(){
- try{
-  for(let i=0;i<4;i++){const t=performance.now(),r=await fetch(location.pathname+'?payload=1&n='+Math.random(),{cache:'no-store'});
-   if(!r.ok)throw Error('HTTP '+r.status);const b=await r.arrayBuffer();result.http.push({ms:Math.round(performance.now()-t),bytes:b.byteLength});bar.value++;}
-  await new Promise((resolve,reject)=>{const ws=new WebSocket('wss://'+location.host+location.pathname);
-   let sent=0,pending=new Map(),timer;
-   ws.onopen=()=>{timer=setInterval(()=>{if(sent>=20){clearInterval(timer);setTimeout(()=>ws.close(1000,'complete'),500);return}
+ for(let i=0;i<4;i++){try{const t=performance.now(),r=await fetch(location.pathname+'?payload=1&n='+Math.random(),{cache:'no-store'});
+   if(!r.ok)throw Error('HTTP '+r.status);const data=await r.arrayBuffer();result.http.push({ms:Math.round(performance.now()-t),bytes:data.byteLength});}
+   catch(e){result.httpErrors.push(String(e&&e.message||e));}bar.value++;}
+ detail.textContent='Testing WebSocket stability for 20 seconds…';
+ try{await new Promise((resolve,reject)=>{const ws=new WebSocket('wss://'+location.host+location.pathname);
+   let sent=0,pending=new Map(),timer,settled=false;
+   const done=error=>{if(settled)return;settled=true;clearInterval(timer);error?reject(error):resolve();};
+   ws.onopen=()=>{statusEl.textContent='WebSocket connected through Cloudflare';timer=setInterval(()=>{if(sent>=20){clearInterval(timer);setTimeout(()=>ws.close(1000,'complete'),500);return}
     const value=String(Date.now())+'-'+sent++;pending.set(value,performance.now());ws.send(value);bar.value=4+sent;},1000)};
    ws.onmessage=e=>{const start=pending.get(String(e.data));if(start!==undefined){result.ws.push(Math.round(performance.now()-start));pending.delete(String(e.data));}};
-   ws.onerror=()=>reject(Error('WebSocket failed'));
-   ws.onclose=e=>{clearInterval(timer);result.wsClose={code:e.code,clean:e.wasClean,count:result.ws.length};resolve();};});
- }catch(e){result.error=String(e&&e.message||e)}
+   ws.onerror=()=>done(Error('WebSocket failed'));
+   ws.onclose=e=>{result.wsClose={code:e.code,clean:e.wasClean,count:result.ws.length};done();};});}
+ catch(e){result.wsError=String(e&&e.message||e);}
  result.finished=Date.now();
  try{await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify(result)});}catch(e){}
- const good=!result.error&&result.ws.length>=18&&result.wsClose&&result.wsClose.code===1000;
- statusEl.textContent=good?'Test completed successfully':'Test found an unstable connection';
- statusEl.className=good?'ok':'bad';detail.textContent=good?'Return to the server terminal.':'Return to the server terminal for the detailed result.';bar.value=24;
+ const good=result.ws.length>=18&&result.wsClose&&result.wsClose.code===1000;
+ statusEl.textContent=good?'WebSocket test completed successfully':'WebSocket test found an unstable connection';
+ statusEl.className=good?'ok':'bad';detail.textContent='Return to the server terminal for the detailed result.';bar.value=24;
 }
 run();
 </script></html>""".replace("NONCE", nonce)
+        if self.headers.get("CF-Ray"):
+            self.server.connected.set()
         body = html.encode()
         self.send_response(200)
         self.headers_common("text/html; charset=utf-8", len(body))
@@ -2874,8 +2879,9 @@ def physical_iphone_probe(s):
     server.host = host
     server.deadline = time.monotonic() + IPHONE_PROBE_TTL
     server.finished = threading.Event()
+    server.connected = threading.Event()
     server.result = None
-    server.payload = secrets.token_bytes(262144)
+    server.payload = secrets.token_bytes(65536)
     os.chmod(socket_path, 0o666)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
@@ -2899,8 +2905,12 @@ def physical_iphone_probe(s):
         print("  " + link)
         prepare_qr()
         print_qr(link)
+        announced = False
         with interactive_prompt():
             while not server.finished.wait(0.25):
+                if server.connected.is_set() and not announced:
+                    note("iPhone reached SERMAKE through Cloudflare; running HTTPS and WebSocket tests.")
+                    announced = True
                 if time.monotonic() >= server.deadline:
                     break
         result = server.result
@@ -2913,15 +2923,16 @@ def physical_iphone_probe(s):
         total = sum(x.get("bytes", 0) for x in http_rows if isinstance(x, dict))
         duration = sum(x.get("ms", 0) for x in http_rows if isinstance(x, dict))
         field("Device", "iPhone/iOS" if re.search(r"iPhone|iPad", str(result.get("ua", ""))) else "Other browser")
-        field("HTTPS payload", f"{total} bytes in {duration} ms")
+        field("Cloudflare page", "Connected" if server.connected.is_set() else "Not observed")
+        field("HTTPS payload", f"{total} bytes in {duration} ms · errors {len(result.get('httpErrors', []))}")
         field("WebSocket echoes", f"{len(ws_rows)}/20")
         field("WebSocket RTT", f"{round(sum(ws_rows)/len(ws_rows))} ms average" if ws_rows else "No replies")
         field("Close", f"{close.get('code', '-')} · clean={close.get('clean', False)}")
-        if not result.get("error") and len(ws_rows) >= 18 and close.get("code") == 1000:
+        if len(ws_rows) >= 18 and close.get("code") == 1000:
             note("Physical iPhone → Cloudflare → NPM WebSocket path is stable.")
             note("If SNI Tunnel still stalls, the remaining fault is inside its VLESS/TUN handling, not the server edge.", important=True)
         else:
-            note("Physical iPhone browser reproduced an edge/WebSocket failure: " + str(result.get("error") or close), important=True)
+            note("Physical iPhone browser reproduced a WebSocket failure: " + str(result.get("wsError") or close), important=True)
     finally:
         server.shutdown()
         worker.join(timeout=5)
