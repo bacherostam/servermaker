@@ -1342,6 +1342,14 @@ class QuickLoginTests(unittest.TestCase):
             login.assert_not_called()
 
 
+    def test_ios_profile_matrix_is_safe_standard_ws(self):
+        from urllib.parse import urlsplit,parse_qs
+        s=state();self.assertEqual(len(sm.IOS_TEST_PROFILES),4)
+        for p in sm.IOS_TEST_PROFILES:
+            q=parse_qs(urlsplit(sm.ios_profile_uri(s,p,str(sm.uuid.uuid4()))).query)
+            self.assertEqual(q["security"],["tls"]);self.assertEqual(q["type"],["ws"]);self.assertEqual(q["path"],[s["ws_path"]])
+            self.assertNotIn("mtu",q);self.assertNotIn("allowInsecure",q);self.assertNotIn("ed",q);self.assertNotIn("mux",q)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

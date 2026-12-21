@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.3.0"
+VERSION = "2.3.1"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2680,6 +2680,125 @@ def mobile_diagnostics(s):
 
 
 
+IOS_TEST_PROFILES=(
+ {"key":"safe-1280","title":"iOS Safe 1280","mtu":1280,"fingerprint":"safari","alpn":"http/1.1"},
+ {"key":"balanced-1360","title":"iOS Balanced 1360","mtu":1360,"fingerprint":"safari","alpn":"http/1.1"},
+ {"key":"generic-1280","title":"iOS Generic 1280","mtu":1280,"fingerprint":None,"alpn":"http/1.1"},
+ {"key":"auto-alpn-1280","title":"iOS Auto ALPN 1280","mtu":1280,"fingerprint":"safari","alpn":None},
+)
+def ios_test_file(): return ROOT/"ios-compatibility.json"
+def ios_profile_uri(s,p,cid):
+    q={"encryption":"none","security":"tls","sni":s["proxy"],"type":"ws","host":s["proxy"],"path":s["ws_path"]}
+    if p.get("alpn"):q["alpn"]=p["alpn"]
+    if p.get("fingerprint"):q["fp"]=p["fingerprint"]
+    return f"vless://{cid}@{s['proxy']}:443?{urllib.parse.urlencode(q)}#{urllib.parse.quote('SERMAKE-'+p['key'],safe='')}"
+def read_ios_test():
+    path=ios_test_file()
+    if not path.exists():return None
+    d=json.loads(read_private_text(path,262144))
+    require(isinstance(d,dict) and d.get("schema")==1 and d.get("phase") in ("preparing","active") and isinstance(d.get("profiles"),list),"iOS test state is invalid.")
+    for p in d["profiles"]:
+        require(re.fullmatch(r"[a-z0-9-]+",str(p.get("key",""))) and re.fullmatch(r"[0-9a-f-]{36}",str(p.get("id",""))) and re.fullmatch(r"sermake-ios-[a-z0-9-]+",str(p.get("email",""))),"iOS test profile is invalid.")
+    return d
+def write_ios_test(d):atomic_text(ios_test_file(),json.dumps(d,indent=2)+"\n")
+def ios_managed_inbound(s,rows):
+    found=[x for x in rows if x.get("port")==INBOUND_PORT and x.get("protocol")=="vless"]
+    require(len(found)==1,"Managed VLESS inbound was not found or duplicated.");validate_xui_inbound(s,found[0]);return found[0]
+def ios_xui_update(s,session,remove=False):
+    call,csrf=xui_session(s);prefix="/panel/api";old=None
+    try:
+        inbound=ios_managed_inbound(s,call(prefix+"/inbounds/list") or []);old=dict(inbound)
+        for k in ("settings","streamSettings","sniffing"):
+            if not isinstance(old.get(k),str):old[k]=json.dumps(old.get(k) or {})
+        settings=xui_json_object(old["settings"],"inbound settings");clients=list(settings.get("clients") or [])
+        ids={p["id"] for p in session["profiles"]};emails={p["email"] for p in session["profiles"]}
+        if remove:clients=[c for c in clients if not(isinstance(c,dict) and c.get("id") in ids)]
+        else:
+            require(not any(isinstance(c,dict) and(c.get("id") in ids or c.get("email") in emails) for c in clients),"iOS test client collision.")
+            clients.extend({"id":p["id"],"email":p["email"],"enable":True,"flow":"","limitIp":0,"totalGB":0,"expiryTime":0,"subId":secrets.token_hex(8),"reset":0} for p in session["profiles"])
+        require(any(isinstance(c,dict) and c.get("id")==s["client_uuid"] and c.get("enable") for c in clients),"Primary client would be lost.")
+        call(prefix+f"/inbounds/update/{inbound['id']}","POST",dict(old,settings=json.dumps(dict(settings,clients=clients))),csrf)
+        call(prefix+"/server/restartXrayService","POST",{},csrf)
+        wait_for("existing WebSocket after iOS update",lambda:verify_origin(s),seconds=60)
+    except(Failure,OSError,ValueError,KeyboardInterrupt):
+        if old:
+            try:
+                call(prefix+f"/inbounds/update/{old['id']}","POST",old,csrf);call(prefix+"/server/restartXrayService","POST",{},csrf)
+                wait_for("restored primary WebSocket",lambda:verify_origin(s),seconds=60)
+            except(Failure,OSError):note("iOS rollback could not be verified.",important=True)
+        raise
+    finally:
+        try:call("/logout","POST",{},csrf)
+        except Failure:pass
+def start_ios_test(s):
+    require(origin_guard_status(),"Apply origin protection before the iOS test.")
+    session=read_ios_test()
+    if session:
+        require(session["phase"]=="active","Interrupted iOS test needs cleanup.");return session
+    nonce=secrets.token_hex(3);profiles=[]
+    for item in IOS_TEST_PROFILES:
+        p=dict(item);p.update(id=str(uuid.uuid4()),email=f"sermake-ios-{item['key']}-{nonce}",result="not-tested",note="");profiles.append(p)
+    session={"schema":1,"phase":"preparing","created":datetime.datetime.now(datetime.timezone.utc).isoformat(),"profiles":profiles};write_ios_test(session)
+    try:ios_xui_update(s,session);session["phase"]="active";write_ios_test(session)
+    except BaseException:
+        try:ios_xui_update(s,session,True)
+        except BaseException:pass
+        ios_test_file().unlink(missing_ok=True);raise
+    note("Four isolated iOS clients created; primary client unchanged.");return session
+def ios_live_stats(s):
+    call,csrf=xui_session(s)
+    try:
+        inbound=ios_managed_inbound(s,call("/panel/api/inbounds/list") or []);out={}
+        for x in inbound.get("clientStats") or []:
+            if isinstance(x,dict) and x.get("email"):out[x["email"]]={"up":int(x.get("up") or 0),"down":int(x.get("down") or 0)}
+        return out
+    finally:
+        try:call("/logout","POST",{},csrf)
+        except Failure:pass
+def show_ios_profile(s,session):
+    choice=choose([(str(i),f"{p['title']} · MTU {p['mtu']}") for i,p in enumerate(session["profiles"],1)]+[("0","Back")],"Choose iPhone profile")
+    if choice=="0":return
+    p=session["profiles"][int(choice)-1];uri=ios_profile_uri(s,p,p["id"]);prepare_qr();banner(p["title"])
+    field("MTU",p["mtu"]);field("Mux","Off");field("Early data","Off");field("TLS fingerprint",p.get("fingerprint") or "Client default");field("ALPN",p.get("alpn") or "Automatic")
+    print("\n  Import link:\n  "+uri);print_qr(uri);print("  Set this MTU in SNI Tunnel, keep Mux off, connect and browse,\n  then record the result before the next profile.")
+def record_ios_result(session):
+    choice=choose([(str(i),p["title"]) for i,p in enumerate(session["profiles"],1)]+[("0","Back")],"Profile tested")
+    if choice=="0":return
+    p=session["profiles"][int(choice)-1];result=choose([("1","Works reliably"),("2","Connects but unstable"),("3","Fails"),("4","Not tested"),("0","Back")],"Observed result")
+    if result=="0":return
+    p["result"]={"1":"works","2":"unstable","3":"fails","4":"not-tested"}[result];p["note"]=ask("Short note (blank allowed)")[:200];write_ios_test(session)
+def ios_test_summary(s,session):
+    stats=ios_live_stats(s);banner("iOS compatibility results");rank={"works":0,"unstable":1,"not-tested":2,"fails":3}
+    for p in sorted(session["profiles"],key=lambda x:(rank.get(x["result"],9),x["mtu"])):
+        st=stats.get(p["email"],{});total=st.get("up",0)+st.get("down",0);field(p["title"],f"{p['result']} · traffic {total} bytes"+(f" · {p['note']}" if p.get("note") else ""))
+    winners=[p for p in session["profiles"] if p["result"]=="works"]
+    if winners:
+        best=sorted(winners,key=lambda p:(p["mtu"]!=1280,p.get("fingerprint") is None,p.get("alpn") is None))[0];note(f"Recommended iOS profile: {best['title']}")
+        st=stats.get(best["email"],{})
+        if st.get("up",0)+st.get("down",0)==0:note("No Xray traffic recorded; repeat browsing.",important=True)
+    else:note("No reliable profile recorded yet.",important=True)
+def cleanup_ios_test(s):
+    session=read_ios_test()
+    if not session:note("No iOS test clients exist.");return
+    ios_xui_update(s,session,True);ios_test_file().unlink(missing_ok=True);note("Temporary iOS clients removed; primary configuration retained.")
+def ios_compatibility_menu(s):
+    require(s["phase"]=="complete","Complete installation first.")
+    while True:
+        session=read_ios_test();banner("iOS compatibility test")
+        if not session:
+            choice=choose([("1","Create isolated iPhone test profiles"),("0","Back")])
+            if choice=="0":return
+            start_ios_test(s)
+        else:
+            choice=choose([("1","Show import link / QR"),("2","Record physical-iPhone result"),("3","View live traffic and recommendation"),("4","Remove temporary test clients"),("0","Back")])
+            if choice=="0":return
+            if choice=="1":show_ios_profile(s,session)
+            elif choice=="2":record_ios_result(session)
+            elif choice=="3":ios_test_summary(s,session)
+            elif choice=="4" and yes("Remove only the four temporary iOS clients?"):cleanup_ios_test(s)
+        prompt_input("\n  Press Enter to continue...")
+
+
 
 def verify_origin(s):
     verify_panel(s, s["panel"])
@@ -3973,7 +4092,7 @@ def remove_owned_dns(s):
 def safe_cleanup_root():
     require(ROOT.is_dir() and not ROOT.is_symlink() and ROOT.stat().st_uid == 0,
             "Managed directory is missing or unsafe.")
-    allowed = {"state.json", "compose.json", "credentials.txt", "client.txt", "npm", "xui", "security", "backups"}
+    allowed = {"state.json", "compose.json", "credentials.txt", "client.txt", "npm", "xui", "security", "backups", "ios-compatibility.json"}
     require(not ({item.name for item in ROOT.iterdir()} - allowed),
             "Unknown files exist in the managed directory; move them before cleanup.")
     # Never traverse bind mounts or separately mounted disks during a recursive deletion.
@@ -4191,7 +4310,7 @@ def menu(release, public_ip=None):
                        ("8", "Reinstall / repair services"), ("9", "Update SERMAKE"),
                        ("10", "View latest diagnostic log"), ("11", "Clean uninstall"),
                        ("12", "Reset managed setup"), ("13", "Apply origin protection / mobile compatibility"),
-                       ("14", "Cloudflare / mobile diagnostics"), ("0", "Exit")]
+                       ("14", "Cloudflare / mobile diagnostics"), ("15", "iOS compatibility test"), ("0", "Exit")]
         choice = choose(options)
         if choice == "0":
             return
@@ -4238,6 +4357,8 @@ def menu(release, public_ip=None):
                 secure_mobile_migration(s)
             elif choice == "14":
                 mobile_diagnostics(s)
+            elif choice == "15":
+                ios_compatibility_menu(s)
             elif choice == "10":
                 logs = sorted(LOG_DIR.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True)
                 if logs:
@@ -4274,6 +4395,7 @@ def main():
     modes.add_argument("--refresh-origin-guard", action="store_true", help=argparse.SUPPRESS)
     modes.add_argument("--mobile-diagnostics", action="store_true", help="test Cloudflare DNS/TLS/WS and authenticated VLESS data")
     modes.add_argument("--protect-origin", action="store_true", help="apply Cloudflare-only ingress and mobile settings to existing stack")
+    modes.add_argument("--ios-compatibility", action="store_true", help="open physical-iPhone compatibility test")
     parser.add_argument("--public-ip", metavar="IP", help="explicit override only if IPv4 autodetection cannot work")
     args = parser.parse_args()
     if args.self_test:
@@ -4352,7 +4474,7 @@ def main():
             return
         if args.install or Path(__file__).resolve() == INSTALL.resolve():
             install_alias()
-        direct = args.status or args.backup or args.list_domains or args.add_domain or args.security or args.mobile_diagnostics or args.protect_origin
+        direct = args.status or args.backup or args.list_domains or args.add_domain or args.security or args.mobile_diagnostics or args.protect_origin or args.ios_compatibility
         if direct:
             s = read_state()
             configure_runtime(s)
@@ -4368,6 +4490,8 @@ def main():
             elif args.protect_origin:
                 install_local_command()
                 secure_mobile_migration(s)
+            elif args.ios_compatibility:
+                ios_compatibility_menu(s)
             else:
                 require(not PENDING.exists(), "Wait for security confirmation or rollback.")
                 if args.backup:
