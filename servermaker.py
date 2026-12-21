@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.3.6"
+VERSION = "2.3.7"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -4343,9 +4343,11 @@ def update_program():
         candidate = folder / "servermaker.py"
         digest = folder / "servermaker.sha256"
         with stage(1, 3, "Downloading update"):
+            cache_bust = f"{time.time_ns()}-{secrets.token_hex(4)}"
             for name, target in (("servermaker.py", candidate), ("servermaker.sha256", digest)):
-                run("curl", "--fail", "--silent", "--show-error", "--proto", "=https", "--max-time", "120",
-                    REPO_RAW + name, "-o", target)
+                url = REPO_RAW + name + "?" + urllib.parse.urlencode({"v": cache_bust})
+                run("curl", "--fail", "--silent", "--show-error", "--proto", "=https",
+                    "--max-time", "120", "--header", "Cache-Control: no-cache", url, "-o", target)
         with stage(2, 3, "Verifying checksum and self-test"):
             parts = digest.read_text().split()
             require(bool(parts), "Missing release checksum.")

@@ -1417,6 +1417,15 @@ class QuickLoginTests(unittest.TestCase):
         self.assertEqual(events,["repair","probe"])
 
 
+
+    def test_updater_uses_cache_busting_query_and_header(self):
+        import inspect
+        source=inspect.getsource(sm.update_program)
+        self.assertIn("cache_bust",source)
+        self.assertIn("Cache-Control",source)
+        self.assertIn("urllib.parse.urlencode",source)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
