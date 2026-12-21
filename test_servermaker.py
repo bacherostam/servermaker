@@ -1372,6 +1372,18 @@ class QuickLoginTests(unittest.TestCase):
             sm.resume_ios_test(s,session);self.assertEqual([x.args[2] if len(x.args)>2 else False for x in update.call_args_list],[True,False])
 
 
+
+    def test_ios_profile_verification_uses_each_temporary_uuid(self):
+        s=state();session={"profiles":[{"id":"11111111-1111-4111-8111-111111111111"},
+                                      {"id":"22222222-2222-4222-8222-222222222222"}]}
+        seen=[]
+        with patch.object(sm,"ios_test_presence",return_value=2),patch.object(sm,"edge_test",side_effect=lambda state,host,data=False:seen.append((state["client_uuid"],host,data))),patch.object(sm,"write_ios_test"):
+            sm.verify_ios_profiles(s,session)
+        self.assertEqual([x[0] for x in seen],[p["id"] for p in session["profiles"]])
+        self.assertTrue(all(x[1:]==(s["proxy"],True) for x in seen))
+        self.assertTrue(all(p["server_verified"] for p in session["profiles"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

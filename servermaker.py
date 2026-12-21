@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.3.3"
+VERSION = "2.3.4"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2751,6 +2751,18 @@ def ios_test_presence(s,session):
         try:call("/logout","POST",{},csrf)
         except Failure:pass
 
+def verify_ios_profiles(s,session):
+    expected=len(session["profiles"])
+    require(ios_test_presence(s,session)==expected,
+            "3x-ui did not persist every temporary iOS client.")
+    for profile in session["profiles"]:
+        test_state=dict(s,client_uuid=profile["id"])
+        edge_test(test_state,s["proxy"],data=True)
+        profile["server_verified"]=True
+    session["verified"]=datetime.datetime.now(datetime.timezone.utc).isoformat()
+    write_ios_test(session)
+    note("Every temporary UUID passed authenticated VLESS data through Cloudflare.")
+
 def resume_ios_test(s,session):
     expected=len(session["profiles"]);present=ios_test_presence(s,session)
     if present==expected:
@@ -2760,6 +2772,7 @@ def resume_ios_test(s,session):
             note(f"Removing {present} partial iOS test client(s) before retry.",important=True)
             ios_xui_update(s,session,True)
         ios_xui_update(s,session)
+    verify_ios_profiles(s,session)
     session["phase"]="active";write_ios_test(session)
     note("Interrupted iOS test transaction recovered.")
     return session
@@ -2774,7 +2787,10 @@ def start_ios_test(s):
     for item in IOS_TEST_PROFILES:
         p=dict(item);p.update(id=str(uuid.uuid4()),email=f"sermake-ios-{item['key']}-{nonce}",result="not-tested",note="");profiles.append(p)
     session={"schema":1,"phase":"preparing","created":datetime.datetime.now(datetime.timezone.utc).isoformat(),"profiles":profiles};write_ios_test(session)
-    try:ios_xui_update(s,session);session["phase"]="active";write_ios_test(session)
+    try:
+        ios_xui_update(s,session)
+        verify_ios_profiles(s,session)
+        session["phase"]="active";write_ios_test(session)
     except BaseException:
         try:ios_xui_update(s,session,True)
         except BaseException:pass
@@ -2820,6 +2836,9 @@ def ios_compatibility_menu(s):
     require(s["phase"]=="complete","Complete installation first.")
     while True:
         session=read_ios_test();banner("iOS compatibility test")
+        if session and session["phase"]=="active" and not all(p.get("server_verified") for p in session["profiles"]):
+            note("Verifying temporary iOS UUIDs through Cloudflare before use.")
+            verify_ios_profiles(s,session)
         if session and session["phase"]=="preparing":
             note("Recovering an interrupted iOS test transaction.")
             session=start_ios_test(s)
