@@ -1608,6 +1608,23 @@ class OriginMobileTests(unittest.TestCase):
         self.assertIn("mode=packet-up",uri)
         self.assertNotIn(s["public_ip"],uri)
 
+    def test_xhttp_persisted_uuid_and_transport_are_verified(self):
+        s=state();session={"path":"/sermake-xhttp-"+"a"*12+"/","port":10001,
+                           "client_id":"11111111-1111-4111-8111-111111111111",
+                           "email":"sermake-xhttp-aaaaaaaaaaaa"}
+        row={"enable":True,"protocol":"vless","port":10001,
+             "settings":json.dumps({"clients":[{"id":session["client_id"],
+                                                "email":session["email"],
+                                                "enable":True,"expiryTime":0}]}),
+             "streamSettings":json.dumps({"network":"xhttp","security":"tls",
+                 "xhttpSettings":{"host":s["proxy"],"path":session["path"],
+                                  "mode":"packet-up"}})}
+        sm.validate_xhttp_inbound(s,session,row)
+        self.assertTrue(session["client_verified"])
+        bad=dict(row);bad["settings"]=json.dumps({"clients":[]})
+        with self.assertRaises(sm.Failure):
+            sm.validate_xhttp_inbound(s,dict(session),bad)
+
     def test_xhttp_edge_status_explains_protocol_http_400(self):
         label=sm.xhttp_edge_status({"edge_status":"400","edge_reachable":True})
         self.assertIn("Reached",label)
