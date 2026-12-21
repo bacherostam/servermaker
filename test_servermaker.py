@@ -25,7 +25,7 @@ class OfflineTests(unittest.TestCase):
         with patch.object(sm, "dns_records", return_value=[]):
             self.assertEqual(len(sm.dns_plan(s, "fake", "zone")), 2)
         def identical(s, token, zone_id, name):
-            return [{"type": "A", "content": s["public_ip"], "proxied": False, "name": name}]
+            return [{"type": "A", "content": s["public_ip"], "proxied": True, "name": name}]
         with patch.object(sm, "dns_records", side_effect=identical):
             self.assertEqual(sm.dns_plan(s, "fake", "zone"), [])
         with patch.object(sm, "dns_records", return_value=[{"type": "CNAME", "content": "other.example.com"}]):
@@ -171,13 +171,15 @@ class OfflineTests(unittest.TestCase):
                 return existing
             return None
         answers = ["example.net", "panel.example.net", "node.example.net"]
-        with patch.object(sm, "ask", side_effect=answers), patch.object(sm, "yes", side_effect=[False, True]), \
+        with patch.object(sm, "ask", side_effect=answers), patch.object(sm, "yes", return_value=True), \
              patch.object(sm.getpass, "getpass", return_value="fake"), \
              patch.object(sm, "dns_token_for", return_value=("fake", "zone")), \
              patch.object(sm, "xui_session", return_value=(call, "csrf")), \
              patch.object(sm, "ensure_xui_host") as host, patch.object(sm, "ensure_npm_hosts") as npm, \
              patch.object(sm, "verify_panel"), patch.object(sm, "verify_ws"), \
-             patch.object(sm, "dns_plan", return_value=[]), patch.object(sm, "save_state"), patch.object(sm, "write_results"):
+             patch.object(sm, "dns_plan", return_value=[]), patch.object(sm, "save_state"), patch.object(sm, "write_results"), \
+             patch.object(sm, "origin_guard_status", return_value=True), patch.object(sm, "cloudflare_ssl_plan"), \
+             patch.object(sm, "cloudflare_ssl_apply"), patch.object(sm, "ensure_cloudflare_websockets"), patch.object(sm, "audit_origin_dns"):
             sm.add_domain(s)
             self.assertEqual(len(s["domains"]), 1)
             self.assertEqual(s["domains"][0]["phase"], "complete")
@@ -241,13 +243,13 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(network["driver_opts"]["com.docker.network.bridge.name"], "br-servermaker")
         self.assertFalse(network["enable_ipv6"])
 
-    def test_ssl_mode_dns_only_skips_cf_settings(self):
+    def test_legacy_dns_only_still_checks_ssl_settings(self):
         s = state()
         s["proxied"] = False
-        with patch.object(sm, "cf") as cf:
+        with patch.object(sm, "cf", return_value={"value":"strict"}) as cf:
             plan = sm.cloudflare_ssl_plan(s, "fake", "zone")
             sm.cloudflare_ssl_apply(s, "zone", plan)
-            cf.assert_not_called()
+            self.assertEqual(cf.call_count, 2)
 
     def test_ssl_strict_no_patch(self):
         s = state()
@@ -451,7 +453,7 @@ class SermakeTests(unittest.TestCase):
         self.assertEqual(spec["xui"]["ports"], ["127.0.0.1:8443:8443"])
         self.assertEqual(sm.INBOUND_PORT, 12000)
         self.assertEqual(sm.NPM, "http://127.0.0.1:8180/api")
-        self.assertFalse(s["proxied"])
+        self.assertTrue(s["proxied"])
         self.assertFalse(s["ssh_guard"])
 
     def test_advanced_disallows_conflicting_ports(self):
@@ -604,6 +606,7 @@ class SermakeTests(unittest.TestCase):
                  patch.object(sm, "read_state", return_value=s), patch.object(sm, "install_local_command") as install, \
                  patch.object(sm, "install_alias") as alias, patch.object(sm, "write_results"), \
                  patch.object(sm, "enable_backend_tls") as tls, patch.object(sm, "configure_hostname") as hostname, \
+                 patch.object(sm, "secure_mobile_migration") as protect, \
                  patch.object(sm, "secure_host"), patch.object(sm, "CONFIRMED", Path(d)/"confirmed"), \
                  patch.object(sm, "install_docker") as docker, patch.object(sm, "setup_xui") as xui:
                 self.assertTrue(sm.provision({}))
@@ -613,14 +616,15 @@ class SermakeTests(unittest.TestCase):
                 xui.assert_not_called()
                 tls.assert_called_once_with(s)
                 hostname.assert_called_once_with(s)
+                protect.assert_called_once_with(s)
 
     def test_dns_ownership_only_records_created(self):
         s = state()
-        record = {"type":"A", "name":s["proxy"], "content":"8.8.8.8", "ttl":1, "proxied":False}
+        record = {"type":"A", "name":s["proxy"], "content":s["public_ip"], "ttl":1, "proxied":True}
         with patch.object(sm, "dns_plan", return_value=[record]), patch.object(sm, "cf", return_value={"id":"created"}), \
              patch.object(sm, "save_state") as save:
             sm.create_dns_records(s, s, "token", "zone")
-            save.assert_called_once()
+            self.assertGreaterEqual(save.call_count, 1)
         self.assertEqual(s["owned_dns"][0]["id"], "created")
         self.assertEqual(s["owned_dns"][0]["record"], record)
 
@@ -1411,6 +1415,149 @@ class OAuthTests(unittest.TestCase):
                 with self.assertRaisesRegex(sm.Failure,'revoked'):sm.oauth_create_zone_token('temporary-oauth',zone)
                 self.assertFalse((folder/'cloudflare.json').exists())
         self.assertIn((endpoint+'/'+'f'*32,'DELETE'),calls)
+
+
+class OriginMobileTests(unittest.TestCase):
+    ranges = {"ipv4_cidrs": ["173.245.48.0/20"], "ipv6_cidrs": ["2606:4700::/32"]}
+
+    def test_dns_legacy_records_migrate_both_hosts_without_adoption(self):
+        s = state()
+        rows = {name: {"id": str(i), "type": "A", "name": name, "content": s["public_ip"],
+                       "ttl": 300, "proxied": False} for i, name in enumerate((s["panel"], s["proxy"]), 1)}
+        s["owned_dns"] = [{"zone": s["zone"], "zone_id": "zone", "id": "1", "record": dict(rows[s["panel"]])}]
+        writes = []
+        def cf(token, path, method="GET", body=None):
+            row = next(r for r in rows.values() if path.endswith("/" + r["id"]))
+            if method == "PATCH":
+                writes.append((row["name"], body))
+                row.update(body)
+            return dict(row)
+        with patch.object(sm, "dns_records", side_effect=lambda s,t,z,n:[dict(rows[n])]), \
+             patch.object(sm, "cf", side_effect=cf), patch.object(sm, "save_state"):
+            sm.create_dns_records(s,s,"fake","zone")
+            self.assertEqual(len(writes), 2)
+            self.assertTrue(all(body == {"proxied":True,"ttl":1} for _, body in writes))
+            self.assertEqual(len(s["owned_dns"]), 1)
+            self.assertTrue(s["owned_dns"][0]["record"]["proxied"])
+            sm.create_dns_records(s,s,"fake","zone")
+            self.assertEqual(len(writes), 2)
+
+    def test_new_dns_never_creates_dns_only_even_on_legacy_state(self):
+        s = state()
+        with patch.object(sm, "dns_records", return_value=[]):
+            self.assertTrue(all(r["proxied"] is True for r in sm.dns_plan(s,"fake","zone")))
+
+    def test_cf_ranges_require_both_global_families(self):
+        self.assertEqual(sm.cf_networks(self.ranges), self.ranges)
+        for bad in ({}, {"ipv4_cidrs": ["0.0.0.0/0"], "ipv6_cidrs": ["2606:4700::/32"]},
+                    {"ipv4_cidrs": ["10.0.0.0/8"], "ipv6_cidrs": ["2606:4700::/32"]},
+                    {"ipv4_cidrs": ["173.245.48.0/20"], "ipv6_cidrs": []}):
+            with self.assertRaises((sm.Failure,ValueError)):
+                sm.cf_networks(bad)
+
+    def test_origin_guard_scopes_web_ports_before_dnat(self):
+        with patch.object(sm,"origin_chain_owned",return_value=False), patch.object(sm,"ok",return_value=False):
+            body=sm.origin_rules("iptables",self.ranges["ipv4_cidrs"])
+        self.assertIn("*mangle",body)
+        self.assertIn("-I PREROUTING 1 ! -i lo -p tcp -m multiport --dports 80,443",body)
+        self.assertIn("--dst-type LOCAL",body)
+        self.assertIn("-s 173.245.48.0/20",body)
+        self.assertTrue(body.strip().endswith("-j DROP\nCOMMIT"))
+        self.assertNotIn("-F PREROUTING",body)
+        self.assertNotIn("--dports 22",body)
+
+    def test_origin_guard_refresh_prevalidates_both_families(self):
+        from contextlib import nullcontext
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"ranges.json"; calls=[]
+            def run(*a,**kw):
+                if a[0].endswith("-restore"):
+                    calls.append((a[0],"--test" in a,"--noflush" in a))
+                return ""
+            with patch.object(sm,"security_lock",return_value=nullcontext()), patch.object(sm,"origin_ranges_file",return_value=path), \
+                 patch.object(sm,"request",return_value={"success":True,"result":self.ranges}), patch.object(sm.shutil,"which",return_value="/bin/tool"), \
+                 patch.object(sm,"origin_rules",return_value="*mangle\nCOMMIT\n"), patch.object(sm,"ok",return_value=True), patch.object(sm,"run",side_effect=run):
+                sm.origin_guard_apply(refresh=True)
+            self.assertEqual(calls,[("iptables-restore",True,True),("ip6tables-restore",True,True),("iptables-restore",False,True),("ip6tables-restore",False,True)])
+            self.assertEqual(json.loads(path.read_text()),self.ranges)
+
+    def test_edge_resolution_never_uses_origin(self):
+        def answer(ip): return (2,1,6,"",(ip,443))
+        with patch.object(sm.socket,"getaddrinfo",return_value=[answer("173.245.48.10")]):
+            self.assertEqual(str(sm.edge_addresses("node.example.com",self.ranges)[0]),"173.245.48.10")
+        with patch.object(sm.socket,"getaddrinfo",return_value=[answer("173.245.48.10"),answer("203.0.113.8")]):
+            with self.assertRaisesRegex(sm.Failure,"no direct connection attempted"):
+                sm.edge_addresses("node.example.com",self.ranges)
+
+    def test_vless_data_probe_checks_authenticated_http_response(self):
+        import io
+        s=state(); sent=[]
+        class Socket:
+            def sendall(self,frame): sent.append(frame)
+        response=b"\x00\x00HTTP/1.1 200 OK\r\n"
+        sock=Socket()
+        self.assertEqual(sm.probe_vless_data(sock,io.BytesIO(bytes([0x82,len(response)])+response),s["client_uuid"]),"HTTP/1.1 200 OK")
+        frame=sent[0];mask=frame[2:6];decoded=bytes(x^mask[i%4] for i,x in enumerate(frame[6:]))
+        self.assertEqual(decoded[1:17],sm.uuid.UUID(s["client_uuid"]).bytes)
+        self.assertIn(b"example.com",decoded)
+        self.assertIn(b"GET / HTTP/1.1",decoded)
+
+    def test_mobile_uri_remains_standard_tls_ws(self):
+        from urllib.parse import urlsplit, parse_qs
+        s=state(); u=urlsplit(sm.client_uri(s)); q=parse_qs(u.query)
+        self.assertEqual(u.hostname,s["proxy"])
+        self.assertEqual(q["security"],["tls"])
+        self.assertEqual(q["type"],["ws"])
+        self.assertEqual(q["alpn"],["http/1.1"])
+        self.assertNotIn("allowInsecure",q)
+        self.assertNotIn("flow",q)
+        self.assertEqual(q["path"],[s["ws_path"]])
+
+    def test_mobile_proxy_upgrades_without_disabling_tls(self):
+        s=state(); row={"id":1,"domain_names":[s["proxy"]],"forward_host":"xui","forward_port":sm.INBOUND_PORT,
+                        "forward_scheme":"https","allow_websocket_upgrade":True,"enabled":True,
+                        "advanced_config":sm.upstream_tls_config(s,sm.INBOUND_PORT,mobile=False)}
+        writes=[]
+        def npm(path,token,method="GET",data=None):
+            if path=="/nginx/proxy-hosts": return [row]
+            if method=="PUT": writes.append(dict(data));row.update(data)
+            return row
+        with patch.object(sm,"npm_auth",return_value="fake"),patch.object(sm,"npm_call",side_effect=npm), \
+             patch.object(sm,"compose"),patch.object(sm,"verify_origin"):
+            sm.mobile_proxy_upgrade(s);sm.mobile_proxy_upgrade(s)
+        self.assertEqual(len(writes),1)
+        self.assertIn("proxy_ssl_verify on;",row["advanced_config"])
+        self.assertIn("proxy_read_timeout 3600s;",row["advanced_config"])
+        self.assertIn("proxy_buffering off;",row["advanced_config"])
+
+    def test_mobile_xray_preserves_client_and_path(self):
+        s=state(); row={"id":9,"port":sm.INBOUND_PORT,"remark":"renamed-by-user","protocol":"vless","enable":True,
+                        "settings":json.dumps({"decryption":"none","clients":[{"id":s["client_uuid"],"enable":True,"flow":""}]}),
+                        "streamSettings":json.dumps({"network":"ws","security":"tls","tlsSettings":{"alpn":["http/1.1"]},
+                                                     "wsSettings":{"path":s["ws_path"],"headers":{}}}),"sniffing":"{}"}
+        original=row["settings"]; writes=[]
+        def call(path,method="GET",data=None,csrf=None):
+            if path.endswith("/inbounds/list"): return [row]
+            if "/inbounds/update/" in path: writes.append(data);row.update(data)
+        with patch.object(sm,"xui_session",return_value=(call,"fake")),patch.object(sm,"verify_origin"):
+            sm.mobile_xray_upgrade(s);sm.mobile_xray_upgrade(s)
+        self.assertEqual(len(writes),1)
+        self.assertEqual(row["settings"],original)
+        stream=json.loads(row["streamSettings"])
+        self.assertEqual(stream["wsSettings"]["heartbeatPeriod"],30)
+        self.assertEqual(stream["wsSettings"]["path"],s["ws_path"])
+        self.assertEqual(stream["security"],"tls")
+        self.assertEqual(row["remark"],"renamed-by-user")
+
+    def test_cloudflare_websocket_toggle_only_when_needed(self):
+        state={"value":"off","editable":True}; writes=[]
+        def cf(token,path,method="GET",body=None):
+            if method=="PATCH": writes.append(body);state.update(body)
+            return dict(state)
+        with patch.object(sm,"cf",side_effect=cf):
+            sm.ensure_cloudflare_websockets("fake","zone");sm.ensure_cloudflare_websockets("fake","zone")
+        self.assertEqual(writes,[{"value":"on"}])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.2.4"
+VERSION = "2.3.0"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -705,7 +705,7 @@ def new_state(public_ip=None, mode="advanced"):
     ip = detect_public_ipv4(public_ip)
     # Resolve the administrative email after authenticating with Cloudflare.
     email = None
-    proxied = True if mode == "simple" else yes("Enable Cloudflare orange-cloud proxy for the client hostname?")
+    proxied = True  # Both managed hostnames must remain behind Cloudflare.
     ssh_guard = True if mode == "simple" else ask("Install an SSH Fail2ban jail if not already installed? (y/n)", "y").lower() in {"y", "yes"}
     ports = {}
     if mode == "advanced":
@@ -735,23 +735,27 @@ def dns_records(s, token, zone_id, name):
 
 
 def dns_plan(s, token, zone_id):
-    """No overwrite or deletion of unrelated records, even on a failed/resumed run."""
+    """Create proxied records or enable proxy on exact matching managed A records."""
     plan = []
-    for name, proxied in [(s.get("panel"), False), (s.get("proxy"), s["proxied"])]:
+    for name in (s.get("panel"), s.get("proxy")):
         if not name:
             continue
         records = dns_records(s, token, zone_id, name)
         require(len(records) < 100, f"Too many DNS records at {name}; inspect manually.")
         want = {"type": "A", "name": name, "content": s["public_ip"],
-                "ttl": 1, "proxied": proxied}
+                "ttl": 1, "proxied": True}
         conflicting = [r for r in records if r["type"] in ("A", "AAAA", "CNAME")]
         if not conflicting:
             plan.append(want)
         else:
             require(len(conflicting) == 1 and
                     all(conflicting[0].get(key) == want[key]
-                        for key in ("type", "content", "proxied")),
+                        for key in ("type", "content")),
                     f"DNS conflict at {name}; resolve it manually (nothing overwritten).")
+            require(conflicting[0].get("proxied") in (True, False), f"Unknown proxy state at {name}.")
+            if not conflicting[0]["proxied"]:
+                require(conflicting[0].get("id"), f"Missing record ID for {name}.")
+                plan.append(dict(want, _update_id=conflicting[0]["id"]))
     return plan
 
 
@@ -1220,7 +1224,7 @@ def simple_ssl_zone_check(s, dns_token, zone_id):
     records = cf(dns_token, f"/zones/{zone_id}/dns_records?proxied=true&per_page=100&page=1")
     require(isinstance(records, list) and len(records) < 100 and
             all(isinstance(r, dict) and r.get("proxied") is True
-                and r.get("type") == "A" and r.get("name") == s["proxy"]
+                and r.get("type") == "A" and r.get("name") in (s.get("panel"), s.get("proxy"))
                 and r.get("content") == s["public_ip"] for r in records),
             "Simple Install cannot safely change this zone to Full (strict): "
             "other proxied DNS records exist or could not be verified. "
@@ -1233,7 +1237,7 @@ def cloudflare_ssl_plan(s, dns_token, zone_id):
     A separate settings token is optional and is never handed to NPM.
     Verified tokens are stored locally in the root-only credential store.
     """
-    if not s.get("proxy") or not s.get("proxied"):
+    if not (s.get("panel") or s.get("proxy")):
         return None
     token = dns_token
     ssl_path = f"/zones/{zone_id}/settings/ssl"
@@ -1691,7 +1695,8 @@ def setup_xui(s):
             "port": INBOUND_PORT, "protocol": "vless",
             "settings": json.dumps({"clients": [client], "decryption": "none", "fallbacks": []}),
             "streamSettings": json.dumps({"network": "ws", "security": "none",
-                                            "wsSettings": {"path": s["ws_path"], "headers": {}}}),
+                                            "wsSettings": {"path": s["ws_path"], "headers": {},
+                                                           "acceptProxyProtocol": False, "heartbeatPeriod": 30}}),
             "sniffing": json.dumps({"enabled": False, "destOverride": []}),
             "shareAddrStrategy": "custom", "shareAddr": s["proxy"],
         }
@@ -1876,13 +1881,112 @@ CERT_MOUNT = "/root/cert/sermake/current"
 CERT_TIMER = Path("/etc/systemd/system/sermake-certificate-sync.timer")
 CERT_SERVICE = Path("/etc/systemd/system/sermake-certificate-sync.service")
 
-def upstream_tls_config(s, port):
+def upstream_tls_config(s, port, *, mobile=True):
     name = fqdn(s["panel"] if port == PANEL_PORT else s["proxy"])
-    return ("proxy_ssl_server_name on;\n"
+    config = ("proxy_ssl_server_name on;\n"
             f"proxy_ssl_name {name};\n"
             "proxy_ssl_verify on;\n"
             "proxy_ssl_verify_depth 3;\n"
             "proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;")
+    if mobile and port == INBOUND_PORT:
+        config += ("\nproxy_read_timeout 3600s;\nproxy_send_timeout 3600s;"
+                   "\nproxy_buffering off;\nproxy_request_buffering off;\nproxy_socket_keepalive on;")
+    return config
+
+
+def mobile_xray_upgrade(s):
+    """Update only the managed WS transport; preserve clients and credentials."""
+    call, csrf = xui_session(s)
+    prefix = "/panel/api"
+    old = None
+    changed = False
+    try:
+        rows = [r for r in call(prefix + "/inbounds/list") if r.get("port") == INBOUND_PORT]
+        require(len(rows) == 1, "Managed inbound is not unique.")
+        inbound = dict(rows[0])
+        # UUID/path/port/protocol identify our inbound even if the display remark was renamed.
+        validate_xui_inbound(s, dict(inbound, remark="servermaker-ws"))
+        cfg = xui_json_object(inbound["settings"], "settings")
+        require(cfg.get("decryption") == "none" and any(c.get("id") == s["client_uuid"] and not c.get("flow") for c in cfg["clients"]),
+                "Managed VLESS client requires standard no-flow/no-encryption settings.")
+        transport = xui_json_object(inbound["streamSettings"], "streamSettings")
+        require(transport.get("security") == "tls", "Managed inbound must use TLS.")
+        ws = dict(transport["wsSettings"])
+        require(not ws.get("acceptProxyProtocol"), "Custom PROXY protocol enabled; inspect manually.")
+        if ws.get("heartbeatPeriod") == 30:
+            return
+        require(ws.get("heartbeatPeriod") in (0, None), "Custom WebSocket heartbeat; inspect manually.")
+        old = dict(inbound)
+        for key in ("settings", "streamSettings", "sniffing"):
+            if not isinstance(old.get(key), str):
+                old[key] = json.dumps(old.get(key) or {})
+        ws.update(heartbeatPeriod=30, acceptProxyProtocol=False)
+        transport = dict(transport, wsSettings=ws)
+        update = dict(old, streamSettings=json.dumps(transport))
+        changed = True
+        call(prefix + f"/inbounds/update/{inbound['id']}", "POST", update, csrf)
+        call(prefix + "/server/restartXrayService", "POST", {}, csrf)
+        wait_for("WebSocket after Xray update", lambda: verify_origin(s), seconds=60)
+        current = next(r for r in call(prefix + "/inbounds/list") if r.get("id") == inbound["id"])
+        require(xui_json_object(current["streamSettings"], "streamSettings")["wsSettings"].get("heartbeatPeriod") == 30,
+                "3x-ui did not persist the WebSocket heartbeat.")
+    except (Failure, OSError, ValueError, StopIteration, KeyboardInterrupt):
+        if changed and old:
+            try:
+                call(prefix + f"/inbounds/update/{old['id']}", "POST", old, csrf)
+                call(prefix + "/server/restartXrayService", "POST", {}, csrf)
+                wait_for("restored WebSocket", lambda: verify_origin(s), seconds=60)
+            except (Failure, OSError):
+                note("Xray rollback could not be verified; inspect the managed inbound.", important=True)
+        raise
+    finally:
+        try:
+            call("/logout", "POST", {}, csrf)
+        except Failure:
+            pass
+
+
+def mobile_proxy_upgrade(s):
+    """Upgrade only exact managed node hosts. Retain UUID, path, TLS and custom locations."""
+    token = npm_auth(s)
+    changes = []
+    try:
+        for d in [s] + [x for x in s.get("domains", []) if x.get("phase") == "complete"]:
+            name = d.get("proxy")
+            if not name:
+                continue
+            rows = [r for r in npm_call("/nginx/proxy-hosts", token) if name in r.get("domain_names", [])]
+            require(len(rows) == 1, f"Client proxy is not unique: {name}")
+            row = rows[0]
+            require(row.get("domain_names") == [name] and row.get("forward_host") == "xui"
+                    and row.get("forward_port") == INBOUND_PORT and row.get("forward_scheme") == "https"
+                    and row.get("allow_websocket_upgrade") and row.get("enabled"),
+                    f"Client proxy differs from managed settings: {name}")
+            target = upstream_tls_config(s, INBOUND_PORT)
+            old = row.get("advanced_config")
+            if old == target:
+                continue
+            require(old == upstream_tls_config(s, INBOUND_PORT, mobile=False),
+                    f"Custom client proxy configuration at {name}; inspect manually.")
+            path = f"/nginx/proxy-hosts/{row['id']}"
+            changes.append((path, old))
+            try:
+                npm_call(path, token, "PUT", {"advanced_config": target})
+            except Failure as exc:
+                if exc.http_status not in (502, 503, 504):
+                    raise
+                wait_for("NPM API readiness", npm_ready, seconds=45)
+            require(npm_call(path, token).get("advanced_config") == target, "NPM did not save mobile proxy settings.")
+        compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
+        wait_for("local origin after mobile proxy update", lambda: verify_origin(s), seconds=60)
+    except (Failure, OSError, KeyboardInterrupt) as exc:
+        for path, old in reversed(changes):
+            try:
+                npm_call(path, token, "PUT", {"advanced_config": old})
+            except (Failure, OSError):
+                note("NPM rollback could not be confirmed; inspect the proxy before retrying.", important=True)
+        raise
+
 
 def npm_auth(s):
     token = npm_call("/tokens", method="POST",
@@ -2411,27 +2515,170 @@ def verify_panel(s, hostname):
         f'https://{hostname}{s["panel_path"]}', "-o", "/dev/null", quiet=True)
 
 
-def verify_ws(s, hostname):
-    # Verify a real TLS WebSocket HTTP upgrade to the inbound, not just a TCP port.
+def verify_ws(s, hostname, *, address="127.0.0.1", data=False):
+    # Test the RFC 6455 handshake and validate the TLS peer even on loopback.
     context = ssl.create_default_context()
+    context.set_alpn_protocols(["http/1.1"])
     try:
-        with socket.create_connection(("127.0.0.1", 443), timeout=10) as raw:
+        with socket.create_connection((address, 443), timeout=10) as raw:
             with context.wrap_socket(raw, server_hostname=hostname) as sock:
-                import base64
                 key = base64.b64encode(secrets.token_bytes(16)).decode()
                 msg = (f'GET {s["ws_path"]} HTTP/1.1\r\nHost: {hostname}\r\n'
                        f'Upgrade: websocket\r\nConnection: Upgrade\r\n'
                        f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n')
                 sock.sendall(msg.encode("ascii"))
-                result = b""
-                while b"\r\n\r\n" not in result and len(result) < 65536:
-                    chunk = sock.recv(4096)
-                    if not chunk:
-                        break
-                    result += chunk
-                require(result.startswith(b"HTTP/1.1 101 "), "TLS WebSocket upgrade failed.")
+                with sock.makefile("rb") as stream:
+                    status = stream.readline(4096)
+                    require(status.startswith(b"HTTP/1.1 101 "), "TLS WebSocket upgrade failed (HTTP " + (status.split()[1].decode("ascii", errors="replace") if len(status.split()) > 1 and status.split()[1].isdigit() else "unknown") + ").")
+                    headers = {}
+                    for _ in range(100):
+                        line = stream.readline(4096)
+                        if line == b"\r\n":
+                            break
+                        name, sep, value = line.partition(b":")
+                        require(sep and len(line) < 4096, "Invalid WebSocket handshake response.")
+                        headers[name.lower()] = value.strip()
+                    else:
+                        raise Failure("Too many WebSocket response headers.")
+                    accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+                    require(headers.get(b"sec-websocket-accept") == accept, "WebSocket accept key mismatch.")
+                    if data:
+                        return probe_vless_data(sock, stream, s["client_uuid"])
     except OSError as e:
-        raise Failure(f"Origin TLS/WebSocket test failed: {type(e).__name__}") from None
+        raise Failure(f"TLS/WebSocket test failed: {type(e).__name__}") from None
+
+
+def edge_addresses(name, ranges):
+    """Never attempt an external connection to a non-Cloudflare address."""
+    networks = [ipaddress.ip_network(x) for addresses in ranges.values() for x in addresses]
+    try:
+        answers = {ipaddress.ip_address(row[4][0]) for row in socket.getaddrinfo(fqdn(name), 443, type=socket.SOCK_STREAM)}
+    except OSError:
+        raise Failure(f"Public DNS lookup failed: {name}") from None
+    require(answers and all(any(ip in network for network in networks) for ip in answers),
+            f"Public DNS for {name} has a non-Cloudflare address; no direct connection attempted.")
+    return sorted(answers, key=lambda x: (x.version, int(x)))
+
+
+def websocket_binary_frame(payload, opcode=2):
+    mask = secrets.token_bytes(4)
+    require(len(payload) < 126, "Diagnostic frame too large.")
+    return bytes([0x80 | opcode, 0x80 | len(payload)]) + mask + bytes(x ^ mask[i % 4] for i, x in enumerate(payload))
+
+
+def exact_read(stream, size):
+    result = stream.read(size)
+    require(len(result) == size, "Remote connection closed during diagnostic data transfer.")
+    return result
+
+
+def probe_vless_data(sock, stream, client):
+    # Authenticated TCP request through the managed VLESS/WS inbound to a public
+    # HTTP test endpoint. Never send panel credentials or test directly to origin.
+    dest = b"example.com"
+    header = b"\x00" + uuid.UUID(client).bytes + b"\x00\x01\x00\x50\x02" + bytes([len(dest)]) + dest
+    sock.sendall(websocket_binary_frame(header + b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"))
+    data = b""
+    for _ in range(32):
+        head = exact_read(stream, 2)
+        size = head[1] & 127
+        require(not head[1] & 128, "Unexpected masked server WebSocket frame.")
+        if size in (126, 127):
+            size = int.from_bytes(exact_read(stream, 2 if size == 126 else 8), "big")
+        require(size <= 1024 * 1024, "Oversize diagnostic response.")
+        payload = exact_read(stream, size)
+        opcode = head[0] & 15
+        if opcode == 9:
+            sock.sendall(websocket_binary_frame(payload, opcode=10))
+            continue
+        require(opcode != 8, "WebSocket closed before VLESS returned application data.")
+        if opcode not in (0, 2):
+            continue
+        data += payload
+        if len(data) >= 2:
+            require(data[0] == 0, "Invalid VLESS response version.")
+            app = data[2 + data[1]:]
+            if app.startswith(b"HTTP/1.") and b"\r\n" in app:
+                return app.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+        require(len(data) <= 65536, "Unexpected VLESS application response.")
+    raise Failure("VLESS data response did not contain an HTTP status line.")
+
+
+def edge_test(s, hostname, *, data=False):
+    ranges = cf_networks(json.loads(read_private_text(origin_ranges_file())))
+    addresses = edge_addresses(hostname, ranges)
+    # The origin listens only on IPv4, but Cloudflare can serve IPv6 clients as well.
+    # A server lacking IPv6 egress cannot establish an IPv6 test; do not mark it verified.
+    errors = []
+    for address in [next((x for x in addresses if x.version == 4), None), next((x for x in addresses if x.version == 6), None)]:
+        if address is None:
+            continue
+        try:
+            result = verify_ws(s, hostname, address=str(address), data=data)
+            note(f"Cloudflare IPv{address.version}: {'VLESS data ' + result if data else 'WS 101'} verified ({hostname}).")
+        except Failure as exc:
+            errors.append((address.version, str(exc)))
+            note(f"Cloudflare IPv{address.version}: {str(exc)}", important=True)
+    require(len(errors) < len({x.version for x in addresses}), f"Cloudflare WebSocket test failed for {hostname}; inspect edge and origin logs.")
+    return errors
+
+
+def verify_public(s, *, data=False):
+    for domain in [s] + [d for d in s.get("domains", []) if d.get("phase") == "complete"]:
+        ranges = cf_networks(json.loads(read_private_text(origin_ranges_file())))
+        if domain.get("panel"):
+            # Pin the tested address to an official Cloudflare edge; no origin fallback.
+            addrs = edge_addresses(domain["panel"], ranges)
+            selected = next((x for x in addrs if x.version == 4), addrs[0])
+            ip = str(selected) if selected.version == 4 else f"[{selected}]"
+            run("curl", "--fail", "--silent", "--show-error", "--max-time", "20", "--noproxy", "*",
+                "--resolve", f"{domain['panel']}:443:{ip}", f"https://{domain['panel']}{s['panel_path']}", "-o", "/dev/null", quiet=True)
+        if domain.get("proxy"):
+            edge_test(s, domain["proxy"], data=data)
+
+
+def mobile_diagnostics(s):
+    banner("Cloudflare / mobile diagnostics")
+    field("Origin guard", "Installed" if origin_guard_status() else "Missing or unverified")
+    failure = None
+    try:
+        verify_origin(s)
+        note("Local TLS and WebSocket upgrade passed.")
+        verify_public(s, data=True)
+    except (Failure, OSError, ValueError) as exc:
+        failure = exc
+        note("Connection diagnostic failed: " + str(exc), important=True)
+    note("This is a server-side protocol/data test; an actual iPhone/Android network test is still required.")
+    # Print only status summaries, not client identifiers, URLs, or IP addresses.
+    for path in sorted((ROOT / "npm/data/logs").glob("proxy-host-*_access.log")):
+        try:
+            with path.open("rb") as f:
+                f.seek(max(0, path.stat().st_size - 65536))
+                lines = f.read().decode(errors="replace").splitlines()
+            statuses = {}
+            for line in lines:
+                match = re.search(r'"(?:GET|POST|HEAD|PUT|DELETE|OPTIONS|PATCH) [^"]*"\s+(\d{3})\b', line)
+                if not match:
+                    # NPM custom format: [date] - upstream_status status - method ...
+                    match = re.search(r"^\[[^]]+\]\s+-\s+(?:\d{3}|-)\s+(\d{3})\s+-", line)
+                if match:
+                    statuses[match[1]] = statuses.get(match[1], 0) + 1
+            print(f"  {path.name}: {json.dumps(statuses, sort_keys=True)}")
+        except OSError:
+            continue
+    for path in sorted((ROOT / "npm/data/logs").glob("proxy-host-*_error.log")):
+        try:
+            with path.open("rb") as f:
+                f.seek(max(0, path.stat().st_size - 65536))
+                content = f.read().decode(errors="replace").lower()
+            counts = {word: content.count(word) for word in ("upstream timed out", "connection refused", "prematurely closed", "certificate verify failed", "connection reset by peer")}
+            print(f"  {path.name}: {json.dumps(counts)}")
+        except OSError:
+            continue
+    if failure:
+        raise Failure("Mobile connection test incomplete; see the status summaries above.")
+
+
 
 
 def verify_origin(s):
@@ -2449,7 +2696,7 @@ def client_uri(s, hostname=None):
     hostname = hostname or s["proxy"]
     query = urllib.parse.urlencode({"encryption": "none", "security": "tls",
                                     "sni": hostname, "type": "ws", "host": hostname,
-                                    "path": s["ws_path"]})
+                                    "path": s["ws_path"], "alpn": "http/1.1"})
     tag = urllib.parse.quote("ServerMaker-" + hostname, safe="")
     return f'vless://{s["client_uuid"]}@{hostname}:443?{query}#{tag}'
 
@@ -2515,6 +2762,7 @@ def domain_targets(domain):
 def add_domain(s):
     """Add an independent DNS/SSL pair; preserve the primary host and UUID."""
     require(s["phase"] == "complete", "Complete initial provisioning first.")
+    require(origin_guard_status(), "Apply origin protection (menu 13) before adding domains.")
     domains = s.setdefault("domains", [])
     pending = [x for x in domains if x["phase"] != "complete"]
     require(len(pending) <= 1, "Multiple incomplete domain operations; inspect state.")
@@ -2535,7 +2783,7 @@ def add_domain(s):
         for x in domains:
             existing.update(name for name, _ in domain_targets(x))
         require(not existing.intersection(names), "This hostname is already managed.")
-        proxied = bool(proxy and yes("Enable Cloudflare orange cloud for the additional client hostname?"))
+        proxied = True
         d = {"zone": zone, "panel": panel, "proxy": proxy, "proxied": proxied,
              "public_ip": s["public_ip"], "phase": "pending"}
     token, zone_id = dns_token_for(d["zone"])
@@ -2566,7 +2814,10 @@ def add_domain(s):
             verify_ws(s, d["proxy"])
     wait_for("additional domain HTTPS/WebSocket", verify, seconds=120)
     cloudflare_ssl_apply(d, zone_id, ssl_plan)
+    if d.get("proxy"):
+        ensure_cloudflare_websockets(ssl_plan["token"] if ssl_plan else token, zone_id)
     create_dns_records(s, d, token, zone_id)
+    audit_origin_dns(s, d, token, zone_id)
     d["phase"] = "complete"
     save_state(s)
     write_results(s)
@@ -2642,6 +2893,151 @@ def docker_jumps():
                     "Unexpected existing ServerMaker jump; inspect firewall manually.")
             result.append(args)
     return result
+
+
+# Pre-DNAT filter: Docker's published ports bypass the normal UFW INPUT chain.
+# Separate, named chains in the IPv4 and IPv6 mangle tables; never flush a host table.
+ORIGIN_CHAIN = "SMK-ORIGIN"
+ORIGIN_MARK = "SERMAKE-origin-v1"
+ORIGIN_SERVICE = Path("/etc/systemd/system/sermake-origin.service")
+ORIGIN_REFRESH = Path("/etc/systemd/system/sermake-origin-refresh.service")
+ORIGIN_TIMER = Path("/etc/systemd/system/sermake-origin-refresh.timer")
+
+
+def cf_networks(data):
+    require(isinstance(data, dict), "Invalid Cloudflare IP range response.")
+    ranges = {}
+    for key, version in (("ipv4_cidrs", 4), ("ipv6_cidrs", 6)):
+        raw = data.get(key)
+        require(isinstance(raw, list) and 1 <= len(raw) <= 256, "Cloudflare IP range list is empty or invalid.")
+        rows = [ipaddress.ip_network(x, strict=True) for x in raw]
+        require(all(r.version == version and r.is_global and r.prefixlen >= (8 if version == 4 else 19)
+                    for r in rows), "Cloudflare IP range response contains an unsafe network.")
+        ranges[key] = sorted(set(str(r) for r in rows))
+    return ranges
+
+
+def origin_ranges_file():
+    return ROOT / "security" / "cloudflare-ranges.json"
+
+
+def origin_jump():
+    return ["!", "-i", "lo", "-p", "tcp", "-m", "multiport", "--dports", "80,443",
+            "-m", "addrtype", "--dst-type", "LOCAL", "-m", "comment", "--comment", ORIGIN_MARK, "-j", ORIGIN_CHAIN]
+
+
+def origin_ipt(binary, *args, capture=False):
+    return run(binary, "-w", "10", "-t", "mangle", *args, capture=capture, quiet=not capture, timeout=30)
+
+
+def origin_chain_owned(binary):
+    if not ok(binary, "-w", "10", "-t", "mangle", "-S", ORIGIN_CHAIN):
+        return False
+    rows = [shlex.split(line) for line in origin_ipt(binary, "-S", ORIGIN_CHAIN, capture=True).splitlines() if line.startswith("-A ")]
+    require(rows and all(ORIGIN_MARK in r and r[:2] == ["-A", ORIGIN_CHAIN] for r in rows),
+            "Origin firewall chain name conflicts with unmanaged rules.")
+    return True
+
+
+def origin_rules(binary, ranges):
+    origin_chain_owned(binary)
+    hooked = ok(binary, "-w", "10", "-t", "mangle", "-C", "PREROUTING", *origin_jump())
+    lines = ["*mangle", f":{ORIGIN_CHAIN} - [0:0]", f"-F {ORIGIN_CHAIN}"]
+    if hooked:
+        # Move our own jump to the beginning, without changing unrelated rules.
+        lines.append("-D PREROUTING " + " ".join(origin_jump()))
+    lines.append("-I PREROUTING 1 " + " ".join(origin_jump()))
+    for cidr in ranges:
+        lines.append(f"-A {ORIGIN_CHAIN} -s {cidr} -m comment --comment {ORIGIN_MARK} -j RETURN")
+    lines += [f"-A {ORIGIN_CHAIN} -m comment --comment {ORIGIN_MARK} -j DROP", "COMMIT", ""]
+    return "\n".join(lines)
+
+
+def origin_guard_apply(*, refresh=False):
+    """Use a verified cache on boot; on refresh, never replace it with an empty list."""
+    with security_lock():
+        path = origin_ranges_file()
+        if refresh:
+            reply = request(CLOUDFLARE + "/ips", timeout=20)
+            require(reply.get("success") is True, "Cloudflare IP ranges could not be verified; existing policy retained.")
+            ranges = cf_networks(reply.get("result"))
+        else:
+            ranges = cf_networks(json.loads(read_private_text(path)))
+        # Prepare both tables before any commit; iptables-restore changes each table atomically.
+        with tempfile.TemporaryDirectory(prefix="sermake-origin-") as temp:
+            files = []
+            for binary, key in (("iptables", "ipv4_cidrs"), ("ip6tables", "ipv6_cidrs")):
+                require(shutil.which(binary) and shutil.which(binary + "-restore"), "Origin firewall requires IPv4 and IPv6 netfilter tools.")
+                file = Path(temp) / binary
+                atomic_text(file, origin_rules(binary, ranges[key]))
+                run(binary + "-restore", "-w", "10", "--test", "--noflush", file, quiet=True, timeout=30)
+                files.append((binary, file))
+            for binary, file in files:
+                run(binary + "-restore", "-w", "10", "--noflush", file, quiet=True, timeout=30)
+                require(ok(binary, "-w", "10", "-t", "mangle", "-C", "PREROUTING", *origin_jump()),
+                        "Origin firewall jump not installed.")
+        if refresh:
+            atomic_text(path, json.dumps(ranges))
+
+
+def origin_units():
+    return {
+        ORIGIN_SERVICE: "[Unit]\nDescription=SERMAKE origin firewall\nBefore=docker.service\nAfter=local-fs.target ufw.service\n\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/servermaker --origin-guard\nRemainAfterExit=yes\n\n[Install]\nWantedBy=multi-user.target docker.service\n",
+        ORIGIN_REFRESH: "[Unit]\nDescription=SERMAKE Cloudflare IP range refresh\nAfter=network-online.target sermake-origin.service\nWants=network-online.target\n\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/servermaker --refresh-origin-guard\n",
+        ORIGIN_TIMER: "[Unit]\nDescription=SERMAKE Cloudflare allowlist refresh timer\n\n[Timer]\nOnBootSec=10min\nOnUnitActiveSec=1h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n",
+    }
+
+
+def install_origin_guard():
+    for path, body in origin_units().items():
+        require(not path.is_symlink() and (not path.exists() or path.read_text() == body),
+                "Existing origin firewall service conflicts; inspect manually.")
+    origin_guard_apply(refresh=True)
+    require(origin_guard_status(), "Cloudflare origin firewall rules did not verify.")
+    for path, body in origin_units().items():
+        atomic_text(path, body, 0o644)
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "--now", ORIGIN_SERVICE.name)
+    run("systemctl", "enable", "--now", ORIGIN_TIMER.name)
+    note("Origin web ports are restricted to official Cloudflare IP ranges (IPv4/IPv6).")
+
+
+def remove_origin_guard():
+    for path, body in origin_units().items():
+        require(not path.is_symlink() and (not path.exists() or path.read_text() == body), "Unknown origin firewall unit; refusing cleanup.")
+    if ORIGIN_TIMER.exists():
+        run("systemctl", "disable", "--now", ORIGIN_TIMER.name)
+    if ORIGIN_SERVICE.exists():
+        run("systemctl", "disable", "--now", ORIGIN_SERVICE.name)
+    for binary in ("iptables", "ip6tables"):
+        if shutil.which(binary) and origin_chain_owned(binary):
+            if ok(binary, "-w", "10", "-t", "mangle", "-C", "PREROUTING", *origin_jump()):
+                origin_ipt(binary, "-D", "PREROUTING", *origin_jump())
+            origin_ipt(binary, "-F", ORIGIN_CHAIN)
+            origin_ipt(binary, "-X", ORIGIN_CHAIN)
+    if any(path.exists() for path in origin_units()):
+        for path in origin_units():
+            path.unlink(missing_ok=True)
+        run("systemctl", "daemon-reload")
+
+
+def origin_guard_status():
+    try:
+        ranges = cf_networks(json.loads(read_private_text(origin_ranges_file())))
+        for binary, key in (("iptables", "ipv4_cidrs"), ("ip6tables", "ipv6_cidrs")):
+            if not origin_chain_owned(binary) or not ok(binary, "-w", "10", "-t", "mangle", "-C", "PREROUTING", *origin_jump()):
+                return False
+            jumps = [shlex.split(line) for line in origin_ipt(binary, "-S", "PREROUTING", capture=True).splitlines() if line.startswith("-A ")]
+            if not jumps or jumps[0][-2:] != ["-j", ORIGIN_CHAIN] or sum(r[-2:] == ["-j", ORIGIN_CHAIN] for r in jumps) != 1:
+                return False
+            rows = [shlex.split(line) for line in origin_ipt(binary, "-S", ORIGIN_CHAIN, capture=True).splitlines() if line.startswith("-A ")]
+            expected = [["-A", ORIGIN_CHAIN, "-s", cidr, "-m", "comment", "--comment", ORIGIN_MARK, "-j", "RETURN"] for cidr in ranges[key]]
+            expected.append(["-A", ORIGIN_CHAIN, "-m", "comment", "--comment", ORIGIN_MARK, "-j", "DROP"])
+            if rows != expected:
+                return False
+        return True
+    except (Failure, OSError, ValueError):
+        return False
 
 
 def docker_firewall_apply(allow_existing=False):
@@ -2841,6 +3237,8 @@ def secure_host(s, approved=False, interactive_keys=False):
     if previous:
         with stage(1, 1, "Checking existing host security"):
             local_security_probe(connection, ports, s)
+            if origin_ranges_file().exists():
+                origin_guard_apply()
         note("Existing SSH/firewall policy is working locally; login settings unchanged.")
         return
     log("Preserving existing SSH authentication and forwarding settings.")
@@ -2908,6 +3306,8 @@ def secure_host(s, approved=False, interactive_keys=False):
             reason = getattr(failure, "detail", None) or (str(failure) if isinstance(failure, Failure) else type(failure).__name__)
             raise Failure("SSH/firewall security could not be applied.", detail=reason,
                           recovery="Previous SSH and firewall settings restored; applications unaffected.")
+    if origin_ranges_file().exists():
+        origin_guard_apply()
     note("SSH handshake and firewall verified locally. Existing authentication retained.")
 
 def local_security_probe(connection, ports, s):
@@ -3021,13 +3421,95 @@ def register_secrets(s):
 
 
 def create_dns_records(s, domain, token, zone_id):
-    for record in dns_plan(domain, token, zone_id):
-        result = cf(token, f"/zones/{zone_id}/dns_records", "POST", record)
-        if isinstance(result, dict) and result.get("id"):
-            s.setdefault("owned_dns", []).append({"zone": domain["zone"], "zone_id": zone_id,
-                                                 "id": result["id"], "record": record})
-            save_state(s)
-        log(f"DNS created: {record['name']}")
+    for desired in dns_plan(domain, token, zone_id):
+        record = dict(desired)
+        update_id = record.pop("_update_id", None)
+        if update_id:
+            path = f"/zones/{zone_id}/dns_records/{update_id}"
+            current = cf(token, path)
+            require(all(current.get(k) == record[k] for k in ("name", "type", "content")),
+                    "DNS record changed during migration; no overwrite attempted.")
+            if current.get("proxied") is not True:
+                cf(token, path, "PATCH", {"proxied": True, "ttl": 1})
+            result = cf(token, path)
+            require(all(result.get(k) == record[k] for k in ("name", "type", "content", "proxied")),
+                    "Cloudflare did not confirm the proxied record.")
+            log(f"DNS proxy enabled: {record['name']}")
+        else:
+            result = cf(token, f"/zones/{zone_id}/dns_records", "POST", record)
+            if isinstance(result, dict) and result.get("id"):
+                s.setdefault("owned_dns", []).append({"zone": domain["zone"], "zone_id": zone_id,
+                                                     "id": result["id"], "record": record})
+                save_state(s)
+            log(f"DNS created: {record['name']}")
+    # Reconcile ownership after an interrupted migration, without adopting unrelated DNS.
+    for entry in s.get("owned_dns", []):
+        old = entry["record"]
+        if (entry["zone_id"] == zone_id and old.get("name") in (domain.get("panel"), domain.get("proxy"))
+                and old.get("type") == "A" and old.get("content") == s["public_ip"] and not old.get("proxied")):
+            current = cf(token, f"/zones/{zone_id}/dns_records/{entry['id']}")
+            if all(current.get(k) == old.get(k) for k in ("name", "type", "content")) and current.get("proxied") is True:
+                old.update(proxied=True, ttl=current.get("ttl", 1))
+    domain["proxied"] = True
+    save_state(s)
+
+
+def ensure_cloudflare_websockets(token, zone_id):
+    path = f"/zones/{zone_id}/settings/websockets"
+    setting = cf(token, path)
+    if setting.get("value") == "on":
+        return
+    require(setting.get("value") == "off" and setting.get("editable") is not False,
+            "Cloudflare WebSockets are unavailable; check zone settings.")
+    cf(token, path, "PATCH", {"value": "on"})
+    require(cf(token, path).get("value") == "on", "Cloudflare WebSockets were not enabled.")
+
+
+def secure_mobile_migration(s):
+    require(s["phase"] == "complete" and s.get("backend_tls"), "Complete end-to-end TLS provisioning first.")
+    require(not PENDING.exists(), "Wait for security rollback before migration.")
+    verify_managed_compose(s)
+    verify_origin(s)
+    domains = [s] + [d for d in s.get("domains", []) if d.get("phase") == "complete"]
+    if len(domains) != 1 + len(s.get("domains", [])):
+        note("Pending additional domains are not changed; resume them from Manage domains after migration.", important=True)
+    plans = []
+    for d in domains:
+        token, zone_id = dns_token_for(d["zone"])
+        dns_plan(d, token, zone_id)
+        plans.append((d, token, zone_id, cloudflare_ssl_plan(d, token, zone_id)))
+    # Existing DNS-only records become proxied before the firewall blocks direct web access.
+    for d, token, zone_id, plan in plans:
+        cloudflare_ssl_apply(d, zone_id, plan)
+        if d.get("proxy"):
+            ensure_cloudflare_websockets(plan["token"] if plan else token, zone_id)
+        create_dns_records(s, d, token, zone_id)
+    install_origin_guard()
+    for d, token, zone_id, plan in plans:
+        audit_origin_dns(s, d, token, zone_id)
+    mobile_xray_upgrade(s)
+    mobile_proxy_upgrade(s)
+    write_results(s)
+    try:
+        wait_for("Cloudflare public route", lambda: verify_public(s, data=True), seconds=90)
+    except Failure as exc:
+        note("Cloudflare data test not verified: " + str(exc), important=True)
+        note("Origin guard and orange cloud are retained; use mobile diagnostics after DNS propagation.", important=True)
+    note("Origin protection and mobile transport updated. Existing client UUIDs, hostnames and certificates retained.")
+
+
+def audit_origin_dns(s, domain, token, zone_id):
+    """Report unrelated public DNS records pointing at this origin; never alter them."""
+    managed = {name for d in [s] + s.get("domains", []) for name in (d.get("panel"), d.get("proxy")) if name}
+    for page in range(1, 101):
+        records = cf(token, f"/zones/{zone_id}/dns_records?per_page=100&page={page}")
+        require(isinstance(records, list), "Cloudflare DNS audit returned an invalid response.")
+        for row in records:
+            if row.get("name") not in managed and row.get("proxied") is not True and s["public_ip"] in str(row.get("content", "")):
+                note(f"Potential origin disclosure in unrelated DNS record: {row.get('name')} ({row.get('type')}); review manually.", important=True)
+        if len(records) < 100:
+            return
+    note("DNS audit incomplete: too many records; review the zone manually.", important=True)
 
 
 CITY_CODES = {"london":"lon", "frankfurt":"fra", "frankfurt am main":"fra", "amsterdam":"ams", "paris":"par",
@@ -3125,7 +3607,8 @@ def provision(release, public_ip=None):
                     configure_hostname(s)
                 except (Failure, OSError, ValueError) as exc:
                     log("Hostname unchanged: " + type(exc).__name__)
-            write_results(s)
+            with stage(1, 1, "Protecting origin and updating mobile transport"):
+                secure_mobile_migration(s)
             if not CONFIRMED.exists():
                 try:
                     secure_host(s, approved=True, interactive_keys=False)
@@ -3156,7 +3639,7 @@ def provision(release, public_ip=None):
         print(f"  Public IPv4       {s['public_ip']} (detected)")
         print(f"  Panel             https://{s['panel']}")
         print(f"  Client            {s['proxy']}  |  VLESS + WS + TLS")
-        print(f"  Cloudflare        {'Proxied client / Full (strict)' if s['proxied'] else 'DNS-only'}")
+        print("  Cloudflare        Proxied panel + client / Full (strict)")
         print(f"  Private ports     Panel {PANEL_PORT} / NPM {NPM_PORT} / Inbound {INBOUND_PORT}")
         print(f"  Fail2ban          {'Enabled' if s['ssh_guard'] else 'Skipped'}")
         print("  SSH / Firewall    Preserve SSH ports, automatic local checks and rollback")
@@ -3169,7 +3652,8 @@ def provision(release, public_ip=None):
     banner("Installing server")
     with stage(1, 8, "Installing Docker and Compose"):
         install_docker(release)
-    with stage(2, 8, "Downloading images and starting services"):
+    with stage(2, 8, "Protecting origin and starting services"):
+        install_origin_guard()
         prepare_stack(s)
     with stage(3, 8, "Configuring 3x-ui and initial client"):
         if s["phase"] in ("prepared", "panel-configured"):
@@ -3180,9 +3664,12 @@ def provision(release, public_ip=None):
     with stage(5, 8, "Enabling and checking end-to-end TLS"):
         wait_for("HTTPS and WebSocket origin", lambda: verify_origin(s), seconds=120)
         enable_backend_tls(s)
+        mobile_xray_upgrade(s)
     with stage(6, 8, "Configuring Cloudflare SSL and DNS"):
         cloudflare_ssl_apply(s, zone_id, ssl_plan)
+        ensure_cloudflare_websockets(ssl_plan["token"] if ssl_plan else token, zone_id)
         create_dns_records(s, s, token, zone_id)
+        audit_origin_dns(s, s, token, zone_id)
     with stage(7, 8, "Setting up Fail2ban"):
         optional_ssh_guard(s)
     with stage(8, 8, "Saving configuration and shell alias"):
@@ -3200,6 +3687,12 @@ def provision(release, public_ip=None):
         secure_host(s, approved=True, interactive_keys=False)
     except Failure as exc:
         show_failure(exc)
+    # UFW changes may recreate hooks; restore from the validated cache.
+    origin_guard_apply()
+    try:
+        wait_for("Cloudflare public route", lambda: verify_public(s, data=True), seconds=90)
+    except Failure as exc:
+        note("Public Cloudflare data test not verified: " + str(exc), important=True)
     print("\n" + style("  Installation summary", "bold"))
     print("  " + style("✓", "green") + " Applications / HTTPS / DNS: ready")
     print("  " + style("✓", "green") + " Panel & inbound TLS: verified")
@@ -3315,6 +3808,7 @@ def host_status(s):
     field("UFW / SSH", security_label())
     field("Fail2ban", "Active" if ok("systemctl", "is-active", "--quiet", "fail2ban") else "Inactive / unknown")
     field("Backend TLS", "Enabled" if s.get("backend_tls") else "Reverse proxy only")
+    field("Origin guard", "Installed (Cloudflare only)" if origin_guard_status() else "Missing / unverified")
     if s["phase"] == "complete":
         try:
             verify_origin(s)
@@ -3428,6 +3922,7 @@ def repair(s):
         compose("up", "-d", "--force-recreate")
     with stage(3, 3, "Checking origin"):
         wait_for("origin", lambda: verify_origin(s), seconds=120)
+        secure_mobile_migration(s)
     note("Repair finished. Existing client UUIDs, certificates and configuration retained.")
 
 
@@ -3532,6 +4027,8 @@ def cleanup_without_state(reset=False):
             ", ".join(resources[:12]) + ". No resources were removed; inspect ownership first.")
     require(not DOCKER_FIREWALL_UNIT.exists() and not DOCKER_FIREWALL_UNIT.is_symlink(),
             "State is missing but a Docker firewall persistence unit remains. Inspect before cleanup.")
+    require(not any(path.exists() or path.is_symlink() for path in origin_units()),
+            "Origin firewall unit remains without managed state; inspect manually.")
     if ROOT.exists():
         # Empty directories are safe to remove; rmdir fails closed if new data appears.
         ROOT.rmdir()
@@ -3589,6 +4086,7 @@ def cleanup(s, reset=False, confirmed=False):
             stop_tls_timer()
         if COMPOSE.exists():
             compose("down")
+        remove_origin_guard()
     with stage(3, 4, "Removing managed Docker ingress configuration"):
         if DOCKER_FIREWALL_UNIT.exists():
             require(CONFIRMED.exists() and DOCKER_FIREWALL_UNIT.is_file() and not DOCKER_FIREWALL_UNIT.is_symlink()
@@ -3692,7 +4190,8 @@ def menu(release, public_ip=None):
                        ("6", "SSH & firewall security"), ("7", "Create / list backups"),
                        ("8", "Reinstall / repair services"), ("9", "Update SERMAKE"),
                        ("10", "View latest diagnostic log"), ("11", "Clean uninstall"),
-                       ("12", "Reset managed setup"), ("0", "Exit")]
+                       ("12", "Reset managed setup"), ("13", "Apply origin protection / mobile compatibility"),
+                       ("14", "Cloudflare / mobile diagnostics"), ("0", "Exit")]
         choice = choose(options)
         if choice == "0":
             return
@@ -3735,6 +4234,10 @@ def menu(release, public_ip=None):
                 continue
             elif choice == "8":
                 repair(s)
+            elif choice == "13":
+                secure_mobile_migration(s)
+            elif choice == "14":
+                mobile_diagnostics(s)
             elif choice == "10":
                 logs = sorted(LOG_DIR.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True)
                 if logs:
@@ -3767,6 +4270,10 @@ def main():
     modes.add_argument("--rollback-security", metavar="TOKEN", help=argparse.SUPPRESS)
     modes.add_argument("--docker-firewall", action="store_true", help=argparse.SUPPRESS)
     modes.add_argument("--sync-tls", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--origin-guard", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--refresh-origin-guard", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--mobile-diagnostics", action="store_true", help="test Cloudflare DNS/TLS/WS and authenticated VLESS data")
+    modes.add_argument("--protect-origin", action="store_true", help="apply Cloudflare-only ingress and mobile settings to existing stack")
     parser.add_argument("--public-ip", metavar="IP", help="explicit override only if IPv4 autodetection cannot work")
     args = parser.parse_args()
     if args.self_test:
@@ -3787,6 +4294,20 @@ def main():
         require(CONFIRMED.exists(), "No confirmed managed security settings.")
         with security_lock():
             docker_firewall_apply(allow_existing=True)
+        return
+    if args.origin_guard or args.refresh_origin_guard:
+        require(STATE.exists(), "No managed state for origin protection.")
+        if read_state().get("cleanup_started"):
+            return
+        start_log()
+        try:
+            origin_guard_apply(refresh=args.refresh_origin_guard)
+        except (Failure, OSError, ValueError):
+            if args.refresh_origin_guard and origin_ranges_file().is_file():
+                origin_guard_apply()
+                note("Cloudflare range refresh failed; restored last verified allowlist.", important=True)
+            else:
+                raise
         return
     if args.sync_tls:
         if not STATE.exists():
@@ -3831,7 +4352,7 @@ def main():
             return
         if args.install or Path(__file__).resolve() == INSTALL.resolve():
             install_alias()
-        direct = args.status or args.backup or args.list_domains or args.add_domain or args.security
+        direct = args.status or args.backup or args.list_domains or args.add_domain or args.security or args.mobile_diagnostics or args.protect_origin
         if direct:
             s = read_state()
             configure_runtime(s)
@@ -3842,6 +4363,11 @@ def main():
                 host_status(s)
             elif args.list_domains:
                 list_domains(s)
+            elif args.mobile_diagnostics:
+                mobile_diagnostics(s)
+            elif args.protect_origin:
+                install_local_command()
+                secure_mobile_migration(s)
             else:
                 require(not PENDING.exists(), "Wait for security confirmation or rollback.")
                 if args.backup:

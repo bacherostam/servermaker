@@ -7,7 +7,7 @@ __sermake_install() (
     set -euo pipefail
     umask 077
     local base="https://raw.githubusercontent.com/bacherostam/servermaker/main"
-    local release="2.2.4"
+    local release="2.3.0"
     local tmp
     tmp="$(mktemp -d)" || return 1
     trap 'rm -rf -- "${tmp:-}"' EXIT
@@ -38,7 +38,7 @@ if not expected or not re.fullmatch(r"[a-f0-9]{64}", expected[0]) or hashlib.sha
 compile(source, "servermaker.py", "exec")
 PY
     # Explicit noninteractive management operations need no terminal or input.
-    if [[ "${1:-}" == "--reset" || "${1:-}" == "--uninstall" || "${1:-}" == "--check" || "${1:-}" == "--self-test" ]]; then
+    if [[ "${1:-}" == "--reset" || "${1:-}" == "--uninstall" || "${1:-}" == "--check" || "${1:-}" == "--self-test" || "${1:-}" == "--mobile-diagnostics" ]]; then
         "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" "SERMAKE_CLOUDFLARE_MANUAL=${SERMAKE_CLOUDFLARE_MANUAL:-0}" python3 "$tmp/servermaker.py" "$@"
     elif [[ -t 0 ]]; then
         "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" "SERMAKE_CLOUDFLARE_MANUAL=${SERMAKE_CLOUDFLARE_MANUAL:-0}" python3 "$tmp/servermaker.py" "$@"
