@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.4.2"
+VERSION = "2.4.3"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2678,6 +2678,14 @@ location = {public_path} {{
 }}"""
 
 
+def managed_iphone_probe_config(s, value):
+    """Return true only for the exact generated probe block, including its random path."""
+    if not isinstance(value, str):
+        return False
+    match = re.search(r"\nlocation = (/sermake-ios-[a-f0-9]{24}/) \{\n", value)
+    return bool(match and value == iphone_probe_config(s, match.group(1)))
+
+
 def iphone_probe_proxy(s, token, temporary):
     host = fqdn(s["proxy"])
     rows = [r for r in npm_call("/nginx/proxy-hosts", token)
@@ -2685,6 +2693,7 @@ def iphone_probe_proxy(s, token, temporary):
     require(len(rows) == 1, "Could not uniquely identify the managed client proxy.")
     row = rows[0]
     base = upstream_tls_config(s, INBOUND_PORT)
+    current = row.get("advanced_config")
     require(type(row.get("id")) is int and row["id"] > 0
             and row.get("domain_names") == [host]
             and row.get("forward_host") == "xui"
@@ -2692,9 +2701,9 @@ def iphone_probe_proxy(s, token, temporary):
             and row.get("forward_scheme") == "https"
             and row.get("allow_websocket_upgrade")
             and row.get("enabled")
-            and row.get("advanced_config") in (base, temporary),
+            and (current in (base, temporary) or managed_iphone_probe_config(s, current)),
             "Physical-iPhone probe requires the unmodified managed client proxy.")
-    return f"/nginx/proxy-hosts/{row['id']}", base
+    return f"/nginx/proxy-hosts/{row['id']}", base, current
 
 
 class IPhoneProbeHandler(http.server.BaseHTTPRequestHandler):
@@ -2890,7 +2899,10 @@ def physical_iphone_probe(s):
         temporary = iphone_probe_config(s, public_path)
         with stage(1, 1, "Publishing temporary Cloudflare-only iPhone probe"):
             token = npm_auth(s)
-            route, base = iphone_probe_proxy(s, token, temporary)
+            route, base, current = iphone_probe_proxy(s, token, temporary)
+            if current != base:
+                note("Removing a stale SERMAKE iPhone probe route from NPM.")
+                change_quick_login_proxy(route, token, current, base)
             change_quick_login_proxy(route, token, base, temporary)
             compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
             response = run("curl", "--fail", "--silent", "--show-error", "--max-time", "10",
