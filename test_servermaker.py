@@ -1597,6 +1597,34 @@ class OriginMobileTests(unittest.TestCase):
         self.assertNotIn("flow",q)
         self.assertEqual(q["path"],[s["ws_path"]])
 
+    def test_xhttp_route_and_uri_keep_origin_private(self):
+        s=state();session={"path":"/sermake-xhttp-"+"a"*12+"/","port":10001,
+                           "client_id":"11111111-1111-1111-1111-111111111111"}
+        config=sm.xhttp_proxy_config(s,session)
+        self.assertIn("proxy_pass https://xui:10001;",config)
+        self.assertNotIn(s["public_ip"],config)
+        uri=sm.xhttp_test_uri(s,session)
+        self.assertIn("type=xhttp",uri)
+        self.assertIn("mode=packet-up",uri)
+        self.assertNotIn(s["public_ip"],uri)
+
+    def test_dns_audit_proxies_only_stale_sermake_hostname(self):
+        s=state();domain={"zone":"example.com"}
+        rows=[{"id":"old","type":"A","name":"panel-deadbeef.example.com",
+               "content":s["public_ip"],"proxied":False},
+              {"id":"mail","type":"A","name":"mail.example.com",
+               "content":s["public_ip"],"proxied":False}]
+        writes=[]
+        def cf(token,path,method="GET",body=None):
+            if method=="PATCH":
+                writes.append((path,body));return {"proxied":True}
+            return rows
+        with patch.object(sm,"cf",side_effect=cf):
+            sm.audit_origin_dns(s,domain,"token","zone")
+        self.assertEqual(len(writes),1)
+        self.assertTrue(writes[0][0].endswith("/old"))
+        self.assertEqual(writes[0][1],{"proxied":True})
+
     def test_iphone_probe_config_is_cloudflare_streaming_route(self):
         s=state(); path="/sermake-ios-"+"a"*24+"/"
         config=sm.iphone_probe_config(s,path)

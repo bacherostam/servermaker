@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.4.4"
+VERSION = "2.5.0"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -3006,6 +3006,266 @@ def mobile_diagnostics(s):
 
 
 
+
+XHTTP_TEST_PORT = 10001
+
+
+def xhttp_test_file():
+    return ROOT / "xhttp-compatibility.json"
+
+
+def read_xhttp_test():
+    path = xhttp_test_file()
+    if not path.exists():
+        return None
+    data = json.loads(read_private_text(path, 65536))
+    require(isinstance(data, dict) and data.get("schema") == 1
+            and data.get("phase") in ("preparing", "active")
+            and type(data.get("port")) is int
+            and re.fullmatch(r"/sermake-xhttp-[a-f0-9]{12}/", str(data.get("path", "")))
+            and re.fullmatch(r"[0-9a-f-]{36}", str(data.get("client_id", ""))),
+            "XHTTP test state is invalid.")
+    return data
+
+
+def write_xhttp_test(data):
+    atomic_text(xhttp_test_file(), json.dumps(data, indent=2) + "\n")
+
+
+def xhttp_proxy_config(s, session):
+    path = session["path"]
+    port = session["port"]
+    require(re.fullmatch(r"/sermake-xhttp-[a-f0-9]{12}/", path)
+            and 10001 <= port <= 65535, "Invalid managed XHTTP route.")
+    return upstream_tls_config(s, INBOUND_PORT) + f"""
+
+# Temporary SERMAKE XHTTP compatibility route
+location ^~ {path} {{
+    proxy_pass https://xui:{port};
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_cache off;
+    proxy_connect_timeout 30s;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_socket_keepalive on;
+    proxy_ssl_server_name on;
+    proxy_ssl_name {fqdn(s["proxy"])};
+    proxy_ssl_verify on;
+    proxy_ssl_verify_depth 3;
+    proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+}}"""
+
+
+def xhttp_npm_route(s, token, session, *, install):
+    host = fqdn(s["proxy"])
+    rows = [r for r in npm_call("/nginx/proxy-hosts", token)
+            if host in r.get("domain_names", [])]
+    require(len(rows) == 1, "Could not uniquely identify the managed client proxy.")
+    row = rows[0]
+    endpoint = f"/nginx/proxy-hosts/{row['id']}"
+    base = upstream_tls_config(s, INBOUND_PORT)
+    temporary = xhttp_proxy_config(s, session)
+    current = row.get("advanced_config")
+    require(row.get("domain_names") == [host] and row.get("forward_host") == "xui"
+            and row.get("forward_port") == INBOUND_PORT and row.get("forward_scheme") == "https"
+            and row.get("allow_websocket_upgrade") and row.get("enabled"),
+            "Managed client proxy differs from the expected route.")
+    source, target = (base, temporary) if install else (temporary, base)
+    if current == target:
+        return
+    require(current == source, "Client proxy has unrelated custom settings; refusing XHTTP route change.")
+    change_quick_login_proxy(endpoint, token, source, target)
+    compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
+
+
+def xhttp_inbound(s, session, *, remove=False):
+    call, csrf = xui_session(s)
+    prefix = "/panel/api"
+    try:
+        rows = call(prefix + "/inbounds/list") or []
+        matches = [r for r in rows if r.get("remark") == session["remark"]]
+        if remove:
+            for row in matches:
+                require(row.get("port") == session["port"], "XHTTP test remark collision.")
+                call(prefix + f"/inbounds/del/{row['id']}", "POST", {}, csrf)
+            call(prefix + "/server/restartXrayService", "POST", {}, csrf)
+            return
+        if matches:
+            require(len(matches) == 1 and matches[0].get("port") == session["port"]
+                    and matches[0].get("protocol") == "vless", "XHTTP test inbound collision.")
+            session["inbound_id"] = matches[0]["id"]
+            return
+        source = ios_managed_inbound(s, rows)
+        stream = xui_json_object(source.get("streamSettings"), "managed streamSettings")
+        tls = stream.get("tlsSettings")
+        require(isinstance(tls, dict), "Managed backend TLS settings are unavailable.")
+        client = {"id": session["client_id"], "email": session["email"], "enable": True,
+                  "flow": "", "limitIp": 0, "totalGB": 0, "expiryTime": 0,
+                  "subId": secrets.token_hex(8), "reset": 0}
+        payload = {
+            "up": 0, "down": 0, "total": 0, "remark": session["remark"],
+            "enable": True, "expiryTime": 0, "trafficReset": "never",
+            "listen": "0.0.0.0", "port": session["port"], "protocol": "vless",
+            "settings": json.dumps({"clients": [client], "decryption": "none", "fallbacks": []}),
+            "streamSettings": json.dumps({
+                "network": "xhttp", "security": "tls", "tlsSettings": tls,
+                "xhttpSettings": {"host": s["proxy"], "path": session["path"], "mode": "packet-up"},
+            }),
+            "sniffing": json.dumps({"enabled": False, "destOverride": []}),
+            "shareAddrStrategy": "custom", "shareAddr": s["proxy"],
+        }
+        call(prefix + "/inbounds/add", "POST", payload, csrf)
+        rows = call(prefix + "/inbounds/list") or []
+        matches = [r for r in rows if r.get("remark") == session["remark"]]
+        require(len(matches) == 1 and matches[0].get("port") == session["port"],
+                "3x-ui did not persist the XHTTP test inbound.")
+        session["inbound_id"] = matches[0]["id"]
+        call(prefix + "/server/restartXrayService", "POST", {}, csrf)
+    finally:
+        try:
+            call("/logout", "POST", {}, csrf)
+        except Failure:
+            pass
+
+
+def xhttp_test_uri(s, session):
+    query = urllib.parse.urlencode({
+        "encryption": "none", "security": "tls", "sni": s["proxy"],
+        "type": "xhttp", "host": s["proxy"], "path": session["path"],
+        "mode": "packet-up", "alpn": "http/1.1",
+    })
+    return f"vless://{session['client_id']}@{s['proxy']}:443?{query}#SERMAKE-XHTTP"
+
+
+def verify_xhttp_public(s, session):
+    ranges = cf_networks(json.loads(read_private_text(origin_ranges_file())))
+    addresses = edge_addresses(s["proxy"], ranges)
+    selected = next((x for x in addresses if x.version == 4), addresses[0])
+    ip = str(selected) if selected.version == 4 else f"[{selected}]"
+    status = run("curl", "--silent", "--show-error", "--max-time", "20", "--noproxy", "*",
+                 "--resolve", f"{s['proxy']}:443:{ip}", "-o", "/dev/null", "-w", "%{http_code}",
+                 f"https://{s['proxy']}{session['path']}", capture=True, quiet=True).strip()
+    require(re.fullmatch(r"\d{3}", status) and status not in ("000", "502", "503", "504", "525", "526"),
+            f"Cloudflare could not reach the XHTTP origin route (HTTP {status}).")
+    session["edge_status"] = status
+
+
+def start_xhttp_test(s):
+    require(origin_guard_status(), "Apply origin protection before the XHTTP test.")
+    session = read_xhttp_test()
+    if not session:
+        call, csrf = xui_session(s)
+        try:
+            used = {int(r.get("port") or 0) for r in (call("/panel/api/inbounds/list") or [])}
+        finally:
+            try: call("/logout", "POST", {}, csrf)
+            except Failure: pass
+        port = XHTTP_TEST_PORT
+        while port in used:
+            port += 1
+        nonce = secrets.token_hex(6)
+        session = {
+            "schema": 1, "phase": "preparing", "created": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "port": port, "path": f"/sermake-xhttp-{nonce}/",
+            "remark": f"sermake-xhttp-{nonce}", "client_id": str(uuid.uuid4()),
+            "email": f"sermake-xhttp-{nonce}", "result": "not-tested", "note": "",
+        }
+        write_xhttp_test(session)
+    token = npm_auth(s)
+    try:
+        xhttp_inbound(s, session)
+        xhttp_npm_route(s, token, session, install=True)
+        verify_xhttp_public(s, session)
+        session["phase"] = "active"
+        write_xhttp_test(session)
+    except BaseException:
+        with contextlib.suppress(BaseException):
+            xhttp_npm_route(s, token, session, install=False)
+        with contextlib.suppress(BaseException):
+            xhttp_inbound(s, session, remove=True)
+        xhttp_test_file().unlink(missing_ok=True)
+        raise
+    note("Isolated XHTTP inbound and Cloudflare route created; no public origin port was opened.")
+    return session
+
+
+def cleanup_xhttp_test(s):
+    session = read_xhttp_test()
+    if not session:
+        note("No XHTTP test exists.")
+        return
+    token = npm_auth(s)
+    xhttp_npm_route(s, token, session, install=False)
+    xhttp_inbound(s, session, remove=True)
+    xhttp_test_file().unlink(missing_ok=True)
+    wait_for("primary WebSocket after XHTTP cleanup", lambda: verify_origin(s), seconds=60)
+    note("Temporary XHTTP inbound, client and NPM route removed.")
+
+
+def show_xhttp_test(s, session):
+    uri = xhttp_test_uri(s, session)
+    prepare_qr()
+    banner("XHTTP physical-device test")
+    field("Transport", "VLESS / XHTTP / packet-up / TLS")
+    field("Public endpoint", f"{s['proxy']}:443 via Cloudflare")
+    field("Origin exposure", "Blocked; Docker-internal port only")
+    field("MTU", "1280")
+    field("Mux", "Off")
+    print("\n  Import link:\n  " + uri)
+    print_qr(uri)
+    print("  Import into SNI Tunnel, set MTU 1280 and Mux off, then browse for at least one minute.")
+
+
+def xhttp_stats(s, session):
+    call, csrf = xui_session(s)
+    try:
+        rows = call("/panel/api/inbounds/list") or []
+        row = next((r for r in rows if r.get("remark") == session["remark"]), None)
+        require(row is not None, "XHTTP test inbound is missing.")
+        stat_row = next((x for x in row.get("clientStats") or [] if x.get("email") == session["email"]), {})
+        return int(stat_row.get("up") or 0), int(stat_row.get("down") or 0)
+    finally:
+        try: call("/logout", "POST", {}, csrf)
+        except Failure: pass
+
+
+def xhttp_compatibility_menu(s):
+    require(s["phase"] == "complete", "Complete installation first.")
+    while True:
+        session = read_xhttp_test()
+        banner("XHTTP compatibility test")
+        if not session:
+            choice = choose([("1", "Create isolated XHTTP inbound and client"), ("0", "Back")])
+            if choice == "0": return
+            session = start_xhttp_test(s)
+        else:
+            choice = choose([("1", "Show import link / QR"), ("2", "Record device result"),
+                             ("3", "View traffic"), ("4", "Remove temporary XHTTP test"),
+                             ("0", "Back")])
+            if choice == "0": return
+            if choice == "1":
+                show_xhttp_test(s, session)
+            elif choice == "2":
+                result = choose([("1", "Works reliably"), ("2", "Connects but unstable"),
+                                 ("3", "Fails"), ("4", "Not tested"), ("0", "Back")])
+                if result != "0":
+                    session["result"] = {"1":"works","2":"unstable","3":"fails","4":"not-tested"}[result]
+                    session["note"] = ask("Short note (blank allowed)")[:200]
+                    write_xhttp_test(session)
+            elif choice == "3":
+                up, down = xhttp_stats(s, session)
+                field("Result", session.get("result", "not-tested"))
+                field("Traffic", f"up {up} · down {down} · total {up+down} bytes")
+                field("Cloudflare route", f"HTTP {session.get('edge_status', '-')}")
+            elif choice == "4" and yes("Remove only the temporary XHTTP inbound, client and route?"):
+                cleanup_xhttp_test(s)
+        prompt_input("\n  Press Enter to continue...")
+
+
 IOS_TEST_PROFILES=(
  {"key":"safe-1280","title":"iOS Safe 1280","mtu":1280,"fingerprint":"safari","alpn":"http/1.1"},
  {"key":"balanced-1360","title":"iOS Balanced 1360","mtu":1360,"fingerprint":"safari","alpn":"http/1.1"},
@@ -4044,13 +4304,25 @@ def secure_mobile_migration(s):
 
 
 def audit_origin_dns(s, domain, token, zone_id):
-    """Report unrelated public DNS records pointing at this origin; never alter them."""
+    """Proxy stale SERMAKE hostnames; report other origin-pointing records."""
     managed = {name for d in [s] + s.get("domains", []) for name in (d.get("panel"), d.get("proxy")) if name}
+    zone = re.escape(domain["zone"])
+    stale_pattern = re.compile(rf"^(?:panel|node)-[0-9a-f]{{8}}\.{zone}$")
     for page in range(1, 101):
         records = cf(token, f"/zones/{zone_id}/dns_records?per_page=100&page={page}")
         require(isinstance(records, list), "Cloudflare DNS audit returned an invalid response.")
         for row in records:
-            if row.get("name") not in managed and row.get("proxied") is not True and s["public_ip"] in str(row.get("content", "")):
+            exposed = (row.get("type") == "A" and row.get("content") == s["public_ip"]
+                       and row.get("proxied") is not True)
+            if not exposed or row.get("name") in managed:
+                continue
+            if stale_pattern.fullmatch(str(row.get("name", ""))) and isinstance(row.get("id"), str):
+                changed = cf(token, f"/zones/{zone_id}/dns_records/{row['id']}",
+                             "PATCH", {"proxied": True})
+                require(changed.get("proxied") is True,
+                        f"Cloudflare did not proxy stale SERMAKE record: {row.get('name')}")
+                note(f"Protected stale SERMAKE DNS record behind Cloudflare: {row.get('name')}")
+            else:
                 note(f"Potential origin disclosure in unrelated DNS record: {row.get('name')} ({row.get('type')}); review manually.", important=True)
         if len(records) < 100:
             return
@@ -4739,7 +5011,7 @@ def menu(release, public_ip=None):
                        ("10", "View latest diagnostic log"), ("11", "Clean uninstall"),
                        ("12", "Reset managed setup"), ("13", "Apply origin protection / mobile compatibility"),
                        ("14", "Cloudflare / mobile diagnostics"), ("15", "iOS compatibility test"),
-                       ("16", "Physical iPhone browser test"), ("0", "Exit")]
+                       ("16", "Physical iPhone browser test"), ("17", "XHTTP iPhone / Android test"), ("0", "Exit")]
         choice = choose(options)
         if choice == "0":
             return
@@ -4790,6 +5062,8 @@ def menu(release, public_ip=None):
                 ios_compatibility_menu(s)
             elif choice == "16":
                 physical_iphone_probe(s)
+            elif choice == "17":
+                xhttp_compatibility_menu(s)
             elif choice == "10":
                 logs = sorted(LOG_DIR.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True)
                 if logs:
