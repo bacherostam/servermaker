@@ -1603,10 +1603,14 @@ class OriginMobileTests(unittest.TestCase):
         config=sm.xhttp_proxy_config(s,session)
         self.assertIn("proxy_pass https://xui:10001;",config)
         self.assertNotIn(s["public_ip"],config)
-        uri=sm.xhttp_test_uri(s,session)
-        self.assertIn("type=xhttp",uri)
-        self.assertIn("mode=packet-up",uri)
-        self.assertNotIn(s["public_ip"],uri)
+        auto_uri=sm.xhttp_test_uri(s,session,"auto")
+        packet_uri=sm.xhttp_test_uri(s,session,"packet-up")
+        stream_uri=sm.xhttp_test_uri(s,session,"stream-up")
+        self.assertIn("type=xhttp",auto_uri)
+        self.assertNotIn("mode=",auto_uri)
+        self.assertIn("mode=packet-up",packet_uri)
+        self.assertIn("mode=stream-up",stream_uri)
+        self.assertNotIn(s["public_ip"],auto_uri+packet_uri+stream_uri)
 
     def test_xhttp_persisted_uuid_and_transport_are_verified(self):
         s=state();session={"path":"/sermake-xhttp-"+"a"*12+"/","port":10001,
@@ -1617,8 +1621,7 @@ class OriginMobileTests(unittest.TestCase):
                                                 "email":session["email"],
                                                 "enable":True,"expiryTime":0}]}),
              "streamSettings":json.dumps({"network":"xhttp","security":"tls",
-                 "xhttpSettings":{"host":s["proxy"],"path":session["path"],
-                                  "mode":"packet-up"}})}
+                 "xhttpSettings":{"host":s["proxy"],"path":session["path"]}})}
         sm.validate_xhttp_inbound(s,session,row)
         self.assertTrue(session["client_verified"])
         bad=dict(row);bad["settings"]=json.dumps({"clients":[]})
