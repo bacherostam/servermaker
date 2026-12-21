@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.5.1"
+VERSION = "2.5.2"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -3082,6 +3082,35 @@ def xhttp_npm_route(s, token, session, *, install):
     compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
 
 
+def validate_xhttp_inbound(s, session, row):
+    try:
+        client_uuid = uuid.UUID(str(session["client_id"]))
+    except (ValueError, TypeError, KeyError) as exc:
+        raise Failure("XHTTP test client UUID is invalid.") from exc
+    require(client_uuid.version == 4 and str(client_uuid) == session["client_id"],
+            "XHTTP test client is not a canonical UUID v4.")
+    settings = xui_json_object(row.get("settings"), "XHTTP inbound settings")
+    stream = xui_json_object(row.get("streamSettings"), "XHTTP inbound streamSettings")
+    clients = settings.get("clients") or []
+    matches = [c for c in clients if isinstance(c, dict)
+               and c.get("id") == session["client_id"]
+               and c.get("email") == session["email"]]
+    xhttp = stream.get("xhttpSettings") or {}
+    require(row.get("enable") and row.get("protocol") == "vless"
+            and row.get("port") == session["port"],
+            "Persisted XHTTP inbound identity differs from the test state.")
+    require(len(matches) == 1 and matches[0].get("enable") is True
+            and int(matches[0].get("expiryTime") or 0) == 0,
+            "3x-ui did not persist the active XHTTP test UUID.")
+    require(stream.get("network") == "xhttp" and stream.get("security") == "tls"
+            and xhttp.get("path") == session["path"]
+            and xhttp.get("host") == s["proxy"]
+            and xhttp.get("mode") == "packet-up",
+            "3x-ui did not persist the managed XHTTP transport settings.")
+    session["client_verified"] = True
+    return row
+
+
 def xhttp_inbound(s, session, *, remove=False):
     call, csrf = xui_session(s)
     prefix = "/panel/api"
@@ -3095,9 +3124,10 @@ def xhttp_inbound(s, session, *, remove=False):
             call(prefix + "/server/restartXrayService", "POST", {}, csrf)
             return
         if matches:
-            require(len(matches) == 1 and matches[0].get("port") == session["port"]
-                    and matches[0].get("protocol") == "vless", "XHTTP test inbound collision.")
+            require(len(matches) == 1, "XHTTP test inbound collision.")
+            validate_xhttp_inbound(s, session, matches[0])
             session["inbound_id"] = matches[0]["id"]
+            write_xhttp_test(session)
             return
         source = ios_managed_inbound(s, rows)
         stream = xui_json_object(source.get("streamSettings"), "managed streamSettings")
@@ -3121,9 +3151,10 @@ def xhttp_inbound(s, session, *, remove=False):
         call(prefix + "/inbounds/add", "POST", payload, csrf)
         rows = call(prefix + "/inbounds/list") or []
         matches = [r for r in rows if r.get("remark") == session["remark"]]
-        require(len(matches) == 1 and matches[0].get("port") == session["port"],
-                "3x-ui did not persist the XHTTP test inbound.")
+        require(len(matches) == 1, "3x-ui did not persist the XHTTP test inbound.")
+        validate_xhttp_inbound(s, session, matches[0])
         session["inbound_id"] = matches[0]["id"]
+        write_xhttp_test(session)
         call(prefix + "/server/restartXrayService", "POST", {}, csrf)
     finally:
         try:
@@ -3223,6 +3254,7 @@ def show_xhttp_test(s, session):
     field("Transport", "VLESS / XHTTP / packet-up / TLS")
     field("Public endpoint", f"{s['proxy']}:443 via Cloudflare")
     field("Origin exposure", "Blocked; Docker-internal port only")
+    field("Client UUID", "Verified in 3x-ui" if session.get("client_verified") else "Pending verification")
     field("MTU", "1280")
     field("Mux", "Off")
     print("\n  Import link:\n  " + uri)
@@ -3236,6 +3268,8 @@ def xhttp_stats(s, session):
         rows = call("/panel/api/inbounds/list") or []
         row = next((r for r in rows if r.get("remark") == session["remark"]), None)
         require(row is not None, "XHTTP test inbound is missing.")
+        validate_xhttp_inbound(s, session, row)
+        write_xhttp_test(session)
         stat_row = next((x for x in row.get("clientStats") or [] if x.get("email") == session["email"]), {})
         return int(stat_row.get("up") or 0), int(stat_row.get("down") or 0)
     finally:
