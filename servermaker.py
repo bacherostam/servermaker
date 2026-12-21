@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2897,6 +2897,7 @@ def physical_iphone_probe(s):
         print("  Scan this QR with the iPhone Camera and keep Safari open.")
         print("  No ChatGPT login, panel password or origin IP is used.\n")
         print("  " + link)
+        prepare_qr()
         print_qr(link)
         with interactive_prompt():
             while not server.finished.wait(0.25):
