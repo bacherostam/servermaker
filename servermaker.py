@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.3.5"
+VERSION = "2.3.6"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2773,6 +2773,10 @@ def ios_test_presence(s,session):
 
 def verify_ios_profiles(s,session):
     expected=len(session["profiles"])
+    present=ios_test_presence(s,session)
+    if present<expected:
+        note(f"Restoring {expected-present} missing temporary iOS client(s).")
+        ios_xui_update(s,session)
     require(ios_test_presence(s,session)==expected,
             "3x-ui did not persist every temporary iOS client.")
     for profile in session["profiles"]:

@@ -1408,6 +1408,15 @@ class QuickLoginTests(unittest.TestCase):
         self.assertTrue(any(x[0].endswith(f"/inbounds/delClient/9/{client_id}") for x in calls))
 
 
+
+    def test_ios_verification_repairs_missing_clients_before_probe(self):
+        s=state();session={"profiles":[{"id":"44444444-4444-4444-8444-444444444444"}]}
+        presence=iter([0,1]);events=[]
+        with patch.object(sm,"ios_test_presence",side_effect=lambda *a:next(presence)),patch.object(sm,"ios_xui_update",side_effect=lambda *a:events.append("repair")),patch.object(sm,"edge_test",side_effect=lambda *a,**k:events.append("probe")),patch.object(sm,"write_ios_test"):
+            sm.verify_ios_profiles(s,session)
+        self.assertEqual(events,["repair","probe"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
