@@ -1608,6 +1608,12 @@ class OriginMobileTests(unittest.TestCase):
         self.assertIn("mode=packet-up",uri)
         self.assertNotIn(s["public_ip"],uri)
 
+    def test_xhttp_edge_status_explains_protocol_http_400(self):
+        label=sm.xhttp_edge_status({"edge_status":"400","edge_reachable":True})
+        self.assertIn("Reached",label)
+        self.assertIn("expected HTTP 400",label)
+        self.assertNotIn("Not verified",label)
+
     def test_dns_audit_proxies_only_stale_sermake_hostname(self):
         s=state();domain={"zone":"example.com"}
         rows=[{"id":"old","type":"A","name":"panel-deadbeef.example.com",
