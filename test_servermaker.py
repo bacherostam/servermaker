@@ -1350,6 +1350,18 @@ class QuickLoginTests(unittest.TestCase):
             self.assertEqual(q["security"],["tls"]);self.assertEqual(q["type"],["ws"]);self.assertEqual(q["path"],[s["ws_path"]])
             self.assertNotIn("mtu",q);self.assertNotIn("allowInsecure",q);self.assertNotIn("ed",q);self.assertNotIn("mux",q)
 
+
+    def test_ios_managed_inbound_accepts_renamed_owned_inbound(self):
+        s=state()
+        row={"id":9,"port":sm.INBOUND_PORT,"remark":"renamed-by-user","protocol":"vless","enable":True,
+             "settings":json.dumps({"clients":[{"id":s["client_uuid"],"enable":True}]}),
+             "streamSettings":json.dumps({"network":"ws","security":"tls",
+                                          "wsSettings":{"path":s["ws_path"]}})}
+        self.assertIs(sm.ios_managed_inbound(s,[row]),row)
+        row["streamSettings"]=json.dumps({"network":"ws","wsSettings":{"path":"/wrong"}})
+        with self.assertRaises(sm.Failure): sm.ios_managed_inbound(s,[row])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.3.1"
+VERSION = "2.3.2"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2703,7 +2703,17 @@ def read_ios_test():
 def write_ios_test(d):atomic_text(ios_test_file(),json.dumps(d,indent=2)+"\n")
 def ios_managed_inbound(s,rows):
     found=[x for x in rows if x.get("port")==INBOUND_PORT and x.get("protocol")=="vless"]
-    require(len(found)==1,"Managed VLESS inbound was not found or duplicated.");validate_xui_inbound(s,found[0]);return found[0]
+    require(len(found)==1,"Managed VLESS inbound was not found or duplicated.")
+    inbound=found[0]
+    settings=xui_json_object(inbound.get("settings"),"inbound settings")
+    stream=xui_json_object(inbound.get("streamSettings"),"inbound streamSettings")
+    clients=settings.get("clients");ws=stream.get("wsSettings")
+    require(inbound.get("enable") and stream.get("network")=="ws" and
+            isinstance(ws,dict) and ws.get("path")==s["ws_path"] and
+            isinstance(clients,list) and any(isinstance(c,dict) and
+            c.get("id")==s["client_uuid"] and c.get("enable") for c in clients),
+            "Existing inbound does not match the managed port, path and primary client.")
+    return inbound
 def ios_xui_update(s,session,remove=False):
     call,csrf=xui_session(s);prefix="/panel/api";old=None
     try:
