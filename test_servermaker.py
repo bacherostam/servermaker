@@ -1611,8 +1611,37 @@ class OriginMobileTests(unittest.TestCase):
             sm.mobile_proxy_upgrade(s);sm.mobile_proxy_upgrade(s)
         self.assertEqual(len(writes),1)
         self.assertIn("proxy_ssl_verify on;",row["advanced_config"])
-        self.assertIn("proxy_read_timeout 3600s;",row["advanced_config"])
+        self.assertIn("proxy_read_timeout 86400s;",row["advanced_config"])\n        self.assertIn("proxy_connect_timeout 30s;",row["advanced_config"])\n        self.assertIn("proxy_cache off;",row["advanced_config"])
         self.assertIn("proxy_buffering off;",row["advanced_config"])
+
+    def test_mobile_proxy_upgrades_legacy_mobile_config(self):
+        s=state(); row={"id":1,"domain_names":[s["proxy"]],"forward_host":"xui","forward_port":sm.INBOUND_PORT,
+                        "forward_scheme":"https","allow_websocket_upgrade":True,"enabled":True,
+                        "advanced_config":sm.legacy_mobile_upstream_tls_config(s)}
+        writes=[]
+        def npm(path,token,method="GET",data=None):
+            if path=="/nginx/proxy-hosts": return [row]
+            if method=="PUT": writes.append(dict(data));row.update(data)
+            return row
+        with patch.object(sm,"npm_auth",return_value="fake"),patch.object(sm,"npm_call",side_effect=npm), \
+             patch.object(sm,"compose"),patch.object(sm,"verify_origin"):
+            sm.mobile_proxy_upgrade(s)
+        self.assertEqual(len(writes),1)
+        self.assertIn("proxy_read_timeout 86400s;",row["advanced_config"])
+
+    def test_ios_results_reset_after_transport_change(self):
+        session={"schema":1,"phase":"active","profiles":[
+            {"key":"safe-1280","id":"11111111-1111-1111-1111-111111111111",
+             "email":"sermake-ios-safe-1280","result":"unstable","note":"old",
+             "server_verified":True}]}
+        with patch.object(sm,"read_ios_test",return_value=session), \
+             patch.object(sm,"write_ios_test") as write:
+            sm.reset_ios_results_after_transport_change()
+        profile=session["profiles"][0]
+        self.assertEqual(profile["result"],"not-tested")
+        self.assertEqual(profile["note"],"")
+        self.assertFalse(profile["server_verified"])
+        write.assert_called_once_with(session)
 
     def test_mobile_xray_preserves_client_and_path(self):
         s=state(); row={"id":9,"port":sm.INBOUND_PORT,"remark":"renamed-by-user","protocol":"vless","enable":True,

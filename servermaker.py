@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.3.8"
+VERSION = "2.3.9"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -1889,9 +1889,22 @@ def upstream_tls_config(s, port, *, mobile=True):
             "proxy_ssl_verify_depth 3;\n"
             "proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;")
     if mobile and port == INBOUND_PORT:
-        config += ("\nproxy_read_timeout 3600s;\nproxy_send_timeout 3600s;"
-                   "\nproxy_buffering off;\nproxy_request_buffering off;\nproxy_socket_keepalive on;")
+        # Keep the Cloudflare -> NPM -> Xray WebSocket as a streaming tunnel.
+        # These directives affect only the managed VLESS host; the panel and
+        # unrelated NPM hosts retain their normal proxy behaviour.
+        config += ("\nproxy_connect_timeout 30s;"
+                   "\nproxy_read_timeout 86400s;\nproxy_send_timeout 86400s;"
+                   "\nproxy_buffering off;\nproxy_request_buffering off;"
+                   "\nproxy_cache off;\nproxy_socket_keepalive on;")
     return config
+
+
+def legacy_mobile_upstream_tls_config(s):
+    """Exact v2.3.0-v2.3.8 value, accepted only for an in-place managed upgrade."""
+    return upstream_tls_config(s, INBOUND_PORT, mobile=False) + (
+        "\nproxy_read_timeout 3600s;\nproxy_send_timeout 3600s;"
+        "\nproxy_buffering off;\nproxy_request_buffering off;\nproxy_socket_keepalive on;"
+    )
 
 
 def mobile_xray_upgrade(s):
@@ -1966,7 +1979,8 @@ def mobile_proxy_upgrade(s):
             old = row.get("advanced_config")
             if old == target:
                 continue
-            require(old == upstream_tls_config(s, INBOUND_PORT, mobile=False),
+            require(old in (upstream_tls_config(s, INBOUND_PORT, mobile=False),
+                            legacy_mobile_upstream_tls_config(s)),
                     f"Custom client proxy configuration at {name}; inspect manually.")
             path = f"/nginx/proxy-hosts/{row['id']}"
             changes.append((path, old))
@@ -2847,6 +2861,19 @@ def record_ios_result(session):
     p=session["profiles"][int(choice)-1];result=choose([("1","Works reliably"),("2","Connects but unstable"),("3","Fails"),("4","Not tested"),("0","Back")],"Observed result")
     if result=="0":return
     p["result"]={"1":"works","2":"unstable","3":"fails","4":"not-tested"}[result];p["note"]=ask("Short note (blank allowed)")[:200];write_ios_test(session)
+def reset_ios_results_after_transport_change():
+    """Discard observations made against an older proxy transport revision."""
+    session = read_ios_test()
+    if not session:
+        return
+    for profile in session["profiles"]:
+        profile["result"] = "not-tested"
+        profile["note"] = ""
+        profile["server_verified"] = False
+    write_ios_test(session)
+    note("Previous iOS observations were reset because the shared transport changed.")
+
+
 def ios_test_summary(s,session):
     stats=ios_live_stats(s);banner("iOS compatibility results");rank={"works":0,"unstable":1,"not-tested":2,"fails":3}
     for p in sorted(session["profiles"],key=lambda x:(rank.get(x["result"],9),x["mtu"])):
@@ -3694,6 +3721,7 @@ def secure_mobile_migration(s):
         audit_origin_dns(s, d, token, zone_id)
     mobile_xray_upgrade(s)
     mobile_proxy_upgrade(s)
+    reset_ios_results_after_transport_change()
     write_results(s)
     try:
         wait_for("Cloudflare public route", lambda: verify_public(s, data=True), seconds=90)
