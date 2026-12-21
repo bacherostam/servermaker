@@ -1611,7 +1611,9 @@ class OriginMobileTests(unittest.TestCase):
             sm.mobile_proxy_upgrade(s);sm.mobile_proxy_upgrade(s)
         self.assertEqual(len(writes),1)
         self.assertIn("proxy_ssl_verify on;",row["advanced_config"])
-        self.assertIn("proxy_read_timeout 86400s;",row["advanced_config"])\n        self.assertIn("proxy_connect_timeout 30s;",row["advanced_config"])\n        self.assertIn("proxy_cache off;",row["advanced_config"])
+        self.assertIn("proxy_read_timeout 86400s;",row["advanced_config"])
+        self.assertIn("proxy_connect_timeout 30s;",row["advanced_config"])
+        self.assertIn("proxy_cache off;",row["advanced_config"])
         self.assertIn("proxy_buffering off;",row["advanced_config"])
 
     def test_mobile_proxy_upgrades_legacy_mobile_config(self):
