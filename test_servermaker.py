@@ -1362,6 +1362,16 @@ class QuickLoginTests(unittest.TestCase):
         with self.assertRaises(sm.Failure): sm.ios_managed_inbound(s,[row])
 
 
+
+    def test_ios_resume_completes_existing_or_partial_transaction(self):
+        s=state();session={"phase":"preparing","profiles":[{"id":"a"},{"id":"b"}]}
+        with patch.object(sm,"ios_test_presence",return_value=2),patch.object(sm,"verify_origin"),patch.object(sm,"write_ios_test") as save,patch.object(sm,"ios_xui_update") as update:
+            self.assertEqual(sm.resume_ios_test(s,session)["phase"],"active");update.assert_not_called();save.assert_called_once()
+        session["phase"]="preparing"
+        with patch.object(sm,"ios_test_presence",return_value=1),patch.object(sm,"verify_origin"),patch.object(sm,"write_ios_test"),patch.object(sm,"ios_xui_update") as update:
+            sm.resume_ios_test(s,session);self.assertEqual([x.args[2] if len(x.args)>2 else False for x in update.call_args_list],[True,False])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

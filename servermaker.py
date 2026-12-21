@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.3.2"
+VERSION = "2.3.3"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2740,11 +2740,36 @@ def ios_xui_update(s,session,remove=False):
     finally:
         try:call("/logout","POST",{},csrf)
         except Failure:pass
+def ios_test_presence(s,session):
+    call,csrf=xui_session(s)
+    try:
+        inbound=ios_managed_inbound(s,call("/panel/api/inbounds/list") or [])
+        clients=xui_json_object(inbound.get("settings"),"inbound settings").get("clients") or []
+        present={c.get("id") for c in clients if isinstance(c,dict)}
+        return sum(p["id"] in present for p in session["profiles"])
+    finally:
+        try:call("/logout","POST",{},csrf)
+        except Failure:pass
+
+def resume_ios_test(s,session):
+    expected=len(session["profiles"]);present=ios_test_presence(s,session)
+    if present==expected:
+        wait_for("existing WebSocket after interrupted iOS update",lambda:verify_origin(s),seconds=60)
+    else:
+        if present:
+            note(f"Removing {present} partial iOS test client(s) before retry.",important=True)
+            ios_xui_update(s,session,True)
+        ios_xui_update(s,session)
+    session["phase"]="active";write_ios_test(session)
+    note("Interrupted iOS test transaction recovered.")
+    return session
+
 def start_ios_test(s):
     require(origin_guard_status(),"Apply origin protection before the iOS test.")
     session=read_ios_test()
     if session:
-        require(session["phase"]=="active","Interrupted iOS test needs cleanup.");return session
+        if session["phase"]=="preparing":return resume_ios_test(s,session)
+        return session
     nonce=secrets.token_hex(3);profiles=[]
     for item in IOS_TEST_PROFILES:
         p=dict(item);p.update(id=str(uuid.uuid4()),email=f"sermake-ios-{item['key']}-{nonce}",result="not-tested",note="");profiles.append(p)
@@ -2795,6 +2820,9 @@ def ios_compatibility_menu(s):
     require(s["phase"]=="complete","Complete installation first.")
     while True:
         session=read_ios_test();banner("iOS compatibility test")
+        if session and session["phase"]=="preparing":
+            note("Recovering an interrupted iOS test transaction.")
+            session=start_ios_test(s)
         if not session:
             choice=choose([("1","Create isolated iPhone test profiles"),("0","Back")])
             if choice=="0":return
