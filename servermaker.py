@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.5.2"
+VERSION = "2.6.0"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -3105,8 +3105,8 @@ def validate_xhttp_inbound(s, session, row):
     require(stream.get("network") == "xhttp" and stream.get("security") == "tls"
             and xhttp.get("path") == session["path"]
             and xhttp.get("host") == s["proxy"]
-            and xhttp.get("mode") == "packet-up",
-            "3x-ui did not persist the managed XHTTP transport settings.")
+            and xhttp.get("mode") in (None, "", "auto"),
+            "3x-ui did not persist the managed XHTTP automatic server transport.")
     session["client_verified"] = True
     return row
 
@@ -3125,8 +3125,24 @@ def xhttp_inbound(s, session, *, remove=False):
             return
         if matches:
             require(len(matches) == 1, "XHTTP test inbound collision.")
-            validate_xhttp_inbound(s, session, matches[0])
-            session["inbound_id"] = matches[0]["id"]
+            current = matches[0]
+            current_stream = xui_json_object(current.get("streamSettings"), "XHTTP inbound streamSettings")
+            current_xhttp = dict(current_stream.get("xhttpSettings") or {})
+            if current_xhttp.get("mode") not in (None, "", "auto"):
+                current_xhttp.pop("mode", None)
+                current_stream["xhttpSettings"] = current_xhttp
+                update = dict(current, streamSettings=json.dumps(current_stream))
+                for key in ("settings", "sniffing"):
+                    if not isinstance(update.get(key), str):
+                        update[key] = json.dumps(update.get(key) or {})
+                call(prefix + f"/inbounds/update/{current['id']}", "POST", update, csrf)
+                call(prefix + "/server/restartXrayService", "POST", {}, csrf)
+                rows = call(prefix + "/inbounds/list") or []
+                current = next((r for r in rows if r.get("id") == current["id"]), None)
+                require(current is not None, "XHTTP inbound disappeared during automatic-mode migration.")
+                note("Migrated the XHTTP server transport to automatic mode; client UUID retained.")
+            validate_xhttp_inbound(s, session, current)
+            session["inbound_id"] = current["id"]
             write_xhttp_test(session)
             return
         source = ios_managed_inbound(s, rows)
@@ -3143,7 +3159,7 @@ def xhttp_inbound(s, session, *, remove=False):
             "settings": json.dumps({"clients": [client], "decryption": "none", "fallbacks": []}),
             "streamSettings": json.dumps({
                 "network": "xhttp", "security": "tls", "tlsSettings": tls,
-                "xhttpSettings": {"host": s["proxy"], "path": session["path"], "mode": "packet-up"},
+                "xhttpSettings": {"host": s["proxy"], "path": session["path"]},
             }),
             "sniffing": json.dumps({"enabled": False, "destOverride": []}),
             "shareAddrStrategy": "custom", "shareAddr": s["proxy"],
@@ -3163,13 +3179,26 @@ def xhttp_inbound(s, session, *, remove=False):
             pass
 
 
-def xhttp_test_uri(s, session):
-    query = urllib.parse.urlencode({
+XHTTP_CLIENT_MODES = {
+    "auto": ("Auto", None),
+    "packet-up": ("Packet-up", "packet-up"),
+    "stream-up": ("Stream-up", "stream-up"),
+}
+
+
+def xhttp_test_uri(s, session, mode="auto"):
+    require(mode in XHTTP_CLIENT_MODES, "Unknown XHTTP client test mode.")
+    query_data = {
         "encryption": "none", "security": "tls", "sni": s["proxy"],
         "type": "xhttp", "host": s["proxy"], "path": session["path"],
-        "mode": "packet-up", "alpn": "http/1.1",
-    })
-    return f"vless://{session['client_id']}@{s['proxy']}:443?{query}#SERMAKE-XHTTP"
+        "alpn": "http/1.1",
+    }
+    wire_mode = XHTTP_CLIENT_MODES[mode][1]
+    if wire_mode:
+        query_data["mode"] = wire_mode
+    query = urllib.parse.urlencode(query_data)
+    label = urllib.parse.quote("SERMAKE-XHTTP-" + mode, safe="")
+    return f"vless://{session['client_id']}@{s['proxy']}:443?{query}#{label}"
 
 
 def verify_xhttp_public(s, session):
@@ -3230,7 +3259,7 @@ def start_xhttp_test(s):
             xhttp_inbound(s, session, remove=True)
         xhttp_test_file().unlink(missing_ok=True)
         raise
-    note("Isolated XHTTP inbound and Cloudflare route created; no public origin port was opened.")
+    note("Isolated automatic-mode XHTTP inbound and Cloudflare route created; no public origin port was opened.")
     return session
 
 
@@ -3247,11 +3276,11 @@ def cleanup_xhttp_test(s):
     note("Temporary XHTTP inbound, client and NPM route removed.")
 
 
-def show_xhttp_test(s, session):
-    uri = xhttp_test_uri(s, session)
+def show_xhttp_test(s, session, mode="auto"):
+    uri = xhttp_test_uri(s, session, mode)
     prepare_qr()
     banner("XHTTP physical-device test")
-    field("Transport", "VLESS / XHTTP / packet-up / TLS")
+    field("Transport", f"VLESS / XHTTP / {XHTTP_CLIENT_MODES[mode][0]} / TLS")
     field("Public endpoint", f"{s['proxy']}:443 via Cloudflare")
     field("Origin exposure", "Blocked; Docker-internal port only")
     field("Client UUID", "Verified in 3x-ui" if session.get("client_verified") else "Pending verification")
@@ -3259,7 +3288,7 @@ def show_xhttp_test(s, session):
     field("Mux", "Off")
     print("\n  Import link:\n  " + uri)
     print_qr(uri)
-    print("  Import into SNI Tunnel, set MTU 1280 and Mux off, then browse for at least one minute.")
+    print("  Import this one profile, set MTU 1280 and Mux off, then browse for at least one minute.")
 
 
 def xhttp_stats(s, session):
@@ -3279,6 +3308,9 @@ def xhttp_stats(s, session):
 
 def xhttp_compatibility_menu(s):
     require(s["phase"] == "complete", "Complete installation first.")
+    existing = read_xhttp_test()
+    if existing:
+        xhttp_inbound(s, existing)
     while True:
         session = read_xhttp_test()
         banner("XHTTP compatibility test")
@@ -3286,14 +3318,21 @@ def xhttp_compatibility_menu(s):
             choice = choose([("1", "Create isolated XHTTP inbound and client"), ("0", "Back")])
             if choice == "0": return
             session = start_xhttp_test(s)
-            show_xhttp_test(s, session)
+            show_xhttp_test(s, session, "auto")
         else:
             choice = choose([("1", "Show import link / QR"), ("2", "Record device result"),
                              ("3", "View traffic"), ("4", "Remove temporary XHTTP test"),
                              ("0", "Back")])
             if choice == "0": return
             if choice == "1":
-                show_xhttp_test(s, session)
+                mode_choice = choose([("1", "Auto mode (test first)"),
+                                      ("2", "Packet-up mode"),
+                                      ("3", "Stream-up mode"), ("0", "Back")])
+                selected = {"1":"auto", "2":"packet-up", "3":"stream-up"}.get(mode_choice)
+                if selected:
+                    session["selected_mode"] = selected
+                    write_xhttp_test(session)
+                    show_xhttp_test(s, session, selected)
             elif choice == "2":
                 result = choose([("1", "Works reliably"), ("2", "Connects but unstable"),
                                  ("3", "Fails"), ("4", "Not tested"), ("0", "Back")])
