@@ -1604,6 +1604,8 @@ class OriginMobileTests(unittest.TestCase):
         self.assertIn("proxy_set_header Upgrade $http_upgrade;",config)
         self.assertIn("proxy_buffering off;",config)
         self.assertIn("proxy_pass http://unix:/data/.sermake-iphone-probe.sock:/probe;",config)
+        self.assertTrue(issubclass(sm.IPhoneProbeServer, sm.socketserver.ThreadingMixIn))
+        self.assertTrue(sm.IPhoneProbeServer.daemon_threads)
         self.assertTrue(sm.managed_iphone_probe_config(s,config))
         self.assertFalse(sm.managed_iphone_probe_config(s,config+"\ncustom;"))
         self.assertFalse(sm.managed_iphone_probe_config(s,sm.upstream_tls_config(s,sm.INBOUND_PORT)))

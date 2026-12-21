@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.4.3"
+VERSION = "2.4.4"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2769,11 +2769,12 @@ async function run(){
    ws.onopen=()=>{statusEl.textContent='WebSocket connected through Cloudflare';timer=setInterval(()=>{if(sent>=20){clearInterval(timer);setTimeout(()=>ws.close(1000,'complete'),500);return}
     const value=String(Date.now())+'-'+sent++;pending.set(value,performance.now());ws.send(value);bar.value=4+sent;},1000)};
    ws.onmessage=e=>{const start=pending.get(String(e.data));if(start!==undefined){result.ws.push(Math.round(performance.now()-start));pending.delete(String(e.data));}};
-   ws.onerror=()=>done(Error('WebSocket failed'));
+   ws.onerror=()=>{try{ws.close();}catch(e){}done(Error('WebSocket failed'));};
    ws.onclose=e=>{result.wsClose={code:e.code,clean:e.wasClean,count:result.ws.length};done();};});}
  catch(e){result.wsError=String(e&&e.message||e);}
  result.finished=Date.now();
- try{await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify(result)});}catch(e){}
+ for(let attempt=0;attempt<5;attempt++){try{const report=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify(result)});
+   if(report.ok)break;}catch(e){}await new Promise(resolve=>setTimeout(resolve,500));}
  const good=result.ws.length>=18&&result.wsClose&&result.wsClose.code===1000;
  statusEl.textContent=good?'WebSocket test completed successfully':'WebSocket test found an unstable connection';
  statusEl.className=good?'ok':'bad';detail.textContent='Return to the server terminal for the detailed result.';bar.value=24;
@@ -2860,7 +2861,10 @@ run();
             self.send_error(400)
 
 
-class IPhoneProbeServer(socketserver.UnixStreamServer):
+class IPhoneProbeServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    block_on_close = False
+
     def get_request(self):
         conn, addr = super().get_request()
         conn.settimeout(45)
