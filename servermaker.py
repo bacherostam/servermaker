@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.5.0"
+VERSION = "2.5.1"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -3152,6 +3152,16 @@ def verify_xhttp_public(s, session):
     require(re.fullmatch(r"\d{3}", status) and status not in ("000", "502", "503", "504", "525", "526"),
             f"Cloudflare could not reach the XHTTP origin route (HTTP {status}).")
     session["edge_status"] = status
+    session["edge_reachable"] = True
+
+
+def xhttp_edge_status(session):
+    status = str(session.get("edge_status") or "-")
+    if not session.get("edge_reachable"):
+        return f"Not verified (HTTP {status})"
+    if status == "400":
+        return "Reached; XHTTP rejected the unauthenticated HTTP probe (expected HTTP 400)"
+    return f"Reached through Cloudflare (HTTP {status})"
 
 
 def start_xhttp_test(s):
@@ -3242,6 +3252,7 @@ def xhttp_compatibility_menu(s):
             choice = choose([("1", "Create isolated XHTTP inbound and client"), ("0", "Back")])
             if choice == "0": return
             session = start_xhttp_test(s)
+            show_xhttp_test(s, session)
         else:
             choice = choose([("1", "Show import link / QR"), ("2", "Record device result"),
                              ("3", "View traffic"), ("4", "Remove temporary XHTTP test"),
@@ -3260,7 +3271,11 @@ def xhttp_compatibility_menu(s):
                 up, down = xhttp_stats(s, session)
                 field("Result", session.get("result", "not-tested"))
                 field("Traffic", f"up {up} · down {down} · total {up+down} bytes")
-                field("Cloudflare route", f"HTTP {session.get('edge_status', '-')}")
+                field("Cloudflare route", xhttp_edge_status(session))
+                if up + down == 0:
+                    note("No authenticated XHTTP connection has reached Xray yet. Choose 1, import the test link, connect it, and browse for at least one minute.")
+                else:
+                    note("Authenticated XHTTP traffic reached the isolated test client through Cloudflare.")
             elif choice == "4" and yes("Remove only the temporary XHTTP inbound, client and route?"):
                 cleanup_xhttp_test(s)
         prompt_input("\n  Press Enter to continue...")
