@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.3.7"
+VERSION = "2.3.8"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2727,9 +2727,12 @@ def ios_xui_update(s,session,remove=False):
                 "Primary client is unavailable; refusing iOS client update.")
         if remove:
             for profile in session["profiles"]:
-                if profile["id"] in by_id:
-                    call(prefix+f"/inbounds/delClient/{inbound['id']}/{profile['id']}",
-                         "POST",{},csrf)
+                existing=by_id.get(profile["id"])
+                if existing:
+                    require(existing.get("email")==profile["email"],
+                            "iOS test UUID belongs to another client.")
+                    email=urllib.parse.quote(profile["email"],safe="")
+                    call(prefix+f"/clients/del/{email}","POST",{},csrf)
         else:
             require(not any(c.get("email") in test_emails and c.get("id") not in test_ids
                             for c in by_id.values()),"iOS test client email collision.")
@@ -2742,15 +2745,17 @@ def ios_xui_update(s,session,remove=False):
                 client={"id":profile["id"],"email":profile["email"],"enable":True,
                         "flow":"","limitIp":0,"totalGB":0,"expiryTime":0,
                         "subId":secrets.token_hex(8),"reset":0}
-                call(prefix+"/inbounds/addClient","POST",
-                     {"id":inbound["id"],"settings":json.dumps({"clients":[client]})},csrf)
-                added.append(profile["id"])
+                call(prefix+"/clients/add","POST",
+                     {"client":client,"inboundIds":[inbound["id"]]},csrf)
+                added.append(profile["email"])
         call(prefix+"/server/restartXrayService","POST",{},csrf)
         wait_for("existing WebSocket after iOS update",lambda:verify_origin(s),seconds=60)
     except(Failure,OSError,ValueError,KeyboardInterrupt):
         if added:
-            for client_id in reversed(added):
-                try:call(prefix+f"/inbounds/delClient/{inbound['id']}/{client_id}","POST",{},csrf)
+            for email in reversed(added):
+                try:
+                    encoded=urllib.parse.quote(email,safe="")
+                    call(prefix+f"/clients/del/{encoded}","POST",{},csrf)
                 except Failure:pass
             try:
                 call(prefix+"/server/restartXrayService","POST",{},csrf)

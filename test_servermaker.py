@@ -1397,15 +1397,15 @@ class QuickLoginTests(unittest.TestCase):
             if path.endswith("/inbounds/list"): return [row]
         with patch.object(sm,"xui_session",return_value=(call,"csrf")),patch.object(sm,"verify_origin"):
             sm.ios_xui_update(s,session)
-        add=next(x for x in calls if x[0].endswith("/inbounds/addClient"))
-        self.assertEqual(add[2]["id"],9)
-        self.assertEqual(json.loads(add[2]["settings"])["clients"][0]["id"],client_id)
+        add=next(x for x in calls if x[0].endswith("/clients/add"))
+        self.assertEqual(add[2]["inboundIds"],[9])
+        self.assertEqual(add[2]["client"]["id"],client_id)
         calls.clear()
         row["settings"]=json.dumps({"clients":[{"id":s["client_uuid"],"enable":True},
                                                 {"id":client_id,"email":session["profiles"][0]["email"],"enable":True}]})
         with patch.object(sm,"xui_session",return_value=(call,"csrf")),patch.object(sm,"verify_origin"):
             sm.ios_xui_update(s,session,True)
-        self.assertTrue(any(x[0].endswith(f"/inbounds/delClient/9/{client_id}") for x in calls))
+        self.assertTrue(any(x[0].endswith("/clients/del/sermake-ios-safe-1280-abc123") for x in calls))
 
 
 
