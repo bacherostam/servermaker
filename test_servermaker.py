@@ -1597,6 +1597,16 @@ class OriginMobileTests(unittest.TestCase):
         self.assertNotIn("flow",q)
         self.assertEqual(q["path"],[s["ws_path"]])
 
+    def test_iphone_probe_config_is_cloudflare_streaming_route(self):
+        s=state(); path="/sermake-ios-"+"a"*24+"/"
+        config=sm.iphone_probe_config(s,path)
+        self.assertIn("location = "+path,config)
+        self.assertIn("proxy_set_header Upgrade $http_upgrade;",config)
+        self.assertIn("proxy_buffering off;",config)
+        self.assertIn("proxy_pass http://unix:/data/.sermake-iphone-probe.sock:/probe;",config)
+        with self.assertRaises(sm.Failure):
+            sm.iphone_probe_config(s,"/unsafe/")
+
     def test_mobile_proxy_upgrades_without_disabling_tls(self):
         s=state(); row={"id":1,"domain_names":[s["proxy"]],"forward_host":"xui","forward_port":sm.INBOUND_PORT,
                         "forward_scheme":"https","allow_websocket_upgrade":True,"enabled":True,

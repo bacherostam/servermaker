@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.3.9"
+VERSION = "2.4.0"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2651,6 +2651,290 @@ def verify_public(s, *, data=False):
             edge_test(s, domain["proxy"], data=data)
 
 
+
+IPHONE_PROBE_TTL = 600
+IPHONE_PROBE_SOCKET = ".sermake-iphone-probe.sock"
+
+
+def iphone_probe_config(s, public_path):
+    require(re.fullmatch(r"/sermake-ios-[a-f0-9]{24}/", public_path),
+            "Invalid iPhone probe path.")
+    return upstream_tls_config(s, INBOUND_PORT) + f"""
+
+# Temporary SERMAKE physical-iPhone probe
+location = {public_path} {{
+    access_log off;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Origin $http_origin;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 90s;
+    proxy_send_timeout 90s;
+    proxy_pass http://unix:/data/{IPHONE_PROBE_SOCKET}:/probe;
+}}"""
+
+
+def iphone_probe_proxy(s, token, temporary):
+    host = fqdn(s["proxy"])
+    rows = [r for r in npm_call("/nginx/proxy-hosts", token)
+            if host in r.get("domain_names", [])]
+    require(len(rows) == 1, "Could not uniquely identify the managed client proxy.")
+    row = rows[0]
+    base = upstream_tls_config(s, INBOUND_PORT)
+    require(type(row.get("id")) is int and row["id"] > 0
+            and row.get("domain_names") == [host]
+            and row.get("forward_host") == "xui"
+            and row.get("forward_port") == INBOUND_PORT
+            and row.get("forward_scheme") == "https"
+            and row.get("allow_websocket_upgrade")
+            and row.get("enabled")
+            and row.get("advanced_config") in (base, temporary),
+            "Physical-iPhone probe requires the unmodified managed client proxy.")
+    return f"/nginx/proxy-hosts/{row['id']}", base
+
+
+class IPhoneProbeHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def address_string(self):
+        return "cloudflare-proxy"
+
+    def headers_common(self, content_type, length):
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+
+    def valid(self):
+        return self.headers.get("Host") == self.server.host and time.monotonic() < self.server.deadline
+
+    def do_GET(self):
+        if not self.valid():
+            self.send_error(404)
+            return
+        target = urllib.parse.urlsplit(self.path)
+        if target.path != "/probe":
+            self.send_error(404)
+            return
+        if self.headers.get("Upgrade", "").lower() == "websocket":
+            return self.websocket()
+        query = urllib.parse.parse_qs(target.query)
+        if query.get("payload") == ["1"]:
+            body = self.server.payload
+            self.send_response(200)
+            self.headers_common("application/octet-stream", len(body))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        nonce = secrets.token_urlsafe(24)
+        html = """<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>SERMAKE iPhone test</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f172a;color:#e5edf7;font:16px system-ui}
+main{width:min(440px,calc(100% - 40px));padding:28px;border:1px solid #334155;border-radius:20px;background:#172337}
+h1{font-size:24px}p{color:#b8c5d6;line-height:1.55}.ok{color:#6ee7b7}.bad{color:#fca5a5}
+progress{width:100%;height:14px}</style>
+<main><strong>SERMAKE</strong><h1>Physical iPhone network test</h1>
+<p id="status">Starting through Cloudflare…</p><progress id="bar" max="24" value="0"></progress>
+<p id="detail">Keep Safari open for about 30 seconds.</p></main>
+<script nonce="NONCE">
+const statusEl=document.getElementById('status'),detail=document.getElementById('detail'),bar=document.getElementById('bar');
+const result={schema:1,ua:navigator.userAgent,started:Date.now(),http:[],ws:[],wsClose:null,error:null};
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+async function run(){
+ try{
+  for(let i=0;i<4;i++){const t=performance.now(),r=await fetch(location.pathname+'?payload=1&n='+Math.random(),{cache:'no-store'});
+   if(!r.ok)throw Error('HTTP '+r.status);const b=await r.arrayBuffer();result.http.push({ms:Math.round(performance.now()-t),bytes:b.byteLength});bar.value++;}
+  await new Promise((resolve,reject)=>{const ws=new WebSocket('wss://'+location.host+location.pathname);
+   let sent=0,pending=new Map(),timer;
+   ws.onopen=()=>{timer=setInterval(()=>{if(sent>=20){clearInterval(timer);setTimeout(()=>ws.close(1000,'complete'),500);return}
+    const value=String(Date.now())+'-'+sent++;pending.set(value,performance.now());ws.send(value);bar.value=4+sent;},1000)};
+   ws.onmessage=e=>{const start=pending.get(String(e.data));if(start!==undefined){result.ws.push(Math.round(performance.now()-start));pending.delete(String(e.data));}};
+   ws.onerror=()=>reject(Error('WebSocket failed'));
+   ws.onclose=e=>{clearInterval(timer);result.wsClose={code:e.code,clean:e.wasClean,count:result.ws.length};resolve();};});
+ }catch(e){result.error=String(e&&e.message||e)}
+ result.finished=Date.now();
+ try{await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify(result)});}catch(e){}
+ const good=!result.error&&result.ws.length>=18&&result.wsClose&&result.wsClose.code===1000;
+ statusEl.textContent=good?'Test completed successfully':'Test found an unstable connection';
+ statusEl.className=good?'ok':'bad';detail.textContent=good?'Return to the server terminal.':'Return to the server terminal for the detailed result.';bar.value=24;
+}
+run();
+</script></html>""".replace("NONCE", nonce)
+        body = html.encode()
+        self.send_response(200)
+        self.headers_common("text/html; charset=utf-8", len(body))
+        self.send_header("Content-Security-Policy",
+                         f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+                         "connect-src 'self' wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def websocket(self):
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if not re.fullmatch(r"[A-Za-z0-9+/]{20,28}={0,2}", key):
+            self.send_error(400)
+            return
+        accept = base64.b64encode(hashlib.sha1(
+            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        self.connection.settimeout(8)
+        try:
+            while True:
+                head = self.rfile.read(2)
+                if len(head) != 2:
+                    return
+                opcode, masked, length = head[0] & 15, head[1] >> 7, head[1] & 127
+                if length == 126:
+                    length = int.from_bytes(self.rfile.read(2), "big")
+                elif length == 127:
+                    length = int.from_bytes(self.rfile.read(8), "big")
+                if not masked or length > 4096:
+                    return
+                mask = self.rfile.read(4)
+                data = self.rfile.read(length)
+                if len(mask) != 4 or len(data) != length:
+                    return
+                data = bytes(value ^ mask[i % 4] for i, value in enumerate(data))
+                if opcode == 8:
+                    self.wfile.write(b"\x88\x02\x03\xe8")
+                    self.wfile.flush()
+                    return
+                if opcode == 9:
+                    out = bytes([0x8A, len(data)]) + data
+                elif opcode in (1, 2):
+                    out = bytes([0x80 | opcode, len(data)]) + data
+                else:
+                    continue
+                self.wfile.write(out)
+                self.wfile.flush()
+        except (OSError, TimeoutError):
+            return
+
+    def do_POST(self):
+        if (not self.valid() or urllib.parse.urlsplit(self.path).path != "/probe"
+                or self.headers.get("Origin") != "https://" + self.server.host
+                or self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json"):
+            self.send_error(403)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            require(1 <= length <= 16384, "Invalid probe result size.")
+            result = json.loads(self.rfile.read(length))
+            require(isinstance(result, dict) and result.get("schema") == 1
+                    and isinstance(result.get("http"), list)
+                    and isinstance(result.get("ws"), list), "Invalid probe result.")
+            self.server.result = result
+            self.server.finished.set()
+            body = b"Recorded."
+            self.send_response(200)
+            self.headers_common("text/plain; charset=utf-8", len(body))
+            self.end_headers()
+            self.wfile.write(body)
+        except (Failure, ValueError, OSError):
+            self.send_error(400)
+
+
+class IPhoneProbeServer(socketserver.UnixStreamServer):
+    def get_request(self):
+        conn, addr = super().get_request()
+        conn.settimeout(45)
+        return conn, addr
+
+    def handle_error(self, request, client_address):
+        log("Temporary iPhone probe request did not complete.")
+
+
+def physical_iphone_probe(s):
+    require(s.get("backend_tls") and s["phase"] == "complete"
+            and origin_guard_status() and not PENDING.exists(),
+            "Apply origin protection and complete TLS before the physical-iPhone test.")
+    host = fqdn(s["proxy"])
+    public_path = f"/sermake-ios-{secrets.token_hex(12)}/"
+    socket_path = ROOT / "npm/data" / IPHONE_PROBE_SOCKET
+    require(socket_path.parent.is_dir() and not socket_path.parent.is_symlink(),
+            "Managed NPM data directory is unsafe or missing.")
+    if socket_path.exists() or socket_path.is_symlink():
+        info = socket_path.lstat()
+        require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid(),
+                "Unexpected file at the temporary iPhone probe socket path.")
+        socket_path.unlink()
+    server = IPhoneProbeServer(str(socket_path), IPhoneProbeHandler)
+    server.host = host
+    server.deadline = time.monotonic() + IPHONE_PROBE_TTL
+    server.finished = threading.Event()
+    server.result = None
+    server.payload = secrets.token_bytes(262144)
+    os.chmod(socket_path, 0o666)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    token = route = base = temporary = None
+    try:
+        temporary = iphone_probe_config(s, public_path)
+        with stage(1, 1, "Publishing temporary Cloudflare-only iPhone probe"):
+            token = npm_auth(s)
+            route, base = iphone_probe_proxy(s, token, temporary)
+            change_quick_login_proxy(route, token, base, temporary)
+            compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
+            response = run("curl", "--fail", "--silent", "--show-error", "--max-time", "10",
+                           "--noproxy", "*", "--resolve", f"{host}:443:127.0.0.1",
+                           f"https://{host}{public_path}", capture=True, quiet=True)
+            require("Physical iPhone network test" in response,
+                    "Temporary iPhone probe failed its local HTTPS check.")
+        link = f"https://{host}{public_path}"
+        banner("Physical iPhone test")
+        print("  Scan this QR with the iPhone Camera and keep Safari open.")
+        print("  No ChatGPT login, panel password or origin IP is used.\n")
+        print("  " + link)
+        print_qr(link)
+        with interactive_prompt():
+            while not server.finished.wait(0.25):
+                if time.monotonic() >= server.deadline:
+                    break
+        result = server.result
+        if not result:
+            note("Physical-iPhone test expired or did not return a result.", important=True)
+            return
+        http_rows = result.get("http", [])
+        ws_rows = [x for x in result.get("ws", []) if type(x) is int and 0 <= x <= 60000]
+        close = result.get("wsClose") if isinstance(result.get("wsClose"), dict) else {}
+        total = sum(x.get("bytes", 0) for x in http_rows if isinstance(x, dict))
+        duration = sum(x.get("ms", 0) for x in http_rows if isinstance(x, dict))
+        field("Device", "iPhone/iOS" if re.search(r"iPhone|iPad", str(result.get("ua", ""))) else "Other browser")
+        field("HTTPS payload", f"{total} bytes in {duration} ms")
+        field("WebSocket echoes", f"{len(ws_rows)}/20")
+        field("WebSocket RTT", f"{round(sum(ws_rows)/len(ws_rows))} ms average" if ws_rows else "No replies")
+        field("Close", f"{close.get('code', '-')} · clean={close.get('clean', False)}")
+        if not result.get("error") and len(ws_rows) >= 18 and close.get("code") == 1000:
+            note("Physical iPhone → Cloudflare → NPM WebSocket path is stable.")
+            note("If SNI Tunnel still stalls, the remaining fault is inside its VLESS/TUN handling, not the server edge.", important=True)
+        else:
+            note("Physical iPhone browser reproduced an edge/WebSocket failure: " + str(result.get("error") or close), important=True)
+    finally:
+        server.shutdown()
+        worker.join(timeout=5)
+        server.server_close()
+        socket_path.unlink(missing_ok=True)
+        if route is not None:
+            try:
+                change_quick_login_proxy(route, token, temporary, base)
+                compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
+                verify_origin(s)
+            except (Failure, OSError):
+                note("Temporary probe route could not be removed; its private socket is closed.", important=True)
+
+
 def mobile_diagnostics(s):
     banner("Cloudflare / mobile diagnostics")
     field("Origin guard", "Installed" if origin_guard_status() else "Missing or unverified")
@@ -4426,7 +4710,8 @@ def menu(release, public_ip=None):
                        ("8", "Reinstall / repair services"), ("9", "Update SERMAKE"),
                        ("10", "View latest diagnostic log"), ("11", "Clean uninstall"),
                        ("12", "Reset managed setup"), ("13", "Apply origin protection / mobile compatibility"),
-                       ("14", "Cloudflare / mobile diagnostics"), ("15", "iOS compatibility test"), ("0", "Exit")]
+                       ("14", "Cloudflare / mobile diagnostics"), ("15", "iOS compatibility test"),
+                       ("16", "Physical iPhone browser test"), ("0", "Exit")]
         choice = choose(options)
         if choice == "0":
             return
@@ -4475,6 +4760,8 @@ def menu(release, public_ip=None):
                 mobile_diagnostics(s)
             elif choice == "15":
                 ios_compatibility_menu(s)
+            elif choice == "16":
+                physical_iphone_probe(s)
             elif choice == "10":
                 logs = sorted(LOG_DIR.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True)
                 if logs:
