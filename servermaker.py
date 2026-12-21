@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.3.4"
+VERSION = "2.3.5"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2715,27 +2715,47 @@ def ios_managed_inbound(s,rows):
             "Existing inbound does not match the managed port, path and primary client.")
     return inbound
 def ios_xui_update(s,session,remove=False):
-    call,csrf=xui_session(s);prefix="/panel/api";old=None
+    call,csrf=xui_session(s);prefix="/panel/api";added=[]
     try:
-        inbound=ios_managed_inbound(s,call(prefix+"/inbounds/list") or []);old=dict(inbound)
-        for k in ("settings","streamSettings","sniffing"):
-            if not isinstance(old.get(k),str):old[k]=json.dumps(old.get(k) or {})
-        settings=xui_json_object(old["settings"],"inbound settings");clients=list(settings.get("clients") or [])
-        ids={p["id"] for p in session["profiles"]};emails={p["email"] for p in session["profiles"]}
-        if remove:clients=[c for c in clients if not(isinstance(c,dict) and c.get("id") in ids)]
+        inbound=ios_managed_inbound(s,call(prefix+"/inbounds/list") or [])
+        settings=xui_json_object(inbound.get("settings"),"inbound settings")
+        clients=list(settings.get("clients") or [])
+        by_id={c.get("id"):c for c in clients if isinstance(c,dict)}
+        test_ids={p["id"] for p in session["profiles"]}
+        test_emails={p["email"] for p in session["profiles"]}
+        require(any(c.get("id")==s["client_uuid"] and c.get("enable") for c in by_id.values()),
+                "Primary client is unavailable; refusing iOS client update.")
+        if remove:
+            for profile in session["profiles"]:
+                if profile["id"] in by_id:
+                    call(prefix+f"/inbounds/delClient/{inbound['id']}/{profile['id']}",
+                         "POST",{},csrf)
         else:
-            require(not any(isinstance(c,dict) and(c.get("id") in ids or c.get("email") in emails) for c in clients),"iOS test client collision.")
-            clients.extend({"id":p["id"],"email":p["email"],"enable":True,"flow":"","limitIp":0,"totalGB":0,"expiryTime":0,"subId":secrets.token_hex(8),"reset":0} for p in session["profiles"])
-        require(any(isinstance(c,dict) and c.get("id")==s["client_uuid"] and c.get("enable") for c in clients),"Primary client would be lost.")
-        call(prefix+f"/inbounds/update/{inbound['id']}","POST",dict(old,settings=json.dumps(dict(settings,clients=clients))),csrf)
+            require(not any(c.get("email") in test_emails and c.get("id") not in test_ids
+                            for c in by_id.values()),"iOS test client email collision.")
+            for profile in session["profiles"]:
+                existing=by_id.get(profile["id"])
+                if existing:
+                    require(existing.get("email")==profile["email"],
+                            "iOS test UUID belongs to another client.")
+                    continue
+                client={"id":profile["id"],"email":profile["email"],"enable":True,
+                        "flow":"","limitIp":0,"totalGB":0,"expiryTime":0,
+                        "subId":secrets.token_hex(8),"reset":0}
+                call(prefix+"/inbounds/addClient","POST",
+                     {"id":inbound["id"],"settings":json.dumps({"clients":[client]})},csrf)
+                added.append(profile["id"])
         call(prefix+"/server/restartXrayService","POST",{},csrf)
         wait_for("existing WebSocket after iOS update",lambda:verify_origin(s),seconds=60)
     except(Failure,OSError,ValueError,KeyboardInterrupt):
-        if old:
+        if added:
+            for client_id in reversed(added):
+                try:call(prefix+f"/inbounds/delClient/{inbound['id']}/{client_id}","POST",{},csrf)
+                except Failure:pass
             try:
-                call(prefix+f"/inbounds/update/{old['id']}","POST",old,csrf);call(prefix+"/server/restartXrayService","POST",{},csrf)
+                call(prefix+"/server/restartXrayService","POST",{},csrf)
                 wait_for("restored primary WebSocket",lambda:verify_origin(s),seconds=60)
-            except(Failure,OSError):note("iOS rollback could not be verified.",important=True)
+            except(Failure,OSError):note("iOS client rollback could not be verified.",important=True)
         raise
     finally:
         try:call("/logout","POST",{},csrf)

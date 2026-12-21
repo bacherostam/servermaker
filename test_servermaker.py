@@ -1384,6 +1384,30 @@ class QuickLoginTests(unittest.TestCase):
         self.assertTrue(all(p["server_verified"] for p in session["profiles"]))
 
 
+
+    def test_ios_clients_use_dedicated_xui_client_endpoints(self):
+        s=state();client_id="33333333-3333-4333-8333-333333333333"
+        session={"profiles":[{"id":client_id,"email":"sermake-ios-safe-1280-abc123"}]}
+        row={"id":9,"port":sm.INBOUND_PORT,"protocol":"vless","enable":True,
+             "settings":json.dumps({"clients":[{"id":s["client_uuid"],"email":"main","enable":True}]}),
+             "streamSettings":json.dumps({"network":"ws","wsSettings":{"path":s["ws_path"]}})}
+        calls=[]
+        def call(path,method="GET",data=None,csrf=None):
+            calls.append((path,method,data))
+            if path.endswith("/inbounds/list"): return [row]
+        with patch.object(sm,"xui_session",return_value=(call,"csrf")),patch.object(sm,"verify_origin"):
+            sm.ios_xui_update(s,session)
+        add=next(x for x in calls if x[0].endswith("/inbounds/addClient"))
+        self.assertEqual(add[2]["id"],9)
+        self.assertEqual(json.loads(add[2]["settings"])["clients"][0]["id"],client_id)
+        calls.clear()
+        row["settings"]=json.dumps({"clients":[{"id":s["client_uuid"],"enable":True},
+                                                {"id":client_id,"email":session["profiles"][0]["email"],"enable":True}]})
+        with patch.object(sm,"xui_session",return_value=(call,"csrf")),patch.object(sm,"verify_origin"):
+            sm.ios_xui_update(s,session,True)
+        self.assertTrue(any(x[0].endswith(f"/inbounds/delClient/9/{client_id}") for x in calls))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
