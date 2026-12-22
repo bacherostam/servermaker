@@ -118,6 +118,8 @@ Version 3.1.0 turns the persistent dashboard into an iPhone-first troubleshootin
 
 Version 3.1.1 restarts the persistent web daemon after every install or update instead of merely enabling an already-running service. This guarantees that the new dashboard, bundled Vazirmatn assets, lock diagnostics, and iPhone workflow are actually served. Opening the dashboard from menu option 18 also reconciles and restarts the service as a self-healing action.
 
+Version 3.1.2 lets a web operation safely take over a verified SERMAKE terminal session that is merely waiting at an idle prompt. The existing pidfd-protected handoff still refuses to terminate a busy maintenance task, a pending SSH-security transaction, or an unrelated process, eliminating false “another operation” failures without weakening concurrency safety.
+
 ### Repair, update and cleanup
 
 - **Reinstall / repair:** pulls the pinned images and recreates only the managed containers, retaining configuration, databases, clients, passwords and certificates. Brief interruption is expected.

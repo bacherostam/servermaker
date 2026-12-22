@@ -1521,6 +1521,12 @@ class WebDashboardTests(unittest.TestCase):
         main_source=inspect.getsource(sm.main)
         self.assertIn("args.install or not current.get(\"web_ready\")",main_source)
 
+    def test_dashboard_safely_takes_over_only_idle_sermake_prompt(self):
+        import inspect
+        source=inspect.getsource(sm.web_operation_lock)
+        self.assertIn("replace_previous_session(lock, timeout=8)",source)
+        self.assertIn("یک عملیات واقعی SERMAKE هنوز در حال اجراست",source)
+
     def test_dashboard_is_vazirmatn_rtl_and_iphone_first(self):
         page=sm.web_dashboard_html()
         self.assertIn('lang="fa" dir="rtl"',page)

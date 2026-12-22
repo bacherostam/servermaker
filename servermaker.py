@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.1.1"
+VERSION = "3.1.2"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2643,10 +2643,19 @@ def web_operation_lock():
         info = os.fstat(lock.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
                 "Unsafe SERMAKE operation lock.")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Failure("یک عملیات دیگر SERMAKE در حال اجراست؛ اگر منوی ترمینال باز است از آن خارج شوید، سپس دوباره تلاش کنید.") from None
+        if not try_lock(lock):
+            try:
+                # The persistent terminal menu historically kept MAIN_LOCK
+                # while waiting at a prompt.  Reuse the pidfd-protected handoff
+                # to close only a verified, idle SERMAKE prompt.  A busy task,
+                # security transaction, or unrelated lock owner is never
+                # terminated and produces a clear error instead.
+                replace_previous_session(lock, timeout=8)
+            except Failure as exc:
+                raise Failure(
+                    "یک عملیات واقعی SERMAKE هنوز در حال اجراست؛ پس از پایان آن دوباره تلاش کنید.",
+                    detail=str(exc),
+                ) from None
         lock.seek(0)
         lock.truncate()
         lock.write(json.dumps({"pid": os.getpid(), "version": VERSION, "activity": "web-operation"}))
