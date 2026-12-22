@@ -106,7 +106,7 @@ The first web release provides:
 - a real test from the current phone/computer browser using a 256 KiB HTTPS payload and 20 WebSocket echo/RTT checks;
 - graphical creation, display, traffic status, copy and cleanup for isolated iPhone HTTP/2 and Android HTTP/3 XHTTP profiles.
 
-The dashboard deliberately keeps terminal rescue and high-impact host operations available through `sermake`. It does not expose Docker, NPM admin, 3x-ui API or a shell to the browser. Authentication uses a random independent password, a signed 12-hour Secure/HttpOnly/SameSite=Strict cookie, same-origin checks, CSRF protection and login throttling. Responses disable caching, framing, referrers and unused browser permissions; the random dashboard route has NPM access logging disabled. Configuration values are returned only after authentication. Browser-device results are held in memory and disappear when the dashboard service restarts.
+The dashboard deliberately keeps terminal rescue and high-impact host operations available through `sermake`. It does not expose Docker, NPM admin, 3x-ui API or a shell to the browser. Authentication uses a random independent password, a signed 12-hour Secure/HttpOnly/SameSite=Strict cookie, same-origin checks, CSRF protection and login throttling. Responses disable caching, framing, referrers and unused browser permissions; the random dashboard route has NPM access logging disabled. Administrative values are returned only after authentication. Physical-device reports are retained as a bounded root-only history and can be cleared from the management dashboard without deleting test clients.
 
 The route remains behind the existing orange-cloud panel DNS record and the Cloudflare-only host ingress guard. The backend binds only `/opt/servermaker/npm/data/.sermake-web.sock`; it never binds `0.0.0.0`, opens a new UFW rule or adds a Docker-published port. As with the VLESS service, this protects inbound origin access but does not hide the VPS outbound exit IP from destinations reached through the proxy.
 
@@ -125,6 +125,8 @@ Version 3.1.3 replaces the dashboard installer’s fragile translated-text asser
 Version 3.1.4 classifies partial physical-iPhone results separately from a total Cloudflare/HTTPS failure. The dashboard now reports completed HTTPS samples out of four, preserves WebSocket evidence, labels mixed results as an intermittent edge/mobile path, and offers the iPhone HTTP/2 XHTTP profile directly instead of incorrectly recommending repeated server repair.
 
 Version 3.2.0 adds a dashboard action that clears physical-Safari and recorded profile outcomes without deleting test clients, UUIDs, routes or configuration. It snapshots current per-client Xray counters as a new baseline, so subsequent traffic starts visually from zero and belongs to the new test round.
+
+Version 3.3.0 separates the authenticated laptop dashboard from a passwordless physical-iPhone Safari surface. The device page is published only on the orange-cloud client hostname under a random 128-bit capability path, through the existing NPM Unix-socket route, with no origin port or IP exposure. Profiles created on the management dashboard appear automatically on the iPhone page; Safari HTTPS/WebSocket diagnostics and per-profile outcomes are posted back into a bounded root-only report history. The management dashboard shows the device-page QR and a copyable structured report, eliminating cross-device configuration copying while keeping administrative operations authenticated.
 
 ### Repair, update and cleanup
 

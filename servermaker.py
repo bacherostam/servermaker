@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.2.0"
+VERSION = "3.3.0"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -72,6 +72,7 @@ WEB_UNIT = Path("/etc/systemd/system/sermake-web.service")
 WEB_SESSION_TTL = 12 * 60 * 60
 WEB_ASSET_DIR = ROOT / "web-assets"
 WEB_DEVICE_RESULT = ROOT / "web-device-result.json"
+WEB_DEVICE_REPORTS = ROOT / "web-device-reports.json"
 WEB_FONT_ASSETS = {
     "vazirmatn-arabic-400-normal.woff2": "e31830d3a52e0259b176326385d82bc469581a9898046300de46e5c00f6b7064",
     "vazirmatn-arabic-700-normal.woff2": "aa79f9419fa0f5efcf301158b7405d188c4d434c86c32efad1e8669752feb344",
@@ -2032,6 +2033,49 @@ location ^~ {path} {{
 }}"""
 
 
+def safari_test_path(s):
+    value = s.get("safari_path")
+    require(isinstance(value, str) and re.fullmatch(r"/sermake-device-[a-f0-9]{32}/", value),
+            "Managed Safari test path is missing or invalid.")
+    return value
+
+
+def safari_test_url(s):
+    return f"https://{fqdn(s['proxy'])}{safari_test_path(s)}"
+
+
+def safari_test_route(s):
+    if not s.get("web_enabled") or not s.get("safari_path"):
+        return ""
+    path = safari_test_path(s)
+    return f"""
+
+# Passwordless SERMAKE physical-device test; unguessable capability path.
+location ^~ {path} {{
+    access_log off;
+    client_max_body_size 48k;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Origin $http_origin;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For "";
+    proxy_set_header X-Real-IP "";
+    proxy_set_header Cookie "";
+    proxy_set_header Authorization "";
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $http_connection;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_pass http://unix:/data/{WEB_SOCKET}:/;
+}}"""
+
+
+def client_proxy_config(s, *, include_safari=True):
+    return (upstream_tls_config(s, INBOUND_PORT)
+            + (safari_test_route(s) if include_safari else ""))
+
+
 def panel_proxy_config(s):
     return upstream_tls_config(s, PANEL_PORT) + web_dashboard_route(s)
 
@@ -2100,7 +2144,9 @@ def mobile_proxy_upgrade(s):
     """Upgrade only exact managed node hosts. Retain UUID, path, TLS and custom locations."""
     token = npm_auth(s)
     xhttp = read_xhttp_test()
-    active_xhttp_configs = ((xhttp_proxy_config(s, xhttp), legacy_xhttp_proxy_config(s, xhttp))
+    active_xhttp_configs = ((xhttp_proxy_config(s, xhttp),
+                             xhttp_proxy_config(s, xhttp, include_safari=False),
+                             legacy_xhttp_proxy_config(s, xhttp))
                             if xhttp else ())
     changes = []
     try:
@@ -2115,13 +2161,14 @@ def mobile_proxy_upgrade(s):
                     and row.get("forward_port") == INBOUND_PORT and row.get("forward_scheme") == "https"
                     and row.get("allow_websocket_upgrade") and row.get("enabled"),
                     f"Client proxy differs from managed settings: {name}")
-            target = upstream_tls_config(s, INBOUND_PORT)
+            target = client_proxy_config(s)
             old = row.get("advanced_config")
             if (old == target or old in active_xhttp_configs
                     or managed_xhttp_proxy_config(s, old)
                     or managed_iphone_probe_config(s, old)):
                 continue
-            require(old in (upstream_tls_config(s, INBOUND_PORT, mobile=False),
+            require(old in (upstream_tls_config(s, INBOUND_PORT),
+                            upstream_tls_config(s, INBOUND_PORT, mobile=False),
                             legacy_mobile_upstream_tls_config(s)),
                     f"Custom client proxy configuration at {name}; inspect manually.")
             path = f"/nginx/proxy-hosts/{row['id']}"
@@ -2593,7 +2640,31 @@ def web_device_result_read():
         return None
 
 
+def web_device_reports_read():
+    if not WEB_DEVICE_REPORTS.exists():
+        return []
+    try:
+        value = json.loads(read_private_text(WEB_DEVICE_REPORTS, 262144))
+        require(isinstance(value, list) and len(value) <= 20
+                and all(isinstance(item, dict) and item.get("schema") == 2
+                        for item in value), "Saved Safari report history is invalid.")
+        return value
+    except (Failure, ValueError, OSError):
+        return []
+
+
 def web_device_result_write(value):
+    attempts = []
+    for item in value.get("http_attempts", [])[:4]:
+        if not isinstance(item, dict):
+            continue
+        attempts.append({
+            "status": max(0, min(599, int(item.get("status") or 0))),
+            "bytes": max(0, min(4 * 1024 * 1024, int(item.get("bytes") or 0))),
+            "ms": max(0, min(120000, int(item.get("ms") or 0))),
+            "error": str(item.get("error") or "")[:120],
+        })
+    connection = value.get("connection") if isinstance(value.get("connection"), dict) else {}
     result = {
         "schema": 2,
         "recorded": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -2603,8 +2674,24 @@ def web_device_result_write(value):
         "echoes": int(value["echoes"]), "rtt_ms": int(value["rtt_ms"]),
         "close_code": int(value["close_code"]), "clean": bool(value.get("clean")),
         "duration_ms": int(value.get("duration_ms") or 0), "ok": bool(value["ok"]),
+        "online": bool(value.get("online", True)),
+        "visibility": str(value.get("visibility") or "")[:32],
+        "http_attempts": attempts,
+        "ws_opened": bool(value.get("ws_opened")),
+        "ws_errors": max(0, min(20, int(value.get("ws_errors") or 0))),
+        "connection": {
+            "type": str(connection.get("type") or "")[:32],
+            "effectiveType": str(connection.get("effectiveType") or "")[:32],
+            "downlink": connection.get("downlink") if type(connection.get("downlink")) in (int, float) else None,
+            "rtt": connection.get("rtt") if type(connection.get("rtt")) in (int, float) else None,
+            "saveData": bool(connection.get("saveData")),
+        },
     }
     atomic_text(WEB_DEVICE_RESULT, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    history = [result] + [item for item in web_device_reports_read()
+                          if item.get("recorded") != result["recorded"]]
+    atomic_text(WEB_DEVICE_REPORTS,
+                json.dumps(history[:20], ensure_ascii=False, indent=2) + "\n")
     return result
 
 
@@ -2711,7 +2798,7 @@ def web_ios_payload(s):
 def web_recommendation(device, ios, xhttp):
     if not device:
         return {"code": "browser-first", "tone": "info", "title": "ابتدا آزمون واقعی آیفون را اجرا کنید",
-                "detail": "این پنل را در Safari آیفون باز کنید و آزمون ۲۵ ثانیه‌ای را تا پایان باز نگه دارید."}
+                "detail": "پنل جداگانهٔ Safari را با QR روی آیفون باز کنید و آزمون ۲۵ ثانیه‌ای را تا پایان باز نگه دارید؛ گزارش خودکار اینجا ثبت می‌شود."}
     payload_size = 262144
     https_ok = min(4, int(device.get("bytes", 0) or 0) // payload_size)
     https_errors = int(device.get("http_errors", 0) or 0)
@@ -2754,7 +2841,7 @@ def web_recommendation(device, ios, xhttp):
 
 
 def web_allowed_config_uris(s):
-    values = {client_uri(s)}
+    values = {client_uri(s), safari_test_url(s)}
     ios = read_ios_test()
     if ios and ios.get("phase") == "active":
         values.update(ios_profile_uri(s, p, p["id"]) for p in ios["profiles"])
@@ -2804,10 +2891,41 @@ def web_status_payload(s, token, server):
             "security": security_label(), "backend_tls": bool(s.get("backend_tls")),
             "origin_guard": origin_guard_status(), "proxied": bool(s.get("proxied")),
             "panel_url": f"https://{s['panel']}{s['panel_path']}",
+            "safari_url": safari_test_url(s),
             "client_uri": client_uri(s), "containers": web_container_summary(),
             "csrf": web_csrf(s, token), "job": server.job, "xhttp": xhttp_payload,
             "ios": ios_payload, "last_device_test": device,
+            "device_reports": web_device_reports_read(),
             "recommendation": web_recommendation(device, ios_payload, xhttp_payload)}
+
+
+def web_device_status_payload(s, server):
+    """Minimal capability-scoped data for the passwordless physical device."""
+    try:
+        ios = web_ios_payload(s)
+    except (Failure, OSError, ValueError):
+        ios = None
+    xhttp = read_xhttp_test()
+    xhttp_payload = None
+    if xhttp and xhttp.get("phase") == "active":
+        try:
+            up, down = traffic_since_baseline(*xhttp_stats(s, xhttp),
+                                              xhttp.get("traffic_baseline"))
+        except (Failure, OSError, ValueError):
+            up, down = 0, 0
+        xhttp_payload = {
+            "traffic": {"up": up, "down": down, "total": up + down},
+            "ios_uri": xhttp_test_uri(s, xhttp, "ios-h2"),
+            "result": xhttp.get("result", "not-tested"),
+        }
+    return {
+        "version": VERSION,
+        "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "primary": {"title": "کانفیگ اصلی WebSocket", "uri": client_uri(s)},
+        "ios": ios,
+        "xhttp": xhttp_payload,
+        "last_device_test": server.device_result,
+    }
 
 
 def web_job_update(server, **values):
@@ -2836,6 +2954,7 @@ def web_reset_test_results(s, server):
         xhttp["traffic_baseline"] = {"up": xhttp_current[0], "down": xhttp_current[1]}
         write_xhttp_test(xhttp)
     WEB_DEVICE_RESULT.unlink(missing_ok=True)
+    WEB_DEVICE_REPORTS.unlink(missing_ok=True)
     server.device_result = None
 
 
@@ -2917,6 +3036,35 @@ def web_run_job(server, kind):
                        error=redact(str(exc))[:500])
 
 
+def safari_test_html():
+    return r'''<!doctype html>
+<html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex,nofollow,noarchive">
+<title>SERMAKE · آزمایش آیفون</title><style>
+@font-face{font-family:Vazirmatn;src:url('assets/vazirmatn-arabic-400-normal.woff2') format('woff2');font-weight:400;font-display:swap}
+@font-face{font-family:Vazirmatn;src:url('assets/vazirmatn-arabic-700-normal.woff2') format('woff2');font-weight:700 900;font-display:swap}
+@font-face{font-family:Vazirmatn;src:url('assets/vazirmatn-latin-400-normal.woff2') format('woff2');font-weight:400;font-display:swap;unicode-range:U+0000-024F}
+:root{color-scheme:dark;--bg:#06101d;--card:#10213a;--line:#29496e;--cyan:#37ccfa;--green:#32d39a;--red:#ff6687;--amber:#f7b64f;--muted:#a9bdd3;--text:#f2f8ff}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 85% -5%,#234d7b,var(--bg) 42%);color:var(--text);font-family:Vazirmatn,Tahoma,sans-serif;line-height:1.75;min-height:100vh}.shell{max-width:760px;margin:auto;padding:20px 13px 70px}.brand{direction:ltr;letter-spacing:5px;font-weight:900;font-size:23px}.muted{color:var(--muted)}.card{background:linear-gradient(145deg,#132846,var(--card));border:1px solid var(--line);border-radius:20px;padding:18px;margin:14px 0;box-shadow:0 18px 50px #0005}h1{font-size:25px;line-height:1.5}h2{font-size:20px}h3{font-size:17px}h1,h2,h3,p{margin-top:0}.pill{display:inline-block;background:#193653;border-radius:999px;padding:4px 10px;font-size:13px}.ok{color:var(--green)}.bad{color:var(--red)}.warn{color:var(--amber)}button,a.btn{font:inherit;border:0;border-radius:13px;padding:12px 15px;background:var(--cyan);color:#03283a;font-weight:800;text-decoration:none;display:inline-flex;justify-content:center;align-items:center;margin:3px;cursor:pointer}button.good{background:#08775f;color:#fff}button.warn{background:#8b5813;color:#fff}button.bad{background:#8c2038;color:#fff}.row{display:flex;flex-wrap:wrap;gap:6px}.row>*{flex:1 1 145px}.profile{border:1px solid var(--line);border-radius:16px;background:#081829;padding:14px;margin:11px 0}textarea{width:100%;min-height:92px;background:#04101d;color:#d4edff;border:1px solid var(--line);border-radius:11px;padding:11px;direction:ltr;text-align:left;word-break:break-all;resize:vertical;font:13px ui-monospace,monospace}.metric{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.metric>div{background:#071522;border:1px solid #24415f;border-radius:12px;padding:10px}.ltr{direction:ltr;text-align:left}progress{width:100%;height:14px;accent-color:var(--cyan)}#toast{position:fixed;bottom:15px;left:15px;right:15px;background:#183655;border:1px solid #4d779d;padding:13px;border-radius:13px;display:none;z-index:5}@media(max-width:520px){.metric{grid-template-columns:1fr}button,a.btn{width:100%;margin:3px 0}.card{padding:16px}}
+</style><main class="shell"><div class="brand">SERMAKE</div><p class="muted">آزمایش فیزیکی آیفون · بدون ورود به پنل مدیریت</p>
+<section class="card"><span class="pill">مرحلهٔ ۱</span><h1>آزمون مستقیم Safari</h1><p class="muted">چهار درخواست HTTPS و بیست رفت‌وبرگشت WebSocket از همین آیفون اجرا و گزارش کامل آن خودکار در پنل مدیریتی ذخیره می‌شود.</p><button id="runTest">شروع آزمون ۲۵ ثانیه‌ای</button><progress id="testProgress" max="24" value="0"></progress><p id="testLive" class="muted">آماده</p><div id="testResult"></div></section>
+<section class="card"><span class="pill">مرحلهٔ ۲ و ۳</span><h2>کانفیگ‌های آمادهٔ همین سرور</h2><p class="muted">هر کانفیگی که روی پنل مدیریتی ساخته شود، خودکار اینجا ظاهر می‌شود. آن را در برنامه باز کن، یک دقیقه وصل بمان و سپس نتیجه را همین‌جا ثبت کن.</p><div id="configs"><p class="muted">در حال دریافت کانفیگ‌ها…</p></div></section>
+<section class="card"><h2>ارتباط با پنل مدیریتی</h2><div class="metric"><div><b>آخرین همگام‌سازی</b><div id="updated" class="ltr muted">-</div></div><div><b>ارسال گزارش</b><div id="reportState" class="muted">آماده</div></div></div><button id="refresh">به‌روزرسانی کانفیگ و ترافیک</button><p class="muted">این نشانی تصادفی نقش مجوز آزمایش را دارد؛ آن را عمومی منتشر نکن.</p></section></main><div id="toast"></div>
+<script nonce="NONCE">
+const $=q=>document.querySelector(q),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),fmt=n=>new Intl.NumberFormat('fa-IR').format(Number(n||0));let state=null;
+function toast(s){const t=$('#toast');t.textContent=s;t.style.display='block';clearTimeout(t._);t._=setTimeout(()=>t.style.display='none',3500)}
+async function api(path,opt={}){opt.credentials='omit';opt.cache='no-store';opt.headers={...(opt.headers||{}),'Accept':'application/json'};const r=await fetch(path,opt),d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'خطای ارتباط با سرور');return d}
+async function copy(v){try{await navigator.clipboard.writeText(v);toast('در کلیپ‌بورد آیفون کپی شد.')}catch(e){toast('متن کانفیگ را لمس و Copy کن.')}}
+function buttons(kind,key,result){return `<div class="row"><button class="good" data-result="works" data-kind="${kind}" data-key="${esc(key)}">پایدار بود</button><button class="warn" data-result="unstable" data-kind="${kind}" data-key="${esc(key)}">ناپایدار بود</button><button class="bad" data-result="fails" data-kind="${kind}" data-key="${esc(key)}">کار نکرد</button></div><p class="muted">نتیجهٔ ثبت‌شده: ${esc(({works:'پایدار',unstable:'ناپایدار',fails:'ناموفق','not-tested':'هنوز ثبت نشده'})[result]||result)}</p>`}
+function card(title,uri,traffic,kind,key,result,extra=''){const id='c-'+Math.random().toString(16).slice(2),resultUi=kind==='primary'?'':buttons(kind,key,result);return `<article class="profile"><h3>${esc(title)}</h3>${extra}<p><b class="${traffic>0?'ok':'muted'}">${fmt(traffic)} بایت ترافیک احرازشدهٔ Xray</b></p><textarea id="${id}" readonly>${esc(uri)}</textarea><div class="row"><a class="btn" href="${esc(uri)}">بازکردن در برنامه</a><button data-copy="${id}">کپی کانفیگ</button></div>${resultUi}</article>`}
+function render(d){state=d;$('#updated').textContent=d.updated||'-';let html=card(d.primary.title,d.primary.uri,0,'primary','primary','not-tested','<span class="pill">استفادهٔ روزمره</span>');if(d.ios)html+=d.ios.profiles.map(p=>card(p.title,p.uri,p.traffic.total,'ios',p.key,p.result,`<span class="pill">MTU ${esc(p.mtu)}</span> <span class="pill">Mux خاموش</span>`)).join('');if(d.xhttp)html+=card('XHTTP آیفون · H2 packet-up',d.xhttp.ios_uri,d.xhttp.traffic.total,'xhttp','ios-h2',d.xhttp.result,'<span class="pill">MTU 1280</span> <span class="pill">Mux خاموش</span>');$('#configs').innerHTML=html;if(d.last_device_test)renderResult(d.last_device_test)}
+async function load(){try{render(await api('api/device-status'));}catch(e){toast(e.message)}}
+function renderResult(d){const h=Math.min(4,Math.floor(Number(d.bytes||0)/262144)),stable=d.ok&&d.echoes>=18&&d.close_code===1000;$('#testResult').innerHTML=`<div class="metric"><div><b>HTTPS</b><div class="ltr">${fmt(h)}/4 · ${fmt(d.bytes)} bytes · ${fmt(d.http_ms)} ms</div><div class="muted">${fmt(d.http_errors)} خطا</div></div><div><b>WebSocket</b><div class="ltr">${fmt(d.echoes)}/20 · ${fmt(d.rtt_ms)} ms</div></div><div><b>بسته‌شدن</b><div class="ltr">${esc(d.close_code||'-')} · clean=${esc(Boolean(d.clean))}</div></div></div><p class="${stable?'ok':'bad'}">${stable?'مسیر پایدار بود.':'اتصال ناقص یا ناپایدار بازتولید شد.'}</p>`}
+async function record(kind,key,result){if(kind==='primary'){toast('کانفیگ اصلی از روی ترافیک و تست‌های ایزوله بررسی می‌شود.');return}const path=kind==='ios'?'api/ios-result':'api/xhttp-result';try{await api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,result,note:'ثبت‌شده از پنل Safari آیفون'})});toast('نتیجه ثبت و به پنل مدیریتی ارسال شد.');load()}catch(e){toast(e.message)}}
+document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.copy)copy($('#'+b.dataset.copy).value);if(b.dataset.result)record(b.dataset.kind,b.dataset.key,b.dataset.result)});$('#refresh').onclick=load;
+$('#runTest').onclick=async()=>{const b=$('#runTest'),bar=$('#testProgress'),live=$('#testLive'),started=performance.now(),conn=navigator.connection||navigator.webkitConnection||{},out={schema:2,ua:navigator.userAgent,bytes:0,http_ms:0,http_errors:0,http_attempts:[],echoes:0,rtt_ms:0,close_code:0,clean:false,duration_ms:0,ok:false,online:navigator.onLine,visibility:document.visibilityState,ws_opened:false,ws_errors:0,connection:{type:conn.type||'',effectiveType:conn.effectiveType||'',downlink:conn.downlink??null,rtt:conn.rtt??null,saveData:Boolean(conn.saveData)}};b.disabled=true;bar.value=0;live.textContent='در حال آزمون HTTPS…';for(let i=0;i<4;i++){const t=performance.now(),a={status:0,bytes:0,ms:0,error:''},controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);try{const r=await fetch('api/payload?n='+Date.now()+'-'+i,{cache:'no-store',signal:controller.signal});a.status=r.status;if(!r.ok)throw Error('HTTP '+r.status);const buf=await r.arrayBuffer();a.bytes=buf.byteLength;out.bytes+=buf.byteLength;out.http_ms+=Math.round(performance.now()-t)}catch(e){out.http_errors++;a.error=(e?.name||'Error')+': '+(e?.message||'request failed')}finally{clearTimeout(timer);a.ms=Math.round(performance.now()-t);out.http_attempts.push(a);bar.value++}}live.textContent='در حال آزمون WebSocket…';await new Promise(resolve=>{let done=false,sent=0,sum=0,timer=null,pending=new Map(),ws;const finish=()=>{if(done)return;done=true;clearInterval(timer);clearTimeout(kill);out.rtt_ms=Math.round(sum/Math.max(1,out.echoes));resolve()};const kill=setTimeout(()=>{try{ws?.close()}catch(e){}finish()},30000);try{ws=new WebSocket(new URL('ws',location.href).href.replace(/^http/,'ws'))}catch(e){out.ws_errors++;finish();return}ws.onopen=()=>{out.ws_opened=true;timer=setInterval(()=>{if(sent>=20){clearInterval(timer);setTimeout(()=>{try{ws.close(1000,'complete')}catch(e){}},1200);return}const v='sermake-'+sent+'-'+Date.now();pending.set(v,performance.now());ws.send(v);sent++;bar.value=4+sent;live.textContent=`پاسخ WebSocket: ${out.echoes}/20`},1000)};ws.onmessage=e=>{const t=pending.get(String(e.data));if(t!==undefined){sum+=performance.now()-t;pending.delete(String(e.data));out.echoes++}};ws.onerror=()=>{out.ws_errors++};ws.onclose=e=>{out.close_code=e.code;out.clean=e.wasClean;finish()}});out.duration_ms=Math.round(performance.now()-started);out.ok=out.bytes>=1048576&&out.http_errors===0&&out.echoes>=18&&out.close_code===1000;renderResult(out);live.textContent='آزمون تمام شد؛ در حال ثبت گزارش روی پنل مدیریتی…';try{await api('api/device-result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});$('#reportState').textContent='گزارش با موفقیت ذخیره شد.';live.textContent='گزارش در پنل مدیریتی ذخیره شد.';await load()}catch(e){$('#reportState').textContent='ارسال گزارش ناموفق بود.';live.textContent='نتیجه روی صفحه ماند، اما ارسال گزارش ناموفق بود.';toast(e.message)}b.disabled=false};
+load();setInterval(load,5000);
+</script></html>'''
+
+
 def web_dashboard_html():
     return r'''<!doctype html>
 <html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -2933,10 +3081,10 @@ def web_dashboard_html():
 <section id="app" class="layout"><nav class="side"><a class="focus" href="#iphone">دستیار اتصال آیفون</a><a href="#profiles">پروفایل‌های آزمایشی</a><a href="#server">سلامت سرور</a><a href="#config">کانفیگ اصلی</a><a href="#operations">عملیات جاری</a></nav><div class="content">
 <div class="grid"><div class="card stat"><h3>وضعیت نصب</h3><div id="phase" class="value"></div><p id="host" class="muted ltr"></p></div><div class="card stat"><h3>محافظت مبدا</h3><div id="guard" class="value"></div><p class="muted">فقط از Cloudflare</p></div><div class="card stat"><h3>TLS سرتاسری</h3><div id="tls" class="value"></div><p class="muted">Cloudflare ← NPM ← Xray</p></div><div class="card stat"><h3>امنیت میزبان</h3><div id="security" class="value"></div><p id="version" class="muted ltr"></p></div></div>
 <section id="iphone" class="card"><div class="between"><div><span class="pill">پیشنهاد ویژهٔ آیفون</span><h1>دستیار تشخیص اتصال</h1><p class="muted">از لبهٔ Cloudflare تا ترافیک احرازشدهٔ Xray را مرحله‌به‌مرحله بررسی می‌کند.</p></div><div class="row"><button data-job="repair-mobile" class="alt">اعمال تعمیر امن مسیر موبایل</button><button data-job="results-reset" class="red">پاک‌کردن نتایج آزمون‌ها</button></div></div><div class="stepper"><div class="step active">۱. آزمون Safari</div><div class="step">۲. ساخت پروفایل</div><div class="step">۳. اتصال یک‌دقیقه‌ای</div><div class="step">۴. ثبت نتیجه</div></div><div id="recommendation"></div></section>
-<section class="card"><div class="between"><div><h2>۱. آزمون واقعی از خود آیفون</h2><p class="muted">این صفحه را در Safari آیفون باز کن. چهار بارگیری HTTPS و ۲۰ رفت‌وبرگشت WebSocket طی حدود ۲۵ ثانیه انجام می‌شود.</p></div><button id="deviceTest">شروع آزمون ۲۵ ثانیه‌ای</button></div><progress id="deviceProgress" max="24" value="0"></progress><div id="deviceLive" class="muted"></div><div id="deviceResult"></div></section>
+<section class="card"><div class="between"><div><h2>۱. پنل مستقل Safari آیفون</h2><p class="muted">آزمون فیزیکی و کانفیگ‌های ساخته‌شده روی یک صفحهٔ جدا، بدون نام کاربری و رمز، اما با نشانی تصادفی نمایش داده می‌شوند. نتیجه‌ها خودکار به همین پنل مدیریتی برمی‌گردند.</p></div><div class="row"><a id="safariLink" class="btn" target="_blank" rel="noopener">باز کردن پنل آیفون</a><button id="copySafari">کپی نشانی</button><button id="qrSafari" class="alt">QR پنل آیفون</button></div></div><textarea id="safariUrl" readonly rows="2"></textarea><div id="deviceResult"></div><h3>آخرین گزارش فنی Safari</h3><textarea id="deviceReport" readonly rows="12">هنوز گزارشی ثبت نشده است.</textarea><button id="copyDeviceReport" class="alt">کپی گزارش برای بررسی</button></section>
 <section id="profiles" class="card"><div class="between"><div><h2>۲. پروفایل‌های WebSocket مخصوص آیفون</h2><p class="muted">هر پروفایل UUID مستقل دارد؛ بنابراین ترافیک واقعی همان تست جداگانه اندازه‌گیری می‌شود.</p></div><div class="row"><button data-job="ios-start">ساخت/بررسی پروفایل‌های WS</button><button data-job="ios-cleanup" class="red">حذف پروفایل‌های WS</button></div></div><div id="iosProfiles"><p class="muted">هنوز پروفایل آزمایشی ساخته نشده است.</p></div></section>
 <section class="card"><div class="between"><div><h2>۳. پروفایل جایگزین XHTTP برای آیفون</h2><p class="muted">HTTP/2 + packet-up، با UUID معتبر و پورت کاملاً داخلی. مبدا عمومی نمی‌شود.</p></div><div class="row"><button data-job="xhttp">ساخت/بررسی XHTTP</button><button data-job="xhttp-cleanup" class="red">حذف XHTTP</button></div></div><div id="xhttp"><p class="muted">هنوز پروفایل XHTTP ساخته نشده است.</p></div></section>
-<section class="card"><h2>روش تست درست</h2><div class="notice">پنل را روی لپ‌تاپ باز نگه دار، QR را با اسکنر داخل برنامهٔ آیفون وارد کن، MTU را روی 1280 و Mux را خاموش بگذار، سپس حداقل یک دقیقه وب‌گردی کن. برگشت ترافیک در همین صفحه به‌صورت خودکار نمایش داده می‌شود.</div></section>
+<section class="card"><h2>روش تست ساده‌شده</h2><div class="notice">این پنل مدیریتی فقط روی لپ‌تاپ باز می‌ماند. یک‌بار QR پنل Safari را با آیفون باز کن؛ از آن پس آزمون، کانفیگ‌های تازه، ثبت نتیجه و مشاهدهٔ ترافیک همگی روی همان صفحهٔ آیفون انجام می‌شوند و گزارش کامل خودکار اینجا ذخیره می‌شود.</div></section>
 <section id="server" class="card"><div class="between"><div><h2>سلامت سرور و Cloudflare</h2><p class="muted">TLS، دادهٔ VLESS، کانتینرها و Origin Guard بدون تغییر تنظیمات بررسی می‌شوند.</p></div><button data-job="server">اجرای آزمایش کامل سرور</button></div><div id="services" class="metric"></div><div id="checks"></div></section>
 <section id="config" class="card"><div class="between"><div><h2>پنل و کانفیگ اصلی</h2><p class="muted">برای استفادهٔ روزمره؛ پروفایل‌های بالا فقط برای جداسازی عیب هستند.</p></div><div class="row"><a id="panelLink" class="btn" target="_blank" rel="noopener">باز کردن 3x-ui</a><button id="copyClient">کپی کانفیگ</button><button id="qrClient" class="alt">نمایش QR</button></div></div><textarea id="client" readonly rows="4"></textarea></section>
 <section id="operations" class="card jobbar"><div class="between"><h3>عملیات جاری</h3><span id="jobState" class="pill">آماده</span></div><div id="jobText" class="muted">آماده</div><progress id="progress" max="100" value="0"></progress><p id="jobError" class="bad"></p></section>
@@ -2948,7 +3096,7 @@ async function api(path,opt={}){opt.credentials='same-origin';opt.cache='no-stor
 function showLogin(){$('#login').style.display='block';$('#app').style.display='none';$('#logout').hidden=true}function showApp(){$('#login').style.display='none';$('#app').style.display='grid';$('#logout').hidden=false}
 async function load(){try{const d=await api('api/status');state=d;csrf=d.csrf;showApp();render(d)}catch(e){if(String(e).includes('منقضی'))showLogin()}}
 function yes(v){return `<span class="${v?'ok':'bad'}">${v?'فعال':'غیرفعال'}</span>`}function fmt(n){return new Intl.NumberFormat('fa-IR').format(Number(n||0))}function labelResult(r){return({works:'پایدار',unstable:'ناپایدار',fails:'ناموفق','not-tested':'ثبت‌نشده'})[r]||r}
-function render(d){$('#phase').innerHTML=yes(d.phase==='complete');$('#host').textContent=d.hostname;$('#guard').innerHTML=yes(d.origin_guard);$('#tls').innerHTML=yes(d.backend_tls);$('#security').textContent=d.security;$('#version').textContent='SERMAKE '+d.version;$('#panelLink').href=d.panel_url;$('#client').value=d.client_uri;$('#services').innerHTML=Object.values(d.containers).map(x=>`<div><span class="dot ${x.running?'on':''}"></span> <b>${esc(x.label)}</b><div class="muted ltr">${esc(x.state)}</div></div>`).join('');renderJob(d.job);renderIos(d.ios);renderXhttp(d.xhttp);renderRecommendation(d.recommendation);if(d.last_device_test)renderDevice(d.last_device_test)}
+function render(d){$('#phase').innerHTML=yes(d.phase==='complete');$('#host').textContent=d.hostname;$('#guard').innerHTML=yes(d.origin_guard);$('#tls').innerHTML=yes(d.backend_tls);$('#security').textContent=d.security;$('#version').textContent='SERMAKE '+d.version;$('#panelLink').href=d.panel_url;$('#client').value=d.client_uri;$('#safariLink').href=d.safari_url;$('#safariUrl').value=d.safari_url;const report=d.device_reports?.[0]||d.last_device_test;$('#deviceReport').value=report?JSON.stringify(report,null,2):'هنوز گزارشی ثبت نشده است.';$('#services').innerHTML=Object.values(d.containers).map(x=>`<div><span class="dot ${x.running?'on':''}"></span> <b>${esc(x.label)}</b><div class="muted ltr">${esc(x.state)}</div></div>`).join('');renderJob(d.job);renderIos(d.ios);renderXhttp(d.xhttp);renderRecommendation(d.recommendation);if(d.last_device_test)renderDevice(d.last_device_test);else $('#deviceResult').innerHTML='<p class="muted">هنوز آزمونی از پنل Safari آیفون دریافت نشده است.</p>'}
 function renderRecommendation(r){if(!r)return;const xhttpAction=['prefer-xhttp','edge-intermittent'].includes(r.code)?'<div class="row" style="margin-top:12px"><button data-job="xhttp">ساخت/بررسی XHTTP آیفون</button></div>':'';$('#recommendation').innerHTML=`<div class="recommend ${esc(r.tone)}"><h2>${esc(r.title)}</h2><div>${esc(r.detail)}</div>${xhttpAction}</div>`}
 function renderJob(j){if(!j)return;$('#progress').value=j.progress||0;$('#jobText').textContent=j.message||'آماده';$('#jobError').textContent=j.error||'';$('#jobState').textContent=j.state==='running'?'در حال اجرا':j.state==='error'?'خطا':'آماده';if(j.result?.checks)$('#checks').innerHTML=j.result.checks.map(x=>`<div class="line"><span class="${x.ok?'ok':'bad'}">${x.ok?'✓':'✗'}</span> ${esc(x.name)} <span class="muted ltr">${esc(x.detail||'')}</span></div>`).join('');if(j.state==='running'&&!poll)poll=setInterval(load,1500);if(j.state!=='running'&&poll){clearInterval(poll);poll=null}}
 function resultButtons(kind,key,current){return `<div class="row"><button class="good" data-record-kind="${kind}" data-record-key="${esc(key)}" data-record="works">پایدار</button><button class="warnbtn" data-record-kind="${kind}" data-record-key="${esc(key)}" data-record="unstable">ناپایدار</button><button class="red" data-record-kind="${kind}" data-record-key="${esc(key)}" data-record="fails">ناموفق</button><span class="pill">نتیجه: ${esc(labelResult(current))}</span></div>`}
@@ -2959,10 +3107,9 @@ async function copy(v){try{await navigator.clipboard.writeText(v);toast('در ک
 async function showQr(value,title){try{const r=await fetch('api/qr',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify({value})});if(!r.ok){const d=await r.json().catch(()=>({}));throw Error(d.error||'ساخت QR ناموفق بود.')}const blob=await r.blob();if(qrUrl)URL.revokeObjectURL(qrUrl);qrUrl=URL.createObjectURL(blob);$('#qrImage').src=qrUrl;$('#qrTitle').textContent=title;$('#qrModal').classList.add('open')}catch(e){toast(e.message)}}
 async function startJob(kind){try{await api('api/job',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind})});toast('عملیات شروع شد.');load()}catch(e){toast(e.message)}}
 async function record(kind,key,result){try{const path=kind==='ios'?'api/ios-result':'api/xhttp-result';await api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,result,note:''})});toast('نتیجه ثبت شد.');load()}catch(e){toast(e.message)}}
-document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.copyId)copy($('#'+b.dataset.copyId).value);if(b.dataset.qrId)showQr($('#'+b.dataset.qrId).value,b.dataset.qrTitle||'QR کانفیگ');if(b.dataset.job){if(b.dataset.job==='results-reset'&&!confirm('فقط نتایج و شمارندهٔ این دور پاک شوند؟ پروفایل‌ها و UUIDها باقی می‌مانند.'))return;startJob(b.dataset.job)}if(b.dataset.record)record(b.dataset.recordKind,b.dataset.recordKey,b.dataset.record)});$('#copyClient').onclick=()=>copy($('#client').value);$('#qrClient').onclick=()=>showQr($('#client').value,'کانفیگ اصلی');$('#closeQr').onclick=()=>$('#qrModal').classList.remove('open');$('#qrModal').onclick=e=>{if(e.target.id==='qrModal')$('#qrModal').classList.remove('open')};
+document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.copyId)copy($('#'+b.dataset.copyId).value);if(b.dataset.qrId)showQr($('#'+b.dataset.qrId).value,b.dataset.qrTitle||'QR کانفیگ');if(b.dataset.job){if(b.dataset.job==='results-reset'&&!confirm('فقط نتایج و شمارندهٔ این دور پاک شوند؟ پروفایل‌ها و UUIDها باقی می‌مانند.'))return;startJob(b.dataset.job)}if(b.dataset.record)record(b.dataset.recordKind,b.dataset.recordKey,b.dataset.record)});$('#copyClient').onclick=()=>copy($('#client').value);$('#qrClient').onclick=()=>showQr($('#client').value,'کانفیگ اصلی');$('#copySafari').onclick=()=>copy($('#safariUrl').value);$('#qrSafari').onclick=()=>showQr($('#safariUrl').value,'پنل Safari آیفون');$('#copyDeviceReport').onclick=()=>copy($('#deviceReport').value);$('#closeQr').onclick=()=>$('#qrModal').classList.remove('open');$('#qrModal').onclick=e=>{if(e.target.id==='qrModal')$('#qrModal').classList.remove('open')};
 $('#loginBtn').onclick=async()=>{try{const r=await fetch('api/login',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('#user').value,password:$('#pass').value})});const d=await r.json();if(!r.ok)throw Error(d.error||'ورود ناموفق');$('#pass').value='';load()}catch(e){$('#loginError').textContent=e.message}};$('#pass').addEventListener('keydown',e=>{if(e.key==='Enter')$('#loginBtn').click()});$('#logout').onclick=async()=>{try{await api('api/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})}catch(e){}showLogin()};
 function renderDevice(d){const stable=d.ok&&d.echoes>=18&&d.close_code===1000,httpsOk=Math.min(4,Math.floor(Number(d.bytes||0)/262144));$('#deviceResult').innerHTML=`<div class="metric"><div><b>HTTPS</b><div class="ltr">${fmt(httpsOk)}/4 · ${fmt(d.bytes)} bytes · ${fmt(d.http_ms)} ms</div><div class="muted">${fmt(d.http_errors||0)} خطا</div></div><div><b>WebSocket</b><div class="ltr">${fmt(d.echoes)}/20 · ${fmt(d.rtt_ms||0)} ms</div></div><div><b>بسته‌شدن</b><div class="ltr">${esc(d.close_code||'-')} · clean=${esc(Boolean(d.clean))}</div></div></div><div class="line ${stable?'ok':'bad'}">${stable?'مسیر Safari → Cloudflare → NPM پایدار بود.':'اتصال ناپایدار یا ناقص بازتولید شد.'}</div>`}
-$('#deviceTest').onclick=async()=>{const b=$('#deviceTest'),live=$('#deviceLive'),bar=$('#deviceProgress'),started=performance.now(),out={schema:2,ua:navigator.userAgent,bytes:0,http_ms:0,http_errors:0,echoes:0,rtt_ms:0,close_code:0,clean:false,duration_ms:0,ok:false};b.disabled=true;bar.value=0;live.textContent='در حال آزمون HTTPS…';try{for(let i=0;i<4;i++){const t=performance.now();try{const r=await fetch('api/payload?n='+Math.random(),{cache:'no-store'});if(!r.ok)throw Error();const buf=await r.arrayBuffer();out.bytes+=buf.byteLength;out.http_ms+=Math.round(performance.now()-t)}catch(e){out.http_errors++}bar.value++}live.textContent='WebSocket وصل شد؛ Safari را حدود ۲۰ ثانیه باز نگه دارید…';await new Promise(resolve=>{const ws=new WebSocket(new URL('ws',location.href).href.replace(/^http/,'ws'));let sent=0,sum=0,done=false,timer=null,kill=null,pending=new Map();const finish=()=>{if(done)return;done=true;clearInterval(timer);clearTimeout(kill);out.rtt_ms=Math.round(sum/Math.max(1,out.echoes));resolve()};kill=setTimeout(()=>{try{ws.close()}catch(e){}finish()},30000);ws.onopen=()=>{timer=setInterval(()=>{if(sent>=20){clearInterval(timer);setTimeout(()=>{try{ws.close(1000,'complete')}catch(e){}},1200);return}const value='sermake-'+sent+'-'+Date.now();pending.set(value,performance.now());ws.send(value);sent++;bar.value=4+sent;live.textContent=`پاسخ WebSocket: ${out.echoes}/20`},1000)};ws.onmessage=e=>{const t=pending.get(String(e.data));if(t!==undefined){sum+=performance.now()-t;pending.delete(String(e.data));out.echoes++}};ws.onerror=()=>{};ws.onclose=e=>{out.close_code=e.code;out.clean=e.wasClean;finish()}})}catch(e){}out.duration_ms=Math.round(performance.now()-started);out.ok=out.bytes>=1048576&&out.http_errors===0&&out.echoes>=18&&out.close_code===1000;live.textContent=out.ok?'آزمون کامل شد.':'آزمون با خطا یا قطع اتصال تمام شد.';renderDevice(out);try{await api('api/device-result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});await load()}catch(e){toast('نتیجه روی صفحه مشخص است، اما ارسال آن به سرور ناموفق بود.')}b.disabled=false};
 load();refreshTimer=setInterval(()=>{if($('#app').style.display!=='none'&&(!state?.job||state.job.state!=='running'))load()},5000);
 </script></html>'''
 
@@ -2977,8 +3124,14 @@ class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
     def path_only(self):
         return urllib.parse.urlsplit(self.path).path
 
+    def is_panel_host(self):
+        return self.headers.get("Host") == fqdn(self.server.state["panel"])
+
+    def is_device_host(self):
+        return self.headers.get("Host") == fqdn(self.server.state["proxy"])
+
     def valid_host(self):
-        return self.headers.get("Host") == self.server.state["panel"]
+        return self.is_panel_host() or self.is_device_host()
 
     def cookie_token(self):
         raw = self.headers.get("Cookie", "")
@@ -2998,6 +3151,8 @@ class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        if self.is_device_host():
+            self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
         if nonce:
             self.send_header("Content-Security-Policy",
                              f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
@@ -3039,13 +3194,51 @@ class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
             return None
         return token
 
+    def save_profile_result(self, path, body):
+        result = body.get("result")
+        note_text = body.get("note") if isinstance(body.get("note"), str) else ""
+        if path == "/api/ios-result":
+            session = read_ios_test()
+            key = body.get("key")
+            if (not session or session.get("phase") != "active"
+                    or result not in ("works", "unstable", "fails", "not-tested")
+                    or not isinstance(key, str) or len(note_text) > 200):
+                return self.json_response(400, {"error": "نتیجهٔ پروفایل نامعتبر است."})
+            profile = next((p for p in session["profiles"] if p.get("key") == key), None)
+            if not profile:
+                return self.json_response(404, {"error": "پروفایل پیدا نشد."})
+            profile["result"], profile["note"] = result, note_text
+            write_ios_test(session)
+            return self.json_response(200, {"ok": True})
+        session = read_xhttp_test()
+        if (not session or session.get("phase") != "active"
+                or result not in ("works", "unstable", "fails", "not-tested")
+                or len(note_text) > 200):
+            return self.json_response(400, {"error": "نتیجهٔ XHTTP نامعتبر است."})
+        session["result"], session["note"], session["selected_mode"] = result, note_text, "ios-h2"
+        write_xhttp_test(session)
+        return self.json_response(200, {"ok": True})
+
+    def save_device_result(self, body):
+        numeric = ("bytes", "http_ms", "http_errors", "echoes", "rtt_ms", "close_code", "duration_ms")
+        if not (body.get("schema") == 2 and type(body.get("ok")) is bool
+                and all(type(body.get(key)) in (int, float) for key in numeric)
+                and 0 <= body["bytes"] <= 16 * 1024 * 1024
+                and 0 <= body["echoes"] <= 20
+                and isinstance(body.get("http_attempts", []), list)
+                and len(body.get("http_attempts", [])) <= 4):
+            return self.json_response(400, {"error": "نتیجه نامعتبر است."})
+        self.server.device_result = web_device_result_write(body)
+        return self.json_response(200, {"ok": True})
+
     def do_GET(self):
         if not self.valid_host():
             return self.json_response(404, {"error": "Not found"})
         path = self.path_only()
         if path in ("/", "/index.html"):
             nonce = secrets.token_urlsafe(24)
-            body = web_dashboard_html().replace("NONCE", nonce).encode()
+            page = web_dashboard_html() if self.is_panel_host() else safari_test_html()
+            body = page.replace("NONCE", nonce).encode()
             self.send_response(200)
             self.headers_common("text/html; charset=utf-8", len(body), nonce=nonce)
             self.end_headers()
@@ -3054,7 +3247,10 @@ class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
         if path == "/healthz":
             # Stable machine-readable readiness contract.  Never couple
             # deployment health to translated or redesigned page text.
-            return self.json_response(200, {"ok": True, "version": VERSION})
+            value = {"ok": True, "version": VERSION}
+            if self.is_device_host():
+                value["surface"] = "device"
+            return self.json_response(200, value)
         if path.startswith("/assets/"):
             name = path.removeprefix("/assets/")
             if name not in WEB_FONT_ASSETS:
@@ -3064,18 +3260,24 @@ class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
                     or hashlib.sha256(asset.read_bytes()).hexdigest() != WEB_FONT_ASSETS[name]):
                 return self.json_response(404, {"error": "Font unavailable"})
             return self.binary_response(200, "font/woff2", asset.read_bytes())
+        if self.is_device_host():
+            if path == "/api/device-status":
+                return self.json_response(200, web_device_status_payload(self.server.state, self.server))
+            if path == "/api/payload":
+                body = secrets.token_bytes(262144)
+                self.send_response(200)
+                self.headers_common("application/octet-stream", len(body))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/ws":
+                return self.websocket_echo()
+            return self.json_response(404, {"error": "Not found"})
         token = self.require_session()
         if not token:
             return
         if path == "/api/status":
             return self.json_response(200, web_status_payload(self.server.state, token, self.server))
-        if path == "/api/payload":
-            body = secrets.token_bytes(262144)
-            self.send_response(200)
-            self.headers_common("application/octet-stream", len(body))
-            self.end_headers()
-            self.wfile.write(body)
-            return
         if path == "/ws":
             return self.websocket_echo()
         return self.json_response(404, {"error": "Not found"})
@@ -3127,6 +3329,17 @@ class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
         if not self.valid_host():
             return self.json_response(404, {"error": "Not found"})
         path = self.path_only()
+        if self.is_device_host():
+            if (self.headers.get("Origin") != "https://" + fqdn(self.server.state["proxy"])
+                    or path not in ("/api/device-result", "/api/ios-result", "/api/xhttp-result")):
+                return self.json_response(403, {"error": "درخواست مجاز نیست."})
+            try:
+                body = self.read_json()
+            except (Failure, ValueError, OSError):
+                return self.json_response(400, {"error": "درخواست نامعتبر است."})
+            if path == "/api/device-result":
+                return self.save_device_result(body)
+            return self.save_profile_result(path, body)
         if path == "/api/login":
             if self.headers.get("Origin") != "https://" + self.server.state["panel"]:
                 return self.json_response(403, {"error": "مبدأ درخواست معتبر نیست."})
@@ -3180,41 +3393,10 @@ class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
             except Failure as exc:
                 return self.json_response(400, {"error": str(exc)})
             return self.binary_response(200, "image/png", image)
-        if path == "/api/ios-result":
-            session = read_ios_test()
-            result = body.get("result")
-            key = body.get("key")
-            note_text = body.get("note") if isinstance(body.get("note"), str) else ""
-            if (not session or session.get("phase") != "active"
-                    or result not in ("works", "unstable", "fails", "not-tested")
-                    or not isinstance(key, str) or len(note_text) > 200):
-                return self.json_response(400, {"error": "نتیجهٔ پروفایل نامعتبر است."})
-            profile = next((p for p in session["profiles"] if p.get("key") == key), None)
-            if not profile:
-                return self.json_response(404, {"error": "پروفایل پیدا نشد."})
-            profile["result"], profile["note"] = result, note_text
-            write_ios_test(session)
-            return self.json_response(200, {"ok": True})
-        if path == "/api/xhttp-result":
-            session = read_xhttp_test()
-            result = body.get("result")
-            note_text = body.get("note") if isinstance(body.get("note"), str) else ""
-            if (not session or session.get("phase") != "active"
-                    or result not in ("works", "unstable", "fails", "not-tested")
-                    or len(note_text) > 200):
-                return self.json_response(400, {"error": "نتیجهٔ XHTTP نامعتبر است."})
-            session["result"], session["note"], session["selected_mode"] = result, note_text, "ios-h2"
-            write_xhttp_test(session)
-            return self.json_response(200, {"ok": True})
+        if path in ("/api/ios-result", "/api/xhttp-result"):
+            return self.save_profile_result(path, body)
         if path == "/api/device-result":
-            numeric = ("bytes", "http_ms", "http_errors", "echoes", "rtt_ms", "close_code", "duration_ms")
-            if not (body.get("schema") == 2 and type(body.get("ok")) is bool
-                    and all(type(body.get(key)) in (int, float) for key in numeric)
-                    and 0 <= body["bytes"] <= 16 * 1024 * 1024
-                    and 0 <= body["echoes"] <= 20):
-                return self.json_response(400, {"error": "نتیجه نامعتبر است."})
-            self.server.device_result = web_device_result_write(body)
-            return self.json_response(200, {"ok": True})
+            return self.save_device_result(body)
         return self.json_response(404, {"error": "Not found"})
 
 
@@ -3286,6 +3468,9 @@ def ensure_web_dashboard(s):
     if not s.get("web_path"):
         s["web_path"] = f"/sermake-{secrets.token_hex(8)}/"
         changed = True
+    if not s.get("safari_path"):
+        s["safari_path"] = f"/sermake-device-{secrets.token_hex(16)}/"
+        changed = True
     if not s.get("web_user"):
         s["web_user"] = "sermake-admin"
         changed = True
@@ -3339,6 +3524,34 @@ def ensure_web_dashboard(s):
             "Panel proxy differs from managed settings; refusing web dashboard change.")
     if row.get("advanced_config") != target:
         npm_call(f"/nginx/proxy-hosts/{row['id']}", token, "PUT", {"advanced_config": target})
+
+    # Publish the separate passwordless Safari test only on the managed client
+    # hostname.  The 128-bit capability path is the secret; neither the panel
+    # login nor any origin port is exposed.  Preserve an active XHTTP route.
+    node_rows = [item for item in npm_call("/nginx/proxy-hosts", token)
+                 if s["proxy"] in item.get("domain_names", [])]
+    require(len(node_rows) == 1, "Could not identify client proxy for the Safari test panel.")
+    node = node_rows[0]
+    xhttp = read_xhttp_test()
+    old_node_base = client_proxy_config(s, include_safari=False)
+    new_node_base = client_proxy_config(s)
+    if xhttp:
+        old_node_targets = (xhttp_proxy_config(s, xhttp, include_safari=False),
+                            legacy_xhttp_proxy_config(s, xhttp))
+        new_node_target = xhttp_proxy_config(s, xhttp)
+    else:
+        old_node_targets = (old_node_base,)
+        new_node_target = new_node_base
+    require(node.get("domain_names") == [s["proxy"]]
+            and node.get("forward_host") == "xui"
+            and node.get("forward_port") == INBOUND_PORT
+            and node.get("forward_scheme") == "https"
+            and node.get("allow_websocket_upgrade") and node.get("enabled")
+            and node.get("advanced_config") in old_node_targets + (new_node_target,),
+            "Client proxy differs from managed settings; refusing Safari test route change.")
+    if node.get("advanced_config") != new_node_target:
+        npm_call(f"/nginx/proxy-hosts/{node['id']}", token, "PUT",
+                 {"advanced_config": new_node_target})
     compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
     host = fqdn(s["panel"])
     def https_ready():
@@ -3353,6 +3566,14 @@ def ensure_web_dashboard(s):
                 "SERMAKE web dashboard version is not ready.")
         return True
     wait_for("SERMAKE web dashboard HTTPS", https_ready, seconds=45)
+    device_host = fqdn(s["proxy"])
+    def safari_ready():
+        raw = run("curl", "--fail", "--silent", "--show-error", "--max-time", "10",
+                  "--noproxy", "*", "--resolve", f"{device_host}:443:127.0.0.1",
+                  f"https://{device_host}{safari_test_path(s)}healthz",
+                  capture=True, quiet=True)
+        return json.loads(raw) == {"ok": True, "version": VERSION, "surface": "device"}
+    wait_for("SERMAKE Safari test panel HTTPS", safari_ready, seconds=45)
     s["web_ready"] = True
     save_state(s)
     write_results(s)
@@ -3373,12 +3594,14 @@ def web_dashboard_details(s):
     url = f"https://{s['panel']}{web_dashboard_path(s)}"
     banner("SERMAKE web dashboard")
     field("URL", url)
+    field("Safari test", safari_test_url(s))
     field("Username", s["web_user"])
     field("Password", s["web_password"])
     field("Exposure", "Cloudflare only; private Unix socket origin")
     prepare_qr()
     print_qr(url)
-    copy_items_menu([("SERMAKE web URL", url), ("SERMAKE web username", s["web_user"]),
+    copy_items_menu([("SERMAKE web URL", url), ("iPhone Safari test URL", safari_test_url(s)),
+                     ("SERMAKE web username", s["web_user"]),
                      ("SERMAKE web password", s["web_password"])],
                     back_label="Back", browser_state=s)
 
@@ -3826,7 +4049,7 @@ IPHONE_PROBE_SOCKET = ".sermake-iphone-probe.sock"
 def iphone_probe_config(s, public_path):
     require(re.fullmatch(r"/sermake-ios-[a-f0-9]{24}/", public_path),
             "Invalid iPhone probe path.")
-    return upstream_tls_config(s, INBOUND_PORT) + f"""
+    return client_proxy_config(s) + f"""
 
 # Temporary SERMAKE physical-iPhone probe
 location = {public_path} {{
@@ -3859,7 +4082,7 @@ def iphone_probe_proxy(s, token, temporary):
             if host in r.get("domain_names", [])]
     require(len(rows) == 1, "Could not uniquely identify the managed client proxy.")
     row = rows[0]
-    base = upstream_tls_config(s, INBOUND_PORT)
+    base = client_proxy_config(s)
     current = row.get("advanced_config")
     require(type(row.get("id")) is int and row["id"] > 0
             and row.get("domain_names") == [host]
@@ -4237,12 +4460,12 @@ location ^~ {path} {{
 }}"""
 
 
-def xhttp_proxy_config(s, session):
+def xhttp_proxy_config(s, session, *, include_safari=True):
     path = session["path"]
     port = session["port"]
     require(re.fullmatch(r"/sermake-xhttp-[a-f0-9]{12}/", path)
             and 10001 <= port <= 65535, "Invalid managed XHTTP route.")
-    return upstream_tls_config(s, INBOUND_PORT) + f"""
+    return client_proxy_config(s, include_safari=include_safari) + f"""
 
 # Temporary SERMAKE XHTTP compatibility route (HTTP/2 end-to-end)
 location ^~ {path} {{
@@ -4276,7 +4499,8 @@ def managed_xhttp_proxy_config(s, value):
         expected = xhttp_proxy_config(s, session) if current_ports else legacy_xhttp_proxy_config(s, session)
     except (Failure, KeyError, TypeError, ValueError):
         return False
-    return value == expected
+    return value == expected or (bool(current_ports)
+                                 and value == xhttp_proxy_config(s, session, include_safari=False))
 
 
 def xhttp_npm_route(s, token, session, *, install):
@@ -4286,8 +4510,10 @@ def xhttp_npm_route(s, token, session, *, install):
     require(len(rows) == 1, "Could not uniquely identify the managed client proxy.")
     row = rows[0]
     endpoint = f"/nginx/proxy-hosts/{row['id']}"
-    base = upstream_tls_config(s, INBOUND_PORT)
+    base = client_proxy_config(s)
+    old_base = client_proxy_config(s, include_safari=False)
     temporary = xhttp_proxy_config(s, session)
+    old_temporary = xhttp_proxy_config(s, session, include_safari=False)
     legacy = legacy_xhttp_proxy_config(s, session)
     current = row.get("advanced_config")
     require(row.get("domain_names") == [host] and row.get("forward_host") == "xui"
@@ -4297,7 +4523,8 @@ def xhttp_npm_route(s, token, session, *, install):
     target = temporary if install else base
     if current == target:
         return
-    allowed = (base, legacy) if install else (temporary, legacy)
+    allowed = ((base, old_base, legacy) if install
+               else (temporary, old_temporary, legacy))
     require(current in allowed, "Client proxy has unrelated custom settings; refusing XHTTP route change.")
     change_quick_login_proxy(endpoint, token, current, target)
     compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
@@ -4948,6 +5175,7 @@ Client URI: {uri}
 """
     if s.get("web_ready"):
         summary += (f'SERMAKE web URL: https://{s["panel"]}{web_dashboard_path(s)}\n'
+                    f'iPhone Safari test URL: {safari_test_url(s)}\n'
                     f'SERMAKE web username: {s["web_user"]}\n'
                     f'SERMAKE web password: {s["web_password"]}\n')
     uris = [uri]
@@ -5651,7 +5879,7 @@ def install_mode():
 
 def register_secrets(s):
     REDACTIONS.update(str(s[k]) for k in ("panel_password", "npm_password", "client_uuid", "ws_path", "panel_path",
-                                                "web_password", "web_session_secret", "web_path")
+                                                "web_password", "web_session_secret", "web_path", "safari_path")
                      if s.get(k))
 
 

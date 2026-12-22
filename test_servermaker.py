@@ -1426,15 +1426,16 @@ class WebDashboardTests(unittest.TestCase):
         s=state()
         s.update(phase="complete",backend_tls=True,proxied=True,web_enabled=True,
                  web_ready=True,web_path="/sermake-0123456789abcdef/",
+                 safari_path="/sermake-device-"+"a"*32+"/",
                  web_user="sermake-admin",web_password="correct horse battery staple",
                  web_session_secret="s"*43)
         return s
 
     @staticmethod
-    def exchange(server,method,path,*,origin=None,body=None,cookie=None,csrf=None):
+    def exchange(server,method,path,*,host=None,origin=None,body=None,cookie=None,csrf=None):
         import http.client
         import io
-        headers={"Host":server.state["panel"],"Connection":"close"}
+        headers={"Host":host or server.state["panel"],"Connection":"close"}
         if origin is not None: headers["Origin"]=origin
         if cookie is not None: headers["Cookie"]=cookie
         if csrf is not None: headers["X-CSRF-Token"]=csrf
@@ -1469,6 +1470,23 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn('proxy_set_header X-Forwarded-For "";',config)
         self.assertNotIn(s["public_ip"],config)
         self.assertNotIn("listen ",config)
+
+    def test_safari_panel_is_separate_capability_route_on_client_host(self):
+        s=self.dashboard_state();config=sm.client_proxy_config(s)
+        self.assertIn("location ^~ /sermake-device-"+"a"*32+"/",config)
+        self.assertIn("proxy_pass http://unix:/data/.sermake-web.sock:/;",config)
+        self.assertIn('proxy_set_header Cookie "";',config)
+        self.assertNotIn(s["public_ip"],config)
+        self.assertNotIn("listen ",config)
+
+    def test_safari_route_coexists_with_active_xhttp_and_legacy_is_recognized(self):
+        s=self.dashboard_state();session={"path":"/sermake-xhttp-"+"b"*12+"/","port":10001}
+        current=sm.xhttp_proxy_config(s,session)
+        previous=sm.xhttp_proxy_config(s,session,include_safari=False)
+        self.assertIn(s["safari_path"],current)
+        self.assertIn(session["path"],current)
+        self.assertTrue(sm.managed_xhttp_proxy_config(s,current))
+        self.assertTrue(sm.managed_xhttp_proxy_config(s,previous))
 
     def test_dashboard_session_is_signed_expiring_and_tamper_evident(self):
         s=self.dashboard_state()
@@ -1547,7 +1565,8 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn("font-family:Vazirmatn",page)
         self.assertIn("vazirmatn-arabic-400-normal.woff2",page)
         self.assertIn("مرکز تشخیص و اصلاح اتصال آیفون",page)
-        self.assertIn("آزمون ۲۵ ثانیه‌ای",page)
+        self.assertIn("پنل مستقل Safari آیفون",page)
+        self.assertIn("آخرین گزارش فنی Safari",page)
         self.assertIn('data-job="ios-start"',page)
         self.assertIn('data-job="repair-mobile"',page)
         self.assertIn('data-job="results-reset"',page)
@@ -1555,6 +1574,38 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn("edge-intermittent",page)
         self.assertIn("Math.floor(Number(d.bytes||0)/262144)",page)
         self.assertNotIn("fonts.googleapis.com",page)
+
+    def test_passwordless_safari_surface_exposes_only_device_workflow(self):
+        server=self.server();host=server.state["proxy"]
+        code,headers,page=self.exchange(server,"GET","/",host=host)
+        self.assertEqual(code,200)
+        self.assertIn("آزمایش فیزیکی آیفون",page)
+        self.assertIn("api/device-status",page)
+        self.assertIn("api/device-result",page)
+        self.assertNotIn("ورود به مدیریت",page)
+        self.assertNotIn(server.state["web_password"],page)
+        self.assertEqual(headers["X-Robots-Tag"],"noindex, nofollow, noarchive")
+        with patch.object(sm,"web_device_status_payload",return_value={"version":sm.VERSION}):
+            code,_,body=self.exchange(server,"GET","/api/device-status",host=host)
+        self.assertEqual(code,200);self.assertEqual(json.loads(body),{"version":sm.VERSION})
+        self.assertEqual(self.exchange(server,"GET","/api/status",host=host)[0],404)
+
+    def test_safari_result_posts_without_login_but_requires_device_origin(self):
+        import tempfile
+        server=self.server();host=server.state["proxy"]
+        body={"schema":2,"ua":"iPhone","bytes":786432,"http_ms":2100,
+              "http_errors":1,"http_attempts":[],"echoes":15,"rtt_ms":217,
+              "close_code":1006,"clean":False,"duration_ms":25000,"ok":False}
+        with tempfile.TemporaryDirectory() as d, \
+             patch.object(sm,"WEB_DEVICE_RESULT",Path(d)/"device.json"), \
+             patch.object(sm,"WEB_DEVICE_REPORTS",Path(d)/"reports.json"):
+            self.assertEqual(self.exchange(server,"POST","/api/device-result",host=host,
+                                           origin="https://evil.example",body=body)[0],403)
+            code,_,_=self.exchange(server,"POST","/api/device-result",host=host,
+                                   origin="https://"+host,body=body)
+            self.assertEqual(code,200)
+            self.assertEqual(sm.web_device_reports_read()[0]["echoes"],15)
+            self.assertEqual(sm.web_device_reports_read()[0]["close_code"],1006)
 
     def test_bundled_vazirmatn_assets_match_pinned_checksums(self):
         import base64,hashlib
@@ -1606,7 +1657,9 @@ class WebDashboardTests(unittest.TestCase):
         body={"schema":2,"ua":"iPhone","bytes":1048576,"http_ms":900,
               "http_errors":0,"echoes":20,"rtt_ms":120,"close_code":1000,
               "clean":True,"duration_ms":24000,"ok":True}
-        with tempfile.TemporaryDirectory() as d,patch.object(sm,"WEB_DEVICE_RESULT",Path(d)/"device.json"):
+        with tempfile.TemporaryDirectory() as d, \
+             patch.object(sm,"WEB_DEVICE_RESULT",Path(d)/"device.json"), \
+             patch.object(sm,"WEB_DEVICE_REPORTS",Path(d)/"reports.json"):
             code,_,_=self.exchange(server,"POST","/api/device-result",
                                    origin="https://panel.example.com",cookie=cookie,
                                    csrf=sm.web_csrf(server.state,token),body=body)
@@ -1627,7 +1680,9 @@ class WebDashboardTests(unittest.TestCase):
                "email":"xhttp@example","result":"fails","note":"old result"}
         with tempfile.TemporaryDirectory() as d:
             result_path=Path(d)/"device.json";result_path.write_text("{}")
+            reports_path=Path(d)/"reports.json";reports_path.write_text("[]")
             with patch.object(sm,"WEB_DEVICE_RESULT",result_path), \
+                 patch.object(sm,"WEB_DEVICE_REPORTS",reports_path), \
                  patch.object(sm,"read_ios_test",return_value=ios), \
                  patch.object(sm,"read_xhttp_test",return_value=xhttp), \
                  patch.object(sm,"ios_live_stats",return_value={"ios@example":{"up":120,"down":880}}), \
@@ -1645,6 +1700,7 @@ class WebDashboardTests(unittest.TestCase):
         self.assertEqual(xhttp["traffic_baseline"],{"up":300,"down":1700})
         self.assertIsNone(server.device_result)
         self.assertFalse(result_path.exists())
+        self.assertFalse(reports_path.exists())
         save_ios.assert_called_once_with(ios);save_xhttp.assert_called_once_with(xhttp)
 
     def test_dashboard_reset_traffic_baseline_never_goes_negative(self):
