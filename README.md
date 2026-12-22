@@ -110,6 +110,8 @@ The dashboard deliberately keeps terminal rescue and high-impact host operations
 
 The route remains behind the existing orange-cloud panel DNS record and the Cloudflare-only host ingress guard. The backend binds only `/opt/servermaker/npm/data/.sermake-web.sock`; it never binds `0.0.0.0`, opens a new UFW rule or adds a Docker-published port. As with the VLESS service, this protects inbound origin access but does not hide the VPS outbound exit IP from destinations reached through the proxy.
 
+Version 3.0.1 also recognizes and preserves an active SERMAKE-managed XHTTP compatibility route during an in-place upgrade. Only the exact route reconstructed from the root-only XHTTP state is accepted; unrelated NPM advanced configuration still stops migration instead of being overwritten.
+
 ### Repair, update and cleanup
 
 - **Reinstall / repair:** pulls the pinned images and recreates only the managed containers, retaining configuration, databases, clients, passwords and certificates. Brief interruption is expected.

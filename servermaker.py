@@ -45,7 +45,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.0.0"
+VERSION = "3.0.1"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2075,6 +2075,9 @@ def mobile_xray_upgrade(s):
 def mobile_proxy_upgrade(s):
     """Upgrade only exact managed node hosts. Retain UUID, path, TLS and custom locations."""
     token = npm_auth(s)
+    xhttp = read_xhttp_test()
+    active_xhttp_configs = ((xhttp_proxy_config(s, xhttp), legacy_xhttp_proxy_config(s, xhttp))
+                            if xhttp else ())
     changes = []
     try:
         for d in [s] + [x for x in s.get("domains", []) if x.get("phase") == "complete"]:
@@ -2090,7 +2093,7 @@ def mobile_proxy_upgrade(s):
                     f"Client proxy differs from managed settings: {name}")
             target = upstream_tls_config(s, INBOUND_PORT)
             old = row.get("advanced_config")
-            if old == target:
+            if old == target or old in active_xhttp_configs:
                 continue
             require(old in (upstream_tls_config(s, INBOUND_PORT, mobile=False),
                             legacy_mobile_upstream_tls_config(s)),

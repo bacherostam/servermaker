@@ -1894,6 +1894,37 @@ class OriginMobileTests(unittest.TestCase):
         self.assertEqual(len(writes),1)
         self.assertIn("proxy_read_timeout 86400s;",row["advanced_config"])
 
+    def test_mobile_proxy_preserves_exact_active_xhttp_route(self):
+        s=state();session={"schema":2,"phase":"active","path":"/sermake-xhttp-"+"a"*12+"/",
+                           "port":10001,"client_id":"11111111-1111-4111-8111-111111111111"}
+        managed=sm.xhttp_proxy_config(s,session)
+        row={"id":1,"domain_names":[s["proxy"]],"forward_host":"xui",
+             "forward_port":sm.INBOUND_PORT,"forward_scheme":"https",
+             "allow_websocket_upgrade":True,"enabled":True,"advanced_config":managed}
+        writes=[]
+        def npm(path,token,method="GET",data=None):
+            if path=="/nginx/proxy-hosts": return [row]
+            if method=="PUT": writes.append(dict(data));row.update(data)
+            return row
+        with patch.object(sm,"read_xhttp_test",return_value=session), \
+             patch.object(sm,"npm_auth",return_value="fake"),patch.object(sm,"npm_call",side_effect=npm), \
+             patch.object(sm,"compose"),patch.object(sm,"verify_origin"):
+            sm.mobile_proxy_upgrade(s)
+        self.assertEqual(writes,[])
+        self.assertEqual(row["advanced_config"],managed)
+
+    def test_mobile_proxy_still_rejects_unrelated_custom_config_with_xhttp_state(self):
+        s=state();session={"schema":2,"phase":"active","path":"/sermake-xhttp-"+"a"*12+"/",
+                           "port":10001,"client_id":"11111111-1111-4111-8111-111111111111"}
+        row={"id":1,"domain_names":[s["proxy"]],"forward_host":"xui",
+             "forward_port":sm.INBOUND_PORT,"forward_scheme":"https",
+             "allow_websocket_upgrade":True,"enabled":True,"advanced_config":"custom;"}
+        with patch.object(sm,"read_xhttp_test",return_value=session), \
+             patch.object(sm,"npm_auth",return_value="fake"), \
+             patch.object(sm,"npm_call",return_value=[row]):
+            with self.assertRaisesRegex(sm.Failure,"Custom client proxy"):
+                sm.mobile_proxy_upgrade(s)
+
     def test_ios_results_reset_after_transport_change(self):
         session={"schema":1,"phase":"active","profiles":[
             {"key":"safe-1280","id":"11111111-1111-1111-1111-111111111111",
