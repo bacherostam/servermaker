@@ -1550,6 +1550,8 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn("آزمون ۲۵ ثانیه‌ای",page)
         self.assertIn('data-job="ios-start"',page)
         self.assertIn('data-job="repair-mobile"',page)
+        self.assertIn("edge-intermittent",page)
+        self.assertIn("Math.floor(Number(d.bytes||0)/262144)",page)
         self.assertNotIn("fonts.googleapis.com",page)
 
     def test_bundled_vazirmatn_assets_match_pinned_checksums(self):
@@ -1581,6 +1583,14 @@ class WebDashboardTests(unittest.TestCase):
     def test_iphone_recommendation_distinguishes_edge_xray_and_winner(self):
         unstable={"bytes":1048576,"http_errors":0,"echoes":9,"close_code":1006,"ok":False}
         self.assertEqual(sm.web_recommendation(unstable,None,None)["code"],"prefer-xhttp")
+        partial={"bytes":786432,"http_errors":1,"echoes":15,"close_code":1006,"ok":False}
+        result=sm.web_recommendation(partial,None,None)
+        self.assertEqual(result["code"],"edge-intermittent")
+        self.assertEqual(result["tone"],"warn")
+        self.assertIn("3 از ۴",result["detail"])
+        self.assertIn("15 از ۲۰",result["detail"])
+        unreachable={"bytes":0,"http_errors":4,"echoes":0,"close_code":0,"ok":False}
+        self.assertEqual(sm.web_recommendation(unreachable,None,None)["code"],"https-edge")
         stable={"bytes":1048576,"http_errors":0,"echoes":20,"close_code":1000,"ok":True}
         xhttp={"traffic":{"total":9000},"result":"unstable"}
         self.assertEqual(sm.web_recommendation(stable,None,xhttp)["code"],"after-xray")

@@ -122,6 +122,8 @@ Version 3.1.2 lets a web operation safely take over a verified SERMAKE terminal 
 
 Version 3.1.3 replaces the dashboard installer’s fragile translated-text assertion with a stable machine-readable `/healthz` readiness contract. The end-to-end NPM/HTTPS check now retries through daemon and reverse-proxy restart races and requires the exact running SERMAKE version before committing dashboard readiness.
 
+Version 3.1.4 classifies partial physical-iPhone results separately from a total Cloudflare/HTTPS failure. The dashboard now reports completed HTTPS samples out of four, preserves WebSocket evidence, labels mixed results as an intermittent edge/mobile path, and offers the iPhone HTTP/2 XHTTP profile directly instead of incorrectly recommending repeated server repair.
+
 ### Repair, update and cleanup
 
 - **Reinstall / repair:** pulls the pinned images and recreates only the managed containers, retaining configuration, databases, clients, passwords and certificates. Brief interruption is expected.
