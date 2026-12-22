@@ -45,7 +45,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.8.0"
+VERSION = "3.0.0"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -66,6 +66,9 @@ PANEL_PORT, NPM_PORT, INBOUND_PORT = 2053, 81, 10000
 CLOUDFLARE = "https://api.cloudflare.com/client/v4"
 NPM = "http://127.0.0.1:81/api"
 UA = "ServerMaker/1.0"
+WEB_SOCKET = ".sermake-web.sock"
+WEB_UNIT = Path("/etc/systemd/system/sermake-web.service")
+WEB_SESSION_TTL = 12 * 60 * 60
 os.umask(0o077)
 
 
@@ -1866,7 +1869,8 @@ def npm_diag(kind, mark, exc):
 
 def update_npm_tls(s, host_id, port, token):
     path = f"/nginx/proxy-hosts/{host_id}"
-    target = {"forward_scheme": "https", "advanced_config": upstream_tls_config(s, port)}
+    target = {"forward_scheme": "https", "advanced_config":
+              panel_proxy_config(s) if port == PANEL_PORT else upstream_tls_config(s, port)}
     for attempt in range(3):
         wait_for("NPM API readiness", npm_ready, seconds=90)
         row = npm_call(path, token)
@@ -1938,7 +1942,7 @@ def ensure_npm_hosts(s, cf_token, pairs):
                     "allow_websocket_upgrade": True, "http2_support": True,
                     "block_exploits": True, "caching_enabled": False, "enabled": True}
         if s.get("backend_tls"):
-            expected["advanced_config"] = upstream_tls_config(s, port)
+            expected["advanced_config"] = panel_proxy_config(s) if port == PANEL_PORT else upstream_tls_config(s, port)
         found = [x for x in npm_call("/nginx/proxy-hosts", token) if name in x.get("domain_names", [])]
         require(len(found) <= 1, f"Multiple hosts exist for {name}.")
         if found:
@@ -1970,6 +1974,42 @@ def upstream_tls_config(s, port, *, mobile=True):
                    "\nproxy_buffering off;\nproxy_request_buffering off;"
                    "\nproxy_cache off;\nproxy_socket_keepalive on;")
     return config
+
+
+def web_dashboard_path(s):
+    value = s.get("web_path")
+    require(isinstance(value, str) and re.fullmatch(r"/sermake-[a-f0-9]{16}/", value),
+            "Managed web dashboard path is missing or invalid.")
+    return value
+
+
+def web_dashboard_route(s):
+    if not s.get("web_enabled"):
+        return ""
+    path = web_dashboard_path(s)
+    return f"""
+
+# Persistent SERMAKE web dashboard; private Unix socket, no public origin port.
+location ^~ {path} {{
+    access_log off;
+    client_max_body_size 32k;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Origin $http_origin;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For "";
+    proxy_set_header X-Real-IP "";
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $http_connection;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_pass http://unix:/data/{WEB_SOCKET}:/;
+}}"""
+
+
+def panel_proxy_config(s):
+    return upstream_tls_config(s, PANEL_PORT) + web_dashboard_route(s)
 
 
 def legacy_mobile_upstream_tls_config(s):
@@ -2099,7 +2139,7 @@ def quick_login_path(s):
 
 def quick_login_config(s):
     path = quick_login_path(s)
-    return upstream_tls_config(s, PANEL_PORT) + f"""
+    return panel_proxy_config(s) + f"""
 
 # Temporary SERMAKE one-time login endpoint
 location = {path} {{
@@ -2126,7 +2166,7 @@ def browser_clipboard_path(s):
 
 def browser_clipboard_config(s):
     path = browser_clipboard_path(s)
-    return upstream_tls_config(s, PANEL_PORT) + f"""
+    return panel_proxy_config(s) + f"""
 
 # Temporary SERMAKE browser clipboard endpoint. The copied value stays in the URL fragment.
 location = {path} {{
@@ -2149,7 +2189,7 @@ def browser_clipboard_proxy(s, token):
             if s["panel"] in r.get("domain_names", [])]
     require(len(rows) == 1, "Could not uniquely identify the managed panel proxy.")
     row = rows[0]
-    config = upstream_tls_config(s, PANEL_PORT)
+    config = panel_proxy_config(s)
     require(type(row.get("id")) is int and row["id"] > 0
             and row.get("domain_names") == [s["panel"]]
             and row.get("forward_host") == "xui" and row.get("forward_port") == PANEL_PORT
@@ -2166,7 +2206,7 @@ def quick_login_proxy(s, token):
             if s["panel"] in r.get("domain_names", [])]
     require(len(rows) == 1, "Could not uniquely identify the managed panel proxy.")
     row = rows[0]
-    config = upstream_tls_config(s, PANEL_PORT)
+    config = panel_proxy_config(s)
     require(type(row.get("id")) is int and row["id"] > 0
             and row.get("domain_names") == [s["panel"]]
             and row.get("forward_host") == "xui" and row.get("forward_port") == PANEL_PORT
@@ -2436,7 +2476,7 @@ def browser_clipboard_copy(s, label, value):
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
     token = route = None
-    base, temporary = upstream_tls_config(s, PANEL_PORT), browser_clipboard_config(s)
+    base, temporary = panel_proxy_config(s), browser_clipboard_config(s)
     try:
         token = npm_auth(s)
         route = browser_clipboard_proxy(s, token)
@@ -2480,6 +2520,512 @@ def browser_clipboard_copy(s, label, value):
                 note("Temporary browser-copy route could not be removed. Its private socket is closed.", important=True)
 
 
+# ---- Persistent SERMAKE web dashboard (Cloudflare -> NPM -> private Unix socket) ----
+def web_b64(data):
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def web_session_token(s):
+    payload = web_b64(json.dumps({"exp": int(time.time()) + WEB_SESSION_TTL,
+                                  "nonce": secrets.token_hex(12)}, separators=(",", ":")).encode())
+    signature = web_b64(hmac.new(s["web_session_secret"].encode(), payload.encode(), hashlib.sha256).digest())
+    return payload + "." + signature
+
+
+def web_session_valid(s, token):
+    try:
+        payload, signature = token.split(".", 1)
+        expected = web_b64(hmac.new(s["web_session_secret"].encode(), payload.encode(), hashlib.sha256).digest())
+        if not hmac.compare_digest(signature, expected):
+            return False
+        raw = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+        data = json.loads(raw)
+        return isinstance(data, dict) and int(data.get("exp", 0)) >= int(time.time())
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return False
+
+
+def web_csrf(s, token):
+    return web_b64(hmac.new(s["web_session_secret"].encode(), ("csrf:" + token).encode(), hashlib.sha256).digest())
+
+
+@contextlib.contextmanager
+def web_operation_lock():
+    fd = os.open(MAIN_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+", encoding="utf-8") as lock:
+        info = os.fstat(lock.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+                "Unsafe SERMAKE operation lock.")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Failure("Another SERMAKE operation is already running.") from None
+        lock.seek(0)
+        lock.truncate()
+        lock.write(json.dumps({"pid": os.getpid(), "version": VERSION, "activity": "web-operation"}))
+        lock.flush()
+        yield
+
+
+def web_container_summary():
+    result = {}
+    try:
+        rows = container_states(compose("ps", "--all", "--format", "json", capture=True, quiet=True))
+        for key, label in (("npm", "Nginx Proxy Manager"), ("xui", "3x-ui / Xray")):
+            row = rows.get(key, {})
+            result[key] = {"label": label, "state": row.get("State") or "unknown",
+                           "health": row.get("Health") or "", "running": row.get("State") == "running"}
+    except (Failure, ValueError):
+        for key, label in (("npm", "Nginx Proxy Manager"), ("xui", "3x-ui / Xray")):
+            result[key] = {"label": label, "state": "unknown", "health": "", "running": False}
+    return result
+
+
+def web_status_payload(s, token, server):
+    xhttp = read_xhttp_test()
+    traffic = None
+    if xhttp and xhttp.get("phase") == "active":
+        try:
+            up, down = xhttp_stats(s, xhttp)
+            traffic = {"up": up, "down": down, "total": up + down}
+        except (Failure, OSError, ValueError):
+            traffic = {"up": 0, "down": 0, "total": 0}
+    return {"version": VERSION, "hostname": socket.gethostname(), "phase": s.get("phase"),
+            "security": security_label(), "backend_tls": bool(s.get("backend_tls")),
+            "origin_guard": origin_guard_status(), "proxied": bool(s.get("proxied")),
+            "panel_url": f"https://{s['panel']}{s['panel_path']}",
+            "client_uri": client_uri(s), "containers": web_container_summary(),
+            "csrf": web_csrf(s, token), "job": server.job,
+            "xhttp": ({"traffic": traffic, "ios_uri": xhttp_test_uri(s, xhttp, "ios-h2"),
+                       "android_uri": xhttp_test_uri(s, xhttp, "android-h3")}
+                      if xhttp and xhttp.get("phase") == "active" else None),
+            "last_device_test": server.device_result}
+
+
+def web_job_update(server, **values):
+    with server.job_lock:
+        server.job.update(values)
+
+
+def web_run_job(server, kind):
+    try:
+        web_job_update(server, state="running", progress=5, message="شروع عملیات…", error=None)
+        s = read_state()
+        configure_runtime(s)
+        register_secrets(s)
+        if kind == "server":
+            checks = []
+            web_job_update(server, progress=20, message="بررسی TLS و WebSocket داخلی…")
+            try:
+                verify_origin(s)
+                checks.append({"name": "Origin TLS / WebSocket", "ok": True})
+            except (Failure, OSError, ValueError) as exc:
+                checks.append({"name": "Origin TLS / WebSocket", "ok": False, "detail": redact(str(exc))})
+            web_job_update(server, progress=55, message="بررسی مسیر Cloudflare و VLESS…")
+            try:
+                verify_public(s, data=True)
+                checks.append({"name": "Cloudflare VLESS data", "ok": True})
+            except (Failure, OSError, ValueError) as exc:
+                checks.append({"name": "Cloudflare VLESS data", "ok": False, "detail": redact(str(exc))})
+            checks.append({"name": "Origin guard", "ok": origin_guard_status()})
+            checks.extend({"name": row["label"], "ok": row["running"], "detail": row["state"]}
+                          for row in web_container_summary().values())
+            web_job_update(server, state="done", progress=100, message="آزمایش سرور کامل شد.",
+                           result={"checks": checks})
+        elif kind == "xhttp":
+            web_job_update(server, progress=20, message="ساخت پروفایل ایزوله XHTTP…")
+            with web_operation_lock():
+                session = start_xhttp_test(s)
+            web_job_update(server, state="done", progress=100, message="پروفایل‌های XHTTP آماده‌اند.",
+                           result={"ios_uri": xhttp_test_uri(s, session, "ios-h2"),
+                                   "android_uri": xhttp_test_uri(s, session, "android-h3")})
+        elif kind == "xhttp-cleanup":
+            web_job_update(server, progress=25, message="حذف مسیر و کلاینت آزمایشی XHTTP…")
+            with web_operation_lock():
+                cleanup_xhttp_test(s)
+            web_job_update(server, state="done", progress=100, message="تست موقت XHTTP حذف شد.", result={})
+        else:
+            raise Failure("Unsupported web job.")
+    except BaseException as exc:
+        web_job_update(server, state="error", progress=100, message="عملیات ناموفق بود.",
+                       error=redact(str(exc))[:500])
+
+
+def web_dashboard_html():
+    return r'''<!doctype html>
+<html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SERMAKE</title>
+<style>:root{color-scheme:dark;--bg:#07111f;--card:#111e31;--line:#263954;--blue:#38bdf8;--green:#34d399;--red:#fb7185;--muted:#9db0c8}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 85% 0,#123052 0,var(--bg) 42%);color:#eaf2ff;font-family:Tahoma,system-ui,sans-serif;min-height:100vh}main{max-width:1180px;margin:auto;padding:28px 18px 70px}.top{display:flex;justify-content:space-between;align-items:center;gap:15px;margin-bottom:24px}.brand{font:800 25px system-ui;letter-spacing:5px}.muted{color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}.card{background:linear-gradient(145deg,#13233a,#0d192a);border:1px solid var(--line);border-radius:18px;padding:20px;box-shadow:0 15px 40px #0005}.wide{grid-column:1/-1}h1,h2,h3{margin:0 0 14px}h1{font-size:25px}h2{font-size:18px}.value{font-size:22px;font-weight:800}.ok{color:var(--green)}.bad{color:var(--red)}button,a.btn{border:0;border-radius:11px;padding:11px 16px;background:var(--blue);color:#052337;font-weight:800;cursor:pointer;text-decoration:none;display:inline-block;margin:4px}button.alt{background:#263b57;color:#eaf2ff}button.red{background:#7f1d35;color:#fff}input{width:100%;padding:13px;border:1px solid var(--line);border-radius:10px;background:#071321;color:#fff;margin:7px 0 12px}textarea{direction:ltr;text-align:left;background:#06101c;color:#c9e8ff;border:1px solid var(--line);border-radius:10px;padding:12px;width:100%;display:block;overflow:auto;word-break:break-all}progress{width:100%;height:13px}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.dot{width:10px;height:10px;border-radius:50%;display:inline-block;background:var(--red)}.dot.on{background:var(--green)}#app{display:none}#toast{position:fixed;left:20px;bottom:20px;background:#17304e;border:1px solid #3c5f85;border-radius:12px;padding:13px;display:none}.line{padding:9px 0;border-bottom:1px solid #25364e}.ltr{direction:ltr;text-align:left}@media(max-width:600px){main{padding-top:18px}.brand{font-size:20px}}</style>
+<main><div class="top"><div><div class="brand">SERMAKE</div><div class="muted">مدیریت سرور و آزمایش اتصال</div></div><button id="logout" class="alt" hidden>خروج</button></div>
+<section id="login" class="card" style="max-width:430px;margin:9vh auto"><h1>ورود به پنل</h1><p class="muted">مشخصات مستقل SERMAKE را وارد کنید.</p><input id="user" autocomplete="username" placeholder="نام کاربری"><input id="pass" type="password" autocomplete="current-password" placeholder="رمز عبور"><button id="loginBtn">ورود امن</button><p id="loginError" class="bad"></p></section>
+<section id="app"><div class="grid"><div class="card"><h2>وضعیت نصب</h2><div id="phase" class="value"></div><p id="host" class="muted ltr"></p></div><div class="card"><h2>محافظت مبدا</h2><div id="guard" class="value"></div><p class="muted">ورودی وب فقط از Cloudflare</p></div><div class="card"><h2>TLS سرتاسری</h2><div id="tls" class="value"></div><p class="muted">Cloudflare تا NPM و Xray</p></div><div class="card"><h2>امنیت میزبان</h2><div id="security" class="value"></div><p id="version" class="muted ltr"></p></div>
+<div class="card wide"><h2>سرویس‌ها</h2><div id="services" class="grid"></div></div>
+<div class="card wide"><h2>پنل و کانفیگ اصلی</h2><div class="row"><a id="panelLink" class="btn" target="_blank" rel="noopener">باز کردن 3x-ui</a><button id="copyClient">کپی کانفیگ اصلی</button></div><textarea id="client" readonly rows="4"></textarea></div>
+<div class="card wide"><h2>آزمایش کامل سرور و Cloudflare</h2><p class="muted">TLS، WebSocket، دادهٔ احرازشدهٔ VLESS، کانتینرها و Origin Guard بررسی می‌شوند.</p><button data-job="server">اجرای آزمایش سرور</button><div id="checks"></div></div>
+<div class="card wide"><h2>آزمایش واقعی همین مرورگر</h2><p class="muted">بارگیری ۲۵۶ کیلوبایت و ۲۰ رفت‌وبرگشت WebSocket از همین دستگاه انجام می‌شود.</p><button id="deviceTest">شروع آزمایش مرورگر</button><div id="deviceResult"></div></div>
+<div class="card wide"><h2>آزمایش XHTTP آیفون و اندروید</h2><p class="muted">پروفایل‌های ایزوله با UUID معتبر و بدون پورت عمومی ساخته می‌شوند.</p><div class="row"><button data-job="xhttp">ساخت/بررسی XHTTP</button><button data-job="xhttp-cleanup" class="red">حذف تست موقت</button></div><div id="xhttp"></div></div>
+<div class="card wide"><h2>عملیات جاری</h2><div id="jobText" class="muted">آماده</div><progress id="progress" max="100" value="0"></progress><p id="jobError" class="bad"></p></div></div></section></main><div id="toast"></div>
+<script nonce="NONCE">
+let csrf='',state=null,poll=null;const $=q=>document.querySelector(q),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function toast(s){const t=$('#toast');t.textContent=s;t.style.display='block';setTimeout(()=>t.style.display='none',2500)}
+async function api(path,opt={}){opt.credentials='same-origin';opt.cache='no-store';opt.headers={...(opt.headers||{}),'Accept':'application/json'};if(opt.method&&opt.method!=='GET')opt.headers['X-CSRF-Token']=csrf;const r=await fetch(path,opt);if(r.status===401){showLogin();throw Error('ورود منقضی شده است.')}const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'خطای سرور');return d}
+function showLogin(){$('#login').style.display='block';$('#app').style.display='none';$('#logout').hidden=true}function showApp(){$('#login').style.display='none';$('#app').style.display='block';$('#logout').hidden=false}
+async function load(){try{const d=await api('api/status');state=d;csrf=d.csrf;showApp();render(d)}catch(e){if(!String(e).includes('منقضی'))showLogin()}}
+function yes(v){return `<span class="${v?'ok':'bad'}">${v?'فعال':'غیرفعال'}</span>`}
+function render(d){$('#phase').innerHTML=yes(d.phase==='complete');$('#host').textContent=d.hostname;$('#guard').innerHTML=yes(d.origin_guard);$('#tls').innerHTML=yes(d.backend_tls);$('#security').textContent=d.security;$('#version').textContent='SERMAKE '+d.version;$('#panelLink').href=d.panel_url;$('#client').value=d.client_uri;$('#services').innerHTML=Object.values(d.containers).map(x=>`<div><span class="dot ${x.running?'on':''}"></span> ${esc(x.label)} — ${esc(x.state)}</div>`).join('');renderJob(d.job);renderXhttp(d.xhttp);if(d.last_device_test)renderDevice(d.last_device_test)}
+function renderJob(j){if(!j)return;$('#progress').value=j.progress||0;$('#jobText').textContent=j.message||'آماده';$('#jobError').textContent=j.error||'';if(j.result?.checks)$('#checks').innerHTML=j.result.checks.map(x=>`<div class="line"><span class="${x.ok?'ok':'bad'}">${x.ok?'✓':'✗'}</span> ${esc(x.name)} <span class="muted">${esc(x.detail||'')}</span></div>`).join('');if(j.state==='running'&&!poll)poll=setInterval(load,1500);if(j.state!=='running'&&poll){clearInterval(poll);poll=null}}
+function renderXhttp(x){if(!x){$('#xhttp').innerHTML='<p class="muted">هنوز تست فعالی وجود ندارد.</p>';return}$('#xhttp').innerHTML=`<p>ترافیک: <b class="ltr">${esc(x.traffic?.total||0)} bytes</b></p><h3>iPhone · H2 packet-up</h3><textarea id="iosUri" readonly rows="3"></textarea><button data-copy-id="iosUri">کپی آیفون</button><h3>Android · H3 packet-up</h3><textarea id="androidUri" readonly rows="3"></textarea><button data-copy-id="androidUri">کپی اندروید</button>`;$('#iosUri').value=x.ios_uri;$('#androidUri').value=x.android_uri}
+async function copy(v){try{await navigator.clipboard.writeText(v);toast('در کلیپ‌بورد کپی شد.')}catch(e){toast('اجازهٔ کپی داده نشد؛ متن را انتخاب کنید.')}}
+document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.copyId)copy($('#'+b.dataset.copyId).value);if(b.dataset.job)startJob(b.dataset.job)});$('#copyClient').onclick=()=>copy($('#client').value);
+async function startJob(kind){try{await api('api/job',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind})});toast('عملیات شروع شد.');load()}catch(e){toast(e.message)}}
+$('#loginBtn').onclick=async()=>{try{const r=await fetch('api/login',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('#user').value,password:$('#pass').value})});const d=await r.json();if(!r.ok)throw Error(d.error||'ورود ناموفق');$('#pass').value='';load()}catch(e){$('#loginError').textContent=e.message}};
+$('#logout').onclick=async()=>{try{await api('api/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})}catch(e){}showLogin()};
+function renderDevice(d){$('#deviceResult').innerHTML=`<div class="line">HTTPS: <b class="ltr">${esc(d.bytes)} bytes / ${esc(d.http_ms)} ms</b></div><div class="line">WebSocket: <b class="ltr">${esc(d.echoes)}/20 · ${esc(d.rtt_ms||'-')} ms</b></div><div class="line ${d.ok?'ok':'bad'}">${d.ok?'اتصال پایدار بود.':'اتصال ناپایدار یا ناقص بود.'}</div>`}
+$('#deviceTest').onclick=async()=>{const out={bytes:0,http_ms:0,echoes:0,rtt_ms:0,ok:false};try{let t=performance.now(),r=await fetch('api/payload',{cache:'no-store'}),buf=await r.arrayBuffer();out.bytes=buf.byteLength;out.http_ms=Math.round(performance.now()-t);const ws=new WebSocket(new URL('ws',location.href).href.replace(/^http/,'ws'));await new Promise((ok,no)=>{ws.onopen=ok;ws.onerror=no});let sum=0;for(let i=0;i<20;i++){let start=performance.now();await new Promise((ok,no)=>{let timer=setTimeout(()=>no(Error()),3000);ws.onmessage=()=>{clearTimeout(timer);sum+=performance.now()-start;out.echoes++;ok()};ws.send('sermake-'+i+'-'+Date.now())})}ws.close(1000);out.rtt_ms=Math.round(sum/Math.max(1,out.echoes));out.ok=out.bytes===262144&&out.echoes>=18}catch(e){}renderDevice(out);try{await api('api/device-result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)})}catch(e){}};
+load();
+</script></html>'''
+
+
+class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def address_string(self):
+        return "cloudflare-proxy"
+
+    def path_only(self):
+        return urllib.parse.urlsplit(self.path).path
+
+    def valid_host(self):
+        return self.headers.get("Host") == self.server.state["panel"]
+
+    def cookie_token(self):
+        raw = self.headers.get("Cookie", "")
+        matches = [part.strip().split("=", 1)[1] for part in raw.split(";")
+                   if part.strip().startswith("sermake_web=") and "=" in part]
+        return matches[0] if len(matches) == 1 else ""
+
+    def authenticated(self):
+        token = self.cookie_token()
+        return token if token and web_session_valid(self.server.state, token) else ""
+
+    def headers_common(self, content_type, length, *, nonce=None, cookie=None):
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        if nonce:
+            self.send_header("Content-Security-Policy",
+                             f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+                             "connect-src 'self' https: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+
+    def json_response(self, status, value, *, cookie=None):
+        body = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+        self.send_response(status)
+        self.headers_common("application/json; charset=utf-8", len(body), cookie=cookie)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self, maximum=32768):
+        require(self.headers.get("Content-Type", "").split(";", 1)[0] == "application/json", "JSON required.")
+        length = int(self.headers.get("Content-Length", "0"))
+        require(1 <= length <= maximum, "Invalid request size.")
+        value = json.loads(self.rfile.read(length))
+        require(isinstance(value, dict), "JSON object required.")
+        return value
+
+    def require_session(self, *, csrf=False):
+        token = self.authenticated()
+        if not token:
+            self.json_response(401, {"error": "ورود لازم است."})
+            return None
+        if csrf and (self.headers.get("Origin") != "https://" + self.server.state["panel"]
+                     or not hmac.compare_digest(self.headers.get("X-CSRF-Token", ""),
+                                                web_csrf(self.server.state, token))):
+            self.json_response(403, {"error": "درخواست امنیتی نامعتبر است."})
+            return None
+        return token
+
+    def do_GET(self):
+        if not self.valid_host():
+            return self.json_response(404, {"error": "Not found"})
+        path = self.path_only()
+        if path in ("/", "/index.html"):
+            nonce = secrets.token_urlsafe(24)
+            body = web_dashboard_html().replace("NONCE", nonce).encode()
+            self.send_response(200)
+            self.headers_common("text/html; charset=utf-8", len(body), nonce=nonce)
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        token = self.require_session()
+        if not token:
+            return
+        if path == "/api/status":
+            return self.json_response(200, web_status_payload(self.server.state, token, self.server))
+        if path == "/api/payload":
+            body = secrets.token_bytes(262144)
+            self.send_response(200)
+            self.headers_common("application/octet-stream", len(body))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/ws":
+            return self.websocket_echo()
+        return self.json_response(404, {"error": "Not found"})
+
+    def websocket_echo(self):
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if (self.headers.get("Upgrade", "").lower() != "websocket"
+                or not re.fullmatch(r"[A-Za-z0-9+/]{20,28}={0,2}", key)):
+            return self.json_response(400, {"error": "WebSocket required"})
+        accept = base64.b64encode(hashlib.sha1(
+            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        self.connection.settimeout(10)
+        try:
+            while True:
+                head = self.rfile.read(2)
+                if len(head) != 2:
+                    return
+                opcode, masked, length = head[0] & 15, head[1] >> 7, head[1] & 127
+                if length == 126:
+                    length = int.from_bytes(self.rfile.read(2), "big")
+                elif length == 127:
+                    length = int.from_bytes(self.rfile.read(8), "big")
+                if not masked or length > 4096:
+                    return
+                mask, data = self.rfile.read(4), self.rfile.read(length)
+                if len(mask) != 4 or len(data) != length:
+                    return
+                data = bytes(value ^ mask[i % 4] for i, value in enumerate(data))
+                if opcode == 8:
+                    self.wfile.write(b"\x88\x02\x03\xe8")
+                    self.wfile.flush()
+                    return
+                if opcode not in (1, 2, 9):
+                    continue
+                out_opcode = 10 if opcode == 9 else opcode
+                prefix = (bytes([0x80 | out_opcode, len(data)]) if len(data) < 126 else
+                          bytes([0x80 | out_opcode, 126]) + len(data).to_bytes(2, "big"))
+                self.wfile.write(prefix + data)
+                self.wfile.flush()
+        except (OSError, TimeoutError):
+            return
+
+    def do_POST(self):
+        if not self.valid_host():
+            return self.json_response(404, {"error": "Not found"})
+        path = self.path_only()
+        if path == "/api/login":
+            if self.headers.get("Origin") != "https://" + self.server.state["panel"]:
+                return self.json_response(403, {"error": "مبدأ درخواست معتبر نیست."})
+            with self.server.login_lock:
+                now = time.monotonic()
+                self.server.login_failures[:] = [x for x in self.server.login_failures if now - x < 300]
+                if len(self.server.login_failures) >= 8:
+                    return self.json_response(429, {"error": "تلاش‌های ناموفق زیاد است؛ چند دقیقه صبر کنید."})
+                try:
+                    body = self.read_json(2048)
+                except (Failure, ValueError, OSError):
+                    return self.json_response(400, {"error": "درخواست نامعتبر است."})
+                username = body.get("username") if isinstance(body.get("username"), str) else ""
+                password = body.get("password") if isinstance(body.get("password"), str) else ""
+                good = (hmac.compare_digest(username, self.server.state["web_user"])
+                        & hmac.compare_digest(password, self.server.state["web_password"]))
+                if not good:
+                    self.server.login_failures.append(now)
+                    return self.json_response(401, {"error": "نام کاربری یا رمز اشتباه است."})
+                self.server.login_failures.clear()
+            token = web_session_token(self.server.state)
+            cookie = (f"sermake_web={token}; Path={web_dashboard_path(self.server.state)}; "
+                      f"Max-Age={WEB_SESSION_TTL}; Secure; HttpOnly; SameSite=Strict")
+            return self.json_response(200, {"ok": True}, cookie=cookie)
+        token = self.require_session(csrf=True)
+        if not token:
+            return
+        if path == "/api/logout":
+            cookie = (f"sermake_web=deleted; Path={web_dashboard_path(self.server.state)}; "
+                      "Max-Age=0; Secure; HttpOnly; SameSite=Strict")
+            return self.json_response(200, {"ok": True}, cookie=cookie)
+        try:
+            body = self.read_json()
+        except (Failure, ValueError, OSError):
+            return self.json_response(400, {"error": "درخواست نامعتبر است."})
+        if path == "/api/job":
+            kind = body.get("kind")
+            if kind not in ("server", "xhttp", "xhttp-cleanup"):
+                return self.json_response(400, {"error": "عملیات نامعتبر است."})
+            with self.server.job_lock:
+                if self.server.job.get("state") == "running":
+                    return self.json_response(409, {"error": "یک عملیات دیگر در حال اجراست."})
+                self.server.job = {"state": "running", "progress": 0, "message": "",
+                                   "result": None, "error": None, "kind": kind}
+            threading.Thread(target=web_run_job, args=(self.server, kind), daemon=True).start()
+            return self.json_response(202, {"ok": True})
+        if path == "/api/device-result":
+            allowed = {key: body.get(key) for key in ("bytes", "http_ms", "echoes", "rtt_ms", "ok")}
+            if not (type(allowed["ok"]) is bool and
+                    all(type(allowed[key]) in (int, float) for key in ("bytes", "http_ms", "echoes", "rtt_ms"))):
+                return self.json_response(400, {"error": "نتیجه نامعتبر است."})
+            self.server.device_result = allowed
+            return self.json_response(200, {"ok": True})
+        return self.json_response(404, {"error": "Not found"})
+
+
+class SermakeWebServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    block_on_close = False
+
+    def get_request(self):
+        conn, addr = super().get_request()
+        conn.settimeout(45)
+        return conn, addr
+
+    def handle_error(self, request, client_address):
+        log("SERMAKE web request failed safely.")
+
+
+def web_daemon():
+    s = read_state()
+    configure_runtime(s)
+    register_secrets(s)
+    require(s.get("phase") == "complete" and s.get("web_enabled") and not s.get("cleanup_started"),
+            "SERMAKE web dashboard is not configured.")
+    socket_path = temporary_npm_socket(WEB_SOCKET, "web dashboard")
+    server = SermakeWebServer(str(socket_path), SermakeWebHandler)
+    server.state = s
+    server.login_failures = []
+    server.login_lock = threading.Lock()
+    server.job = {"state": "idle", "progress": 0, "message": "", "result": None,
+                  "error": None, "kind": None}
+    server.job_lock = threading.Lock()
+    server.device_result = None
+    os.chmod(socket_path, 0o666)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        server.server_close()
+        socket_path.unlink(missing_ok=True)
+
+
+def web_service_text():
+    return """[Unit]
+Description=SERMAKE secure web dashboard
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/servermaker --web-daemon
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def ensure_web_dashboard(s):
+    require(s.get("phase") == "complete" and s.get("backend_tls"),
+            "Complete end-to-end TLS before enabling the web dashboard.")
+    changed = False
+    if not s.get("web_path"):
+        s["web_path"] = f"/sermake-{secrets.token_hex(8)}/"
+        changed = True
+    if not s.get("web_user"):
+        s["web_user"] = "sermake-admin"
+        changed = True
+    if not s.get("web_password"):
+        s["web_password"] = secrets.token_urlsafe(18)
+        changed = True
+    if not s.get("web_session_secret"):
+        s["web_session_secret"] = secrets.token_urlsafe(32)
+        changed = True
+    if not s.get("web_enabled"):
+        s["web_enabled"] = True
+        changed = True
+    if changed:
+        save_state(s)
+        register_secrets(s)
+    unit = web_service_text()
+    require(not WEB_UNIT.is_symlink() and (not WEB_UNIT.exists() or WEB_UNIT.read_text() == unit),
+            "Existing SERMAKE web service conflicts.")
+    atomic_text(WEB_UNIT, unit, 0o644)
+    run("systemctl", "daemon-reload", quiet=True)
+    run("systemctl", "enable", "--now", WEB_UNIT.name, quiet=True)
+    socket_path = ROOT / "npm/data" / WEB_SOCKET
+    def socket_ready():
+        require(socket_path.is_socket(), "SERMAKE web socket is not ready.")
+        return True
+    wait_for("SERMAKE web socket", socket_ready, seconds=30)
+    token = npm_auth(s)
+    rows = [row for row in npm_call("/nginx/proxy-hosts", token)
+            if s["panel"] in row.get("domain_names", [])]
+    require(len(rows) == 1, "Could not identify panel proxy for SERMAKE web dashboard.")
+    row = rows[0]
+    old = upstream_tls_config(s, PANEL_PORT)
+    target = panel_proxy_config(s)
+    require(row.get("domain_names") == [s["panel"]] and row.get("forward_host") == "xui"
+            and row.get("forward_port") == PANEL_PORT and row.get("forward_scheme") == "https"
+            and row.get("enabled") and not row.get("locations")
+            and row.get("advanced_config") in (old, target),
+            "Panel proxy differs from managed settings; refusing web dashboard change.")
+    if row.get("advanced_config") != target:
+        npm_call(f"/nginx/proxy-hosts/{row['id']}", token, "PUT", {"advanced_config": target})
+    compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
+    host = fqdn(s["panel"])
+    page = run("curl", "--fail", "--silent", "--show-error", "--max-time", "10",
+               "--noproxy", "*", "--resolve", f"{host}:443:127.0.0.1",
+               f"https://{host}{web_dashboard_path(s)}", capture=True, quiet=True)
+    require("مدیریت سرور و آزمایش اتصال" in page, "SERMAKE web dashboard HTTPS check failed.")
+    s["web_ready"] = True
+    save_state(s)
+    write_results(s)
+
+
+def stop_web_dashboard():
+    if WEB_UNIT.exists() or WEB_UNIT.is_symlink():
+        require(WEB_UNIT.is_file() and not WEB_UNIT.is_symlink()
+                and "ExecStart=/usr/local/sbin/servermaker --web-daemon" in WEB_UNIT.read_text(),
+                "Unknown SERMAKE web service.")
+        run("systemctl", "disable", "--now", WEB_UNIT.name, quiet=True)
+        WEB_UNIT.unlink()
+        run("systemctl", "daemon-reload", quiet=True)
+
+
+def web_dashboard_details(s):
+    require(s.get("web_ready"), "SERMAKE web dashboard is not ready.")
+    url = f"https://{s['panel']}{web_dashboard_path(s)}"
+    banner("SERMAKE web dashboard")
+    field("URL", url)
+    field("Username", s["web_user"])
+    field("Password", s["web_password"])
+    field("Exposure", "Cloudflare only; private Unix socket origin")
+    prepare_qr()
+    print_qr(url)
+    copy_items_menu([("SERMAKE web URL", url), ("SERMAKE web username", s["web_user"]),
+                     ("SERMAKE web password", s["web_password"])],
+                    back_label="Back", browser_state=s)
+
+
 def quick_panel_login(s):
     require(s.get("backend_tls") and s["phase"] == "complete" and not PENDING.exists(),
             "Complete managed end-to-end TLS before using one-time login.")
@@ -2498,7 +3044,7 @@ def quick_panel_login(s):
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
     token = route = None
-    base, temporary = upstream_tls_config(s, PANEL_PORT), quick_login_config(s)
+    base, temporary = panel_proxy_config(s), quick_login_config(s)
     try:
         with stage(1, 1, "Preparing one-time HTTPS sign-in"):
             token = npm_auth(s)
@@ -4023,6 +4569,10 @@ NPM SSH tunnel from your computer: ssh -N -L 8181:127.0.0.1:{NPM_PORT} -p {ssh_p
 Client hostname: {s["proxy"]}
 Client URI: {uri}
 """
+    if s.get("web_ready"):
+        summary += (f'SERMAKE web URL: https://{s["panel"]}{web_dashboard_path(s)}\n'
+                    f'SERMAKE web username: {s["web_user"]}\n'
+                    f'SERMAKE web password: {s["web_password"]}\n')
     uris = [uri]
     for domain in s.get("domains", []):
         if domain.get("phase") == "complete":
@@ -4723,7 +5273,8 @@ def install_mode():
 
 
 def register_secrets(s):
-    REDACTIONS.update(str(s[k]) for k in ("panel_password", "npm_password", "client_uuid", "ws_path", "panel_path")
+    REDACTIONS.update(str(s[k]) for k in ("panel_password", "npm_password", "client_uuid", "ws_path", "panel_path",
+                                                "web_password", "web_session_secret", "web_path")
                      if s.get(k))
 
 
@@ -4962,6 +5513,8 @@ def provision(release, public_ip=None):
                     log("Hostname unchanged: " + type(exc).__name__)
             with stage(1, 1, "Protecting origin and updating mobile transport"):
                 secure_mobile_migration(s)
+            with stage(1, 1, "Enabling SERMAKE web dashboard"):
+                ensure_web_dashboard(s)
             if not CONFIRMED.exists():
                 try:
                     secure_host(s, approved=True, interactive_keys=False)
@@ -5046,6 +5599,8 @@ def provision(release, public_ip=None):
         wait_for("Cloudflare public route", lambda: verify_public(s, data=True), seconds=90)
     except Failure as exc:
         note("Public Cloudflare data test not verified: " + str(exc), important=True)
+    with stage(1, 1, "Enabling SERMAKE web dashboard"):
+        ensure_web_dashboard(s)
     print("\n" + style("  Installation summary", "bold"))
     print("  " + style("✓", "green") + " Applications / HTTPS / DNS: ready")
     print("  " + style("✓", "green") + " Panel & inbound TLS: verified")
@@ -5349,7 +5904,8 @@ def remove_owned_dns(s):
 def safe_cleanup_root():
     require(ROOT.is_dir() and not ROOT.is_symlink() and ROOT.stat().st_uid == 0,
             "Managed directory is missing or unsafe.")
-    allowed = {"state.json", "compose.json", "credentials.txt", "client.txt", "npm", "xui", "security", "backups", "ios-compatibility.json"}
+    allowed = {"state.json", "compose.json", "credentials.txt", "client.txt", "npm", "xui", "security", "backups",
+               "ios-compatibility.json", "xhttp-compatibility.json"}
     require(not ({item.name for item in ROOT.iterdir()} - allowed),
             "Unknown files exist in the managed directory; move them before cleanup.")
     # Never traverse bind mounts or separately mounted disks during a recursive deletion.
@@ -5405,6 +5961,8 @@ def cleanup_without_state(reset=False):
             "State is missing but a Docker firewall persistence unit remains. Inspect before cleanup.")
     require(not any(path.exists() or path.is_symlink() for path in origin_units()),
             "Origin firewall unit remains without managed state; inspect manually.")
+    if WEB_UNIT.exists() or WEB_UNIT.is_symlink():
+        stop_web_dashboard()
     if ROOT.exists():
         # Empty directories are safe to remove; rmdir fails closed if new data appears.
         ROOT.rmdir()
@@ -5458,6 +6016,7 @@ def cleanup(s, reset=False, confirmed=False):
                 except (Failure, OSError, ValueError):
                     note(f"Could not preserve a usable Cloudflare credential for {zone}.", important=True)
     with stage(2, 4, "Removing managed containers"):
+        stop_web_dashboard()
         if CERT_TIMER.exists() or CERT_SERVICE.exists():
             stop_tls_timer()
         if COMPOSE.exists():
@@ -5570,7 +6129,8 @@ def menu(release, public_ip=None):
                        ("10", "View latest diagnostic log"), ("11", "Clean uninstall"),
                        ("12", "Reset managed setup"), ("13", "Apply origin protection / mobile compatibility"),
                        ("14", "Cloudflare / mobile diagnostics"), ("15", "iOS compatibility test"),
-                       ("16", "Physical iPhone browser test"), ("17", "XHTTP iPhone / Android test"), ("0", "Exit")]
+                       ("16", "Physical iPhone browser test"), ("17", "XHTTP iPhone / Android test"),
+                       ("18", "Open SERMAKE web dashboard"), ("0", "Exit")]
         choice = choose(options)
         if choice == "0":
             return
@@ -5623,6 +6183,10 @@ def menu(release, public_ip=None):
                 physical_iphone_probe(s)
             elif choice == "17":
                 xhttp_compatibility_menu(s)
+            elif choice == "18":
+                if not s.get("web_ready"):
+                    ensure_web_dashboard(s)
+                web_dashboard_details(s)
             elif choice == "10":
                 logs = sorted(LOG_DIR.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True)
                 if logs:
@@ -5660,10 +6224,15 @@ def main():
     modes.add_argument("--mobile-diagnostics", action="store_true", help="test Cloudflare DNS/TLS/WS and authenticated VLESS data")
     modes.add_argument("--protect-origin", action="store_true", help="apply Cloudflare-only ingress and mobile settings to existing stack")
     modes.add_argument("--ios-compatibility", action="store_true", help="open physical-iPhone compatibility test")
+    modes.add_argument("--web-daemon", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--public-ip", metavar="IP", help="explicit override only if IPv4 autodetection cannot work")
     args = parser.parse_args()
     if args.self_test:
         self_test()
+        return
+    if args.web_daemon:
+        require(os.geteuid() == 0, "SERMAKE web daemon requires root.")
+        web_daemon()
         return
     if os.geteuid() != 0 and not (args.check or args.confirm_security or args.rollback_security or args.docker_firewall or args.sync_tls):
         # Preserve the SSH connection metadata, not arbitrary caller environment variables.
@@ -5781,6 +6350,13 @@ def main():
                 note("Cleanup is incomplete. Use the management menu to resume.")
             elif not provision(release, args.public_ip):
                 return
+        if STATE.exists():
+            current = read_state()
+            if current.get("phase") == "complete" and not current.get("cleanup_started") and not current.get("web_ready"):
+                configure_runtime(current)
+                register_secrets(current)
+                with stage(1, 1, "Enabling SERMAKE web dashboard"):
+                    ensure_web_dashboard(current)
         if sys.stdin.isatty():
             menu(release, args.public_ip)
         else:

@@ -608,6 +608,7 @@ class SermakeTests(unittest.TestCase):
                  patch.object(sm, "install_alias") as alias, patch.object(sm, "write_results"), \
                  patch.object(sm, "enable_backend_tls") as tls, patch.object(sm, "configure_hostname") as hostname, \
                  patch.object(sm, "secure_mobile_migration") as protect, \
+                 patch.object(sm, "ensure_web_dashboard") as dashboard, \
                  patch.object(sm, "secure_host"), patch.object(sm, "CONFIRMED", Path(d)/"confirmed"), \
                  patch.object(sm, "install_docker") as docker, patch.object(sm, "setup_xui") as xui:
                 self.assertTrue(sm.provision({}))
@@ -618,6 +619,7 @@ class SermakeTests(unittest.TestCase):
                 tls.assert_called_once_with(s)
                 hostname.assert_called_once_with(s)
                 protect.assert_called_once_with(s)
+                dashboard.assert_called_once_with(s)
 
     def test_dns_ownership_only_records_created(self):
         s = state()
@@ -1416,6 +1418,100 @@ class QuickLoginTests(unittest.TestCase):
         self.assertIn("access_log off",config)
         self.assertIn("unix:/data/.sermake-clipboard.sock:/copy",config)
         self.assertNotIn(s["public_ip"],config)
+
+
+class WebDashboardTests(unittest.TestCase):
+    @staticmethod
+    def dashboard_state():
+        s=state()
+        s.update(phase="complete",backend_tls=True,proxied=True,web_enabled=True,
+                 web_ready=True,web_path="/sermake-0123456789abcdef/",
+                 web_user="sermake-admin",web_password="correct horse battery staple",
+                 web_session_secret="s"*43)
+        return s
+
+    @staticmethod
+    def exchange(server,method,path,*,origin=None,body=None,cookie=None,csrf=None):
+        import http.client
+        import io
+        headers={"Host":server.state["panel"],"Connection":"close"}
+        if origin is not None: headers["Origin"]=origin
+        if cookie is not None: headers["Cookie"]=cookie
+        if csrf is not None: headers["X-CSRF-Token"]=csrf
+        raw=b""
+        if body is not None:
+            raw=json.dumps(body).encode()
+            headers["Content-Type"]="application/json"
+            headers["Content-Length"]=str(len(raw))
+        wire=(f"{method} {path} HTTP/1.1\r\n"+
+              "".join(f"{key}: {value}\r\n" for key,value in headers.items())+
+              "\r\n").encode()+raw
+        class MemorySocket:
+            def __init__(self): self.output=io.BytesIO()
+            def makefile(self,mode,*args): return io.BytesIO(wire)
+            def sendall(self,data): self.output.write(data)
+        sock=MemorySocket();sm.SermakeWebHandler(sock,"",server)
+        class ResponseSocket:
+            def makefile(self,mode,*args): return io.BytesIO(sock.output.getvalue())
+        response=http.client.HTTPResponse(ResponseSocket());response.begin()
+        return response.status,dict(response.getheaders()),response.read().decode(errors="replace")
+
+    def server(self):
+        import threading
+        return SimpleNamespace(state=self.dashboard_state(),login_failures=[],
+                               login_lock=threading.Lock(),job={"state":"idle"},
+                               job_lock=threading.Lock(),device_result=None)
+
+    def test_dashboard_proxy_is_random_path_private_unix_socket(self):
+        s=self.dashboard_state();config=sm.panel_proxy_config(s)
+        self.assertIn("location ^~ /sermake-0123456789abcdef/",config)
+        self.assertIn("proxy_pass http://unix:/data/.sermake-web.sock:/;",config)
+        self.assertIn('proxy_set_header X-Forwarded-For "";',config)
+        self.assertNotIn(s["public_ip"],config)
+        self.assertNotIn("listen ",config)
+
+    def test_dashboard_session_is_signed_expiring_and_tamper_evident(self):
+        s=self.dashboard_state()
+        with patch.object(sm.time,"time",return_value=1000): token=sm.web_session_token(s)
+        with patch.object(sm.time,"time",return_value=1001): self.assertTrue(sm.web_session_valid(s,token))
+        with patch.object(sm.time,"time",return_value=1000+sm.WEB_SESSION_TTL+1):
+            self.assertFalse(sm.web_session_valid(s,token))
+        self.assertFalse(sm.web_session_valid(s,token[:-1]+("A" if token[-1]!="A" else "B")))
+
+    def test_dashboard_login_cookie_authentication_and_csrf(self):
+        server=self.server()
+        code,headers,page=self.exchange(server,"GET","/")
+        self.assertEqual(code,200)
+        self.assertIn("Content-Security-Policy",headers)
+        self.assertNotIn(server.state["web_password"],page)
+        self.assertEqual(self.exchange(server,"GET","/api/status")[0],401)
+        self.assertEqual(self.exchange(server,"POST","/api/login",origin="https://evil.example",
+                                       body={"username":server.state["web_user"],"password":server.state["web_password"]})[0],403)
+        self.assertEqual(self.exchange(server,"POST","/api/login",origin="https://panel.example.com",
+                                       body={"username":server.state["web_user"],"password":"wrong"})[0],401)
+        code,headers,_=self.exchange(server,"POST","/api/login",origin="https://panel.example.com",
+                                     body={"username":server.state["web_user"],"password":server.state["web_password"]})
+        self.assertEqual(code,200)
+        cookie=headers["Set-Cookie"]
+        self.assertIn("Secure",cookie);self.assertIn("HttpOnly",cookie);self.assertIn("SameSite=Strict",cookie)
+        self.assertIn("Path=/sermake-0123456789abcdef/",cookie)
+        cookie_header=cookie.split(";",1)[0]
+        with patch.object(sm,"web_status_payload",return_value={"ok":True}):
+            self.assertEqual(self.exchange(server,"GET","/api/status",cookie=cookie_header)[0],200)
+        self.assertEqual(self.exchange(server,"POST","/api/job",origin="https://panel.example.com",
+                                       cookie=cookie_header,body={"kind":"server"})[0],403)
+        token=cookie_header.split("=",1)[1]
+        with patch.object(sm.threading,"Thread") as worker:
+            self.assertEqual(self.exchange(server,"POST","/api/job",origin="https://panel.example.com",
+                                           cookie=cookie_header,csrf=sm.web_csrf(server.state,token),
+                                           body={"kind":"server"})[0],202)
+            worker.return_value.start.assert_called_once()
+
+    def test_dashboard_service_has_no_tcp_listener(self):
+        unit=sm.web_service_text()
+        self.assertIn("--web-daemon",unit)
+        self.assertNotIn("ListenStream=",unit)
+        self.assertNotIn("0.0.0.0",unit)
 
 
     def test_ios_profile_matrix_is_safe_standard_ws(self):

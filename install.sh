@@ -7,7 +7,7 @@ __sermake_install() (
     set -euo pipefail
     umask 077
     local base="https://raw.githubusercontent.com/bacherostam/servermaker/main"
-    local release="2.8.0"
+    local release="3.0.0"
     local tmp
     tmp="$(mktemp -d)" || return 1
     trap 'rm -rf -- "${tmp:-}"' EXIT

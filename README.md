@@ -1,6 +1,6 @@
 # SERMAKE — ServerMaker
 
-A reusable, interactive one-command terminal manager and installer for a **fresh Ubuntu VPS**. It provisions Docker Engine/Compose, 3x-ui, Nginx Proxy Manager (NPM), a VLESS/WebSocket inbound and initial client, HTTPS, Cloudflare DNS records, additional domains after installation, timed-rollback SSH/UFW/Docker hardening, and a Bash clear-screen alias.
+A reusable one-command installer and secure web/terminal manager for a **fresh Ubuntu VPS**. It provisions Docker Engine/Compose, 3x-ui, Nginx Proxy Manager (NPM), a VLESS/WebSocket inbound and initial client, HTTPS, Cloudflare DNS records, additional domains after installation, timed-rollback SSH/UFW/Docker hardening, and a Bash clear-screen alias.
 
 ## Quick start
 
@@ -62,6 +62,7 @@ For both panel and client hostnames, the installer reads the actual zone SSL mod
 Internet -> Cloudflare -> TCP 443 -> NPM -> xui:2053 (panel)
                                          -> xui:10000 (VLESS over WS)
                                          -> xui:10001+ (temporary XHTTP over H2/gRPC)
+                                         -> /data/.sermake-web.sock (SERMAKE web dashboard)
 
 NPM admin   -> 127.0.0.1:81   (SSH tunnel)
 3x-ui local -> 127.0.0.1:2053 (bootstrap and diagnostics only)
@@ -73,6 +74,7 @@ NPM admin   -> 127.0.0.1:81   (SSH tunnel)
 - NPM requests a SAN Let's Encrypt certificate for the two hostnames via Cloudflare DNS-01 and manages renewal. It creates two HTTPS proxy hosts and enables WebSocket upgrade and HTTP-to-HTTPS redirects.
 - No default NPM administrator password is used; initial setup uses the NPM API. Local 3x-ui API operations use session cookies + CSRF and do not leave a durable API token.
 - Containers restart automatically. Docker logs are size-rotated; service config and databases live under `/opt/servermaker`.
+- The SERMAKE dashboard is published at a random path on the existing Cloudflare-proxied panel hostname. NPM reaches it through a Unix-domain socket inside the existing private data mount; SERMAKE does not listen on a TCP port or publish another origin port. Its username, long random password and signed-session secret are separate from 3x-ui and are stored only in root-readable managed state/credentials.
 - The optional SSH Fail2ban jail is installed only where Fail2ban is not already present. The secure-host stage preserves the currently connected SSH port and configured SSH ports, and never changes those ports. It can optionally turn SSH password/keyboard-interactive authentication off if your public key is available. If no key is available, password authentication remains unchanged rather than locking you out.
 - UFW is enabled with deny-incoming / allow-outgoing defaults on a previously inactive UFW host. Required TCP SSH/80/443 allow rules are prepended using UFW’s address-family-aware prepend operation, including on an empty ruleset; existing active UFW policy and rules are retained. The installer refuses an active alternate firewall manager rather than automatically combining policies.
 - Published Docker ports may bypass UFW. A dedicated `DOCKER-USER` ingress chain permits established connections and TCP 80/443 only to the ServerMaker IPv4 bridge; it does not rewrite other networks or Docker-managed chains. A systemd unit re-applies the managed rule after Docker restarts. An unsupported firewall backend stops the security stage before mutation.
@@ -88,9 +90,25 @@ The permanent command is:
 sermake
 ```
 
-The management menu provides origin protection/mobile migration (13), Cloudflare/mobile diagnostics (14), server health/resource status, private 3x-ui and NPM credentials, the Docker-aware 3x-ui management submenu (including the upstream native `x-ui` menu when available), additional domains, SSH/firewall hardening, backups, reinstall/repair, SERMAKE self-update, recent diagnostics, clean uninstall, managed reset, and backup deletion.
+The management menu provides origin protection/mobile migration (13), Cloudflare/mobile diagnostics (14), server health/resource status, private 3x-ui and NPM credentials, the Docker-aware 3x-ui management submenu (including the upstream native `x-ui` menu when available), additional domains, SSH/firewall hardening, backups, reinstall/repair, SERMAKE self-update, recent diagnostics, clean uninstall, managed reset, and backup deletion. Option **18** displays the persistent SERMAKE web URL and its independent credentials.
 
 The legacy `servermaker` command and existing direct flags remain available.
+
+### SERMAKE web dashboard (3.0.0)
+
+After the managed stack is complete, SERMAKE installs and verifies its own responsive RTL web dashboard. New installations enable it automatically. After upgrading an existing installation, run `sermake` once; the migration keeps the panel/node domains, client UUIDs, certificates, 3x-ui/NPM databases and orange-cloud records unchanged. Then choose **18 — Open SERMAKE web dashboard**, or read the root-only credentials file.
+
+The first web release provides:
+
+- live installation, container, TLS, origin-guard and host-security status;
+- a direct 3x-ui link and one-click browser copy for the primary VLESS configuration;
+- a graphical server test covering local TLS/WebSocket, authenticated VLESS data through Cloudflare, origin guard and container state;
+- a real test from the current phone/computer browser using a 256 KiB HTTPS payload and 20 WebSocket echo/RTT checks;
+- graphical creation, display, traffic status, copy and cleanup for isolated iPhone HTTP/2 and Android HTTP/3 XHTTP profiles.
+
+The dashboard deliberately keeps terminal rescue and high-impact host operations available through `sermake`. It does not expose Docker, NPM admin, 3x-ui API or a shell to the browser. Authentication uses a random independent password, a signed 12-hour Secure/HttpOnly/SameSite=Strict cookie, same-origin checks, CSRF protection and login throttling. Responses disable caching, framing, referrers and unused browser permissions; the random dashboard route has NPM access logging disabled. Configuration values are returned only after authentication. Browser-device results are held in memory and disappear when the dashboard service restarts.
+
+The route remains behind the existing orange-cloud panel DNS record and the Cloudflare-only host ingress guard. The backend binds only `/opt/servermaker/npm/data/.sermake-web.sock`; it never binds `0.0.0.0`, opens a new UFW rule or adds a Docker-published port. As with the VLESS service, this protects inbound origin access but does not hide the VPS outbound exit IP from destinations reached through the proxy.
 
 ### Repair, update and cleanup
 
