@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.7.0"
+VERSION = "3.8.0"
 WG_LINK = "sm-pair"
 WG_LINK_CONFIG = Path("/etc/wireguard") / (WG_LINK + ".conf")
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
@@ -3066,14 +3066,32 @@ def relay_config(r, name):
 
 
 
-def relay_split_configured(uri):
+def relay_feature_configured(uri, filename):
     """A deployment receipt bound to this exact node, never a live health claim."""
     try:
-        receipt = json.loads(read_private_text(TOKEN_DIR / "relay-split.json", 1024))
+        receipt = json.loads(read_private_text(TOKEN_DIR / filename, 1024))
         return (isinstance(receipt, dict) and receipt.get("enabled") is True
                 and receipt.get("node_sha256") == hashlib.sha256(uri.encode("ascii")).hexdigest())
     except (OSError, Failure, ValueError, RecursionError):
         return False
+
+
+def relay_split_configured(uri):
+    return relay_feature_configured(uri, "relay-split.json")
+
+
+def warp_service_state(relay):
+    """Only the authenticated dashboard sees the supervisor state."""
+    if not relay or not relay.get("warp_only"):
+        return None
+    try:
+        p = subprocess.run(["systemctl", "is-active", "sermake-warp-full.service"],
+                           capture_output=True, timeout=2, check=False)
+        return {b"active": "active", b"activating": "starting",
+                b"reloading": "starting", b"inactive": "stopped",
+                b"failed": "stopped"}.get(p.stdout.strip(), "unknown")
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
 
 
 def relay_profile(s, export=None, *, require_udp=False):
@@ -3125,7 +3143,8 @@ def relay_profile(s, export=None, *, require_udp=False):
             if export is not None:
                 return relay_config(row, export)
             return {"title": title, "uri": uri, "links": links, "direct_udp": direct_udp,
-                    "server_split": relay_split_configured(uri)}
+                    "server_split": relay_split_configured(uri),
+                    "warp_only": direct_udp and relay_feature_configured(uri, "relay-warp.json")}
         if export is None and "split" not in row:
             return {"title": title, "uri": uri}
         return None
@@ -3187,13 +3206,14 @@ def web_status_payload(s, token, server):
     except (Failure, OSError, ValueError):
         ios_payload = None
     device = server.device_result
+    relay = relay_profile(s)
     return {"version": VERSION, "hostname": socket.gethostname(), "phase": s.get("phase"),
             "security": security_label(), "backend_tls": bool(s.get("backend_tls")),
             "origin_guard": origin_guard_status(), "proxied": bool(s.get("proxied")),
             "panel_url": f"https://{s['panel']}{s['panel_path']}",
             "safari_url": safari_test_url(s),
             "client_uri": client_uri(s), "containers": web_container_summary(),
-            "wireguard": wireguard_status(), "relay": relay_profile(s),
+            "wireguard": wireguard_status(), "relay": relay, "warp_service": warp_service_state(relay),
             "csrf": web_csrf(s, token), "job": server.job, "xhttp": xhttp_payload,
             "ios": ios_payload, "last_device_test": device,
             "device_reports": web_device_reports_read(),
@@ -3378,7 +3398,9 @@ function buttons(kind,key,result){return `<div class="row"><button class="good" 
 function card(title,uri,traffic,kind,key,result,extra=''){const id='c-'+Math.random().toString(16).slice(2),resultUi=kind==='primary'?'':buttons(kind,key,result);return `<article class="profile"><h3>${esc(title)}</h3>${extra}<p style="display:${kind==='primary'?'none':'block'}"><b class="${traffic>0?'ok':'muted'}">${fmt(traffic)} بایت ترافیک احرازشدهٔ Xray</b></p><textarea id="${id}" readonly>${esc(uri)}</textarea><div class="row"><a class="btn" href="${esc(uri)}">بازکردن در برنامه</a><button data-copy="${id}">کپی کانفیگ</button></div>${resultUi}</article>`}
 function splitCard(p){
   const u=p.links;
-  const mode=p.direct_udp?'برای تماس، حالت VPN و پشتیبانی UDP را روشن کنید. سایت‌های خارجی IP آلمان را می‌بینند.':'این نسخه از UDP خارجی پشتیبانی نمی‌کند.';
+  const mode=p.warp_only
+    ? 'خروجی خارجی فقط از WARP است. اگر تونل قطع شود، ترافیک خارجی متوقف می‌شود. برای تماس، VPN و UDP را روشن کنید.'
+    : p.direct_udp?'برای تماس، حالت VPN و پشتیبانی UDP را روشن کنید. سایت‌های خارجی IP آلمان را می‌بینند.':'این نسخه از UDP خارجی پشتیبانی نمی‌کند.';
   const routing=p.server_split
     ? '<b>مسیریابی ایران روی سرور تنظیم شده است.</b> مقصدهای ‎.ir و ‎.ایران و IPهای شناخته‌شدهٔ ایران از سرور ایران خارج می‌شوند. برای حذف مصرف سرور ایران هم باید در برنامه قانون DIRECT داشته باشید.'
     : '<b>مسیریابی ایران در لینک نیست.</b> قبل از اتصال، دامنه‌های ‎.ir و ‎.ایران و فهرست دامنه‌ها و IPهای ایران را در خود برنامه روی DIRECT بگذارید. وگرنه این ترافیک هم ممکن است از سرورها بگذرد.';
@@ -3585,7 +3607,10 @@ function renderRelay(p){
   $('#relayLocal').hidden=!!p?.server_split;
   $('#relayServer').hidden=!p?.server_split;
   $('#splitTitle').textContent=p?.title||'';
-  $('#relayMode').textContent=p?.direct_udp?'خروجی مستقیم آلمان · TCP و UDP فعال است. سایت‌های خارجی IP آلمان را می‌بینند. برای تماس روی گوشی، حالت VPN را فعال کنید.':'UDP خارجی در این نسخه بسته است.';
+  const warpState=({active:'در حال اجرا',starting:'در حال راه‌اندازی',stopped:'متوقف',unknown:'نامشخص'})[state?.warp_service]||'نامشخص';
+  $('#relayMode').textContent=p?.warp_only
+    ? 'خروجی خارجی فقط از WARP · TCP و UDP · وضعیت سرویس '+warpState+' است. در صورت قطع تونل، مسیر مستقیم آلمان بسته می‌ماند.'
+    : p?.direct_udp?'خروجی مستقیم آلمان · TCP و UDP فعال است. سایت‌های خارجی IP آلمان را می‌بینند. برای تماس روی گوشی، حالت VPN را فعال کنید.':'UDP خارجی در این نسخه بسته است.';
   $('#relayCard').hidden=!p?.uri;
   if(!u)links.replaceChildren();
   else if($('#src-sing-box')?.value!==u['sing-box']){

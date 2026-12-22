@@ -53,14 +53,15 @@ def reload_file(unit, path, data):
     if old == data:
         return
     command("systemctl", "is-active", unit)
+    action = "reload" if unit == "sermake-warp-full" else "restart"
     save(path, data)
     try:
-        command("systemctl", "restart", unit)
+        command("systemctl", action, unit)
         time.sleep(1)
         command("systemctl", "is-active", unit)
     except Exception:
         save(path, old)
-        command("systemctl", "restart", unit)
+        command("systemctl", action, unit)
         raise
 
 
@@ -89,6 +90,8 @@ def update_ranges(path, ranges, entry):
             command("env", "XRAY_LOCATION_ASSET=" + str(BIN), str(BIN / "xray"), "run",
                     "-test", "-config", str(candidate))
         unit = "sermake-split-core" if entry else "sermake-relay-core"
+        if not entry and cfg["outbounds"][0]["tag"] == "warp-only":
+            unit = "sermake-warp-full"
         reload_file(unit, path, data)
     save(BASE / "ranges.json", json.dumps(ranges).encode())
 

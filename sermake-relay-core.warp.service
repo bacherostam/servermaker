@@ -1,0 +1,32 @@
+[Unit]
+Description=SERMAKE WARP-only loopback adapter
+Wants=sermake-warp-full.service
+PartOf=sermake-relay-web.service
+Before=sermake-relay-web.service
+
+[Service]
+ExecStart=/usr/bin/systemd-socket-activate --listen=127.0.0.1:19443 /usr/lib/systemd/systemd-socket-proxyd --connections-max=192 /opt/sermake-relay/warp-full/io/relay.sock
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+LimitCORE=0
+MemoryMax=64M
+TasksMax=24
+StandardOutput=null
+StandardError=null

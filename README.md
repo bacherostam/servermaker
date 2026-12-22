@@ -312,3 +312,16 @@ The optional pair tools are separate from the one-host installer. They require a
 - `relay_issue.py` renews a dedicated certificate against a fixed CSR through the existing HTTP challenge webroot. Only the public chain crosses the private link. The signing key for the entry stays there.
 - `relay_maintenance.py publish` checks renewal and validates RIPEstat data against the baseline. `sync` fetches the chain and ranges over verified TLS through WireGuard. Both jobs validate files before activation and restore old files after a failed restart. The daily jobs refresh country allocations. Refresh the supplemental baseline and domain snapshot separately when needed.
 - Only after checking both gateways and measuring their route counters should the operator write the root-only deployment receipt `/etc/sermake/relay-split.json` with boolean `enabled` and `node_sha256` for the exact mobile URI. Rotation invalidates the receipt. This controls the dashboard explanation only. Removing it does not change traffic.
+
+### Optional WARP-only exit (3.8.0)
+
+The independent relay can keep its existing QR and Iranian routing while sending external TCP and UDP through a dedicated full WARP tunnel. The main Cloudflare reverse proxy, device routing and host network are separate. No extra service starts on a normal one-host installation.
+
+The pair operator must provision the isolated runtime, a trusted pinned local client image, an authorized WARP registration and the existing destination restrictions before switching the relay. The supervisor and units in this repository assume that setup. They contain no account, client or server credentials.
+
+- `relay_warp_entry.sh` installs an output filter and separate IPv4 and IPv6 routing rules inside the tunnel namespace before starting WARP. The client UID can send Internet traffic only on the WARP interface. Unmatched lookups end at an unreachable rule.
+- `relay_warp.py` checks the tunnel, guards and both IP families before starting a separate unprivileged Xray container. It shares the tunnel namespace, has no published ports and binds outbound sockets to the tunnel interface. The supervisor checks the guards and restarts the isolated pair after failed recovery.
+- `sermake-relay-core.warp.service` is the loopback adapter template. Its only upstream is a Unix socket. If WARP is unavailable the foreign path must stay unavailable. Do not automatically restore the previous direct service. The country-list job reloads the guarded client after validated updates.
+- The dashboard uses a separate root-only `/etc/sermake/relay-warp.json` receipt bound to the exact node as above. It shows the supervisor state, which does not establish end-to-end availability. Leave the existing `direct_udp` field enabled for compatible UDP profile exports. The server-side service determines the actual exit.
+
+After deployment verify the public addresses seen by HTTPS and STUN over IPv4 and IPv6. Check a deliberate tunnel interruption and recovery on the isolated stack. Verify that domestic destinations remain local. Test audio in both directions before relying on calls. WARP sees the tunnel peer's address and provides no anonymity guarantee.

@@ -1,0 +1,36 @@
+[Unit]
+Description=SERMAKE isolated WARP-only exit
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/python3 -B /etc/sermake-split/relay_warp.py run
+ExecReload=/usr/bin/python3 -B /etc/sermake-split/relay_warp.py reload
+ExecStopPost=/usr/bin/python3 -B /etc/sermake-split/relay_warp.py stop
+Restart=always
+RestartSec=12
+WatchdogSec=100
+TimeoutStartSec=155
+TimeoutStopSec=70
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/sermake-relay/warp-full
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+UMask=0077
+LimitCORE=0
+MemoryMax=150M
+TasksMax=72
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target
