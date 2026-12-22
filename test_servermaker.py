@@ -1713,6 +1713,31 @@ class WebDashboardTests(unittest.TestCase):
             self.assertEqual(sm.web_device_reports_read()[0]["echoes"],15)
             self.assertEqual(sm.web_device_reports_read()[0]["close_code"],1006)
 
+    def test_device_report_retry_after_lost_ack_keeps_newest_sample(self):
+        server = self.server()
+        host = server.state["proxy"]
+        def post(run_id, echoes):
+            body = dict(schema=2, run_id=run_id, ok=False, bytes=0, http_ms=60000, http_errors=4,
+                        echoes=echoes, rtt_ms=100, close_code=0, duration_ms=90000)
+            code,_,_ = self.exchange(server, "POST", "/api/device-result", host=host,
+                                     origin="https://"+host, body=body)
+            self.assertEqual(code, 200)
+        with tempfile.TemporaryDirectory() as d, \
+             patch.object(sm,"WEB_DEVICE_RESULT",Path(d)/"device.json"), \
+             patch.object(sm,"WEB_DEVICE_REPORTS",Path(d)/"reports.json"):
+            post("a"*16, 4)
+            first = sm.web_device_result_read()
+            post("a"*16, 4)
+            self.assertEqual(sm.web_device_result_read(), first)
+            post("b"*16, 3)
+            post("a"*16, 4)
+            self.assertEqual(server.device_result["echoes"], 3)
+            self.assertEqual(sm.web_device_result_read(), server.device_result)
+            self.assertEqual([r["echoes"] for r in sm.web_device_reports_read()], [3,4])
+            post(None, 1)
+            post(None, 2)
+            self.assertEqual(len(sm.web_device_reports_read()), 4)
+
     def test_bundled_vazirmatn_assets_match_pinned_checksums(self):
         import base64,hashlib
         folder=Path(__file__).with_name("assets")

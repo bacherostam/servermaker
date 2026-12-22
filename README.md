@@ -134,6 +134,8 @@ Version 3.3.2 checks the verified source version against the bootstrap and logs 
 
 Choose the network and VPN state on the phone for each run. Each of four 256 KiB downloads has a 15-second deadline. Partial bytes appear in the attempt records. The WebSocket test has a 30-second deadline. The report distinguishes a requested close, a local deadline and a close observed before the page requested one. Code 1006 alone cannot locate a fault. A browser report does not prove use of a specific tunnel. Compare isolated client counters before and after a separate transfer.
 
+Version 3.3.3 prevents overlapping device status polls. If a phone loses the response to a report upload, the next successful poll checks the saved run ID. Retrying the same report within the 20-entry history preserves its original timestamp and keeps any newer result in place. A pending report stays in memory while the page is open.
+
 ### Repair, update and cleanup
 
 - **Reinstall / repair:** pulls the pinned images and recreates only the managed containers, retaining configuration, databases, clients, passwords and certificates. Brief interruption is expected.

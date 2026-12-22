@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.3.2"
+VERSION = "3.3.3"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -73,6 +73,7 @@ WEB_SESSION_TTL = 12 * 60 * 60
 WEB_ASSET_DIR = ROOT / "web-assets"
 WEB_DEVICE_RESULT = ROOT / "web-device-result.json"
 WEB_DEVICE_REPORTS = ROOT / "web-device-reports.json"
+WEB_REPORT_LOCK = threading.Lock()
 WEB_FONT_ASSETS = {
     "vazirmatn-arabic-400-normal.woff2": "e31830d3a52e0259b176326385d82bc469581a9898046300de46e5c00f6b7064",
     "vazirmatn-arabic-700-normal.woff2": "aa79f9419fa0f5efcf301158b7405d188c4d434c86c32efad1e8669752feb344",
@@ -2704,8 +2705,10 @@ def web_device_report(value):
                                                         "length", "aborted"), "network"),
         })
     connection = value.get("connection") if isinstance(value.get("connection"), dict) else {}
+    run_id = value.get("run_id")
     result = {
         "schema": 2,
+        "run_id": run_id if isinstance(run_id, str) and re.fullmatch(r"[a-f0-9]{16}", run_id) else None,
         "recorded": str(value.get("recorded", "")) if re.fullmatch(
             r"[0-9T.:+Z-]{10,40}", str(value.get("recorded", ""))) else "",
         "ua": next((name for name in ("iPhone", "iPad", "Android", "Windows", "Macintosh")
@@ -2737,9 +2740,14 @@ def web_device_report(value):
 
 def web_device_result_write(value):
     result = web_device_report(value)
+    history = web_device_reports_read()
+    # A phone can lose the response after we have already persisted its POST.
+    # Retrying an older run must not displace a newer result.
+    if result["run_id"] and any(r.get("run_id") == result["run_id"] for r in history):
+        return history[0]
     result["recorded"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     atomic_text(WEB_DEVICE_RESULT, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-    history = [result] + [item for item in web_device_reports_read()
+    history = [result] + [item for item in history
                           if item.get("recorded") != result["recorded"]]
     atomic_text(WEB_DEVICE_REPORTS,
                 json.dumps(history[:20], ensure_ascii=False, indent=2) + "\n")
@@ -3006,9 +3014,10 @@ def web_reset_test_results(s, server):
         xhttp["note"] = ""
         xhttp["traffic_baseline"] = {"up": xhttp_current[0], "down": xhttp_current[1]}
         write_xhttp_test(xhttp)
-    WEB_DEVICE_RESULT.unlink(missing_ok=True)
-    WEB_DEVICE_REPORTS.unlink(missing_ok=True)
-    server.device_result = None
+    with WEB_REPORT_LOCK:
+        WEB_DEVICE_RESULT.unlink(missing_ok=True)
+        WEB_DEVICE_REPORTS.unlink(missing_ok=True)
+        server.device_result = None
 
 
 def web_run_job(server, kind):
@@ -3107,29 +3116,55 @@ select{font:inherit;background:#10213a;color:white;padding:.6em;border:1px solid
 <script nonce="NONCE">
 const $=q=>document.querySelector(q),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),fmt=n=>new Intl.NumberFormat('fa-IR').format(Number(n||0));let state=null;
 function toast(s){const t=$('#toast');t.textContent=s;t.style.display='block';clearTimeout(t._);t._=setTimeout(()=>t.style.display='none',3500)}
-async function api(path,opt={}){opt.credentials='omit';opt.cache='no-store';opt.headers={...(opt.headers||{}),'Accept':'application/json'};const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),12000);try{const r=await fetch(path,{...opt,signal:controller.signal}),d=await r.json();if(!r.ok)throw Error(d.error||'خطای ارتباط با سرور');return d}finally{clearTimeout(timer)}}
+async function api(path,opt={}){
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),12000);
+  try{
+    const r=await fetch(path,{...opt,credentials:'omit',cache:'no-store',signal:controller.signal,
+      headers:{...opt.headers,Accept:'application/json'}});
+    const d=await r.json();
+    if(!r.ok)throw Error('server');
+    return d;
+  }catch(e){
+    throw Error(controller.signal.aborted?'پاسخ سرور در ۱۲ ثانیه نرسید.':'ارتباط با سرور برقرار نشد.');
+  }finally{clearTimeout(timer)}
+}
 async function copy(v){try{await navigator.clipboard.writeText(v);toast('در کلیپ‌بورد آیفون کپی شد.')}catch(e){toast('متن کانفیگ را لمس و Copy کن.')}}
 function buttons(kind,key,result){return `<div class="row"><button class="good" data-result="works" data-kind="${kind}" data-key="${esc(key)}">پایدار بود</button><button class="warn" data-result="unstable" data-kind="${kind}" data-key="${esc(key)}">ناپایدار بود</button><button class="bad" data-result="fails" data-kind="${kind}" data-key="${esc(key)}">کار نکرد</button></div><p class="muted">نتیجهٔ ثبت‌شده: ${esc(({works:'پایدار',unstable:'ناپایدار',fails:'ناموفق','not-tested':'هنوز ثبت نشده'})[result]||result)}</p>`}
 function card(title,uri,traffic,kind,key,result,extra=''){const id='c-'+Math.random().toString(16).slice(2),resultUi=kind==='primary'?'':buttons(kind,key,result);return `<article class="profile"><h3>${esc(title)}</h3>${extra}<p style="display:${kind==='primary'?'none':'block'}"><b class="${traffic>0?'ok':'muted'}">${fmt(traffic)} بایت ترافیک احرازشدهٔ Xray</b></p><textarea id="${id}" readonly>${esc(uri)}</textarea><div class="row"><a class="btn" href="${esc(uri)}">بازکردن در برنامه</a><button data-copy="${id}">کپی کانفیگ</button></div>${resultUi}</article>`}
 function render(d){state=d;$('#updated').textContent=d.updated||'-';let html=card(d.primary.title,d.primary.uri,0,'primary','primary','not-tested','<span class="pill">استفادهٔ روزمره</span>');if(d.ios)html+=d.ios.profiles.map(p=>card(p.title,p.uri,p.traffic.total,'ios',p.key,p.result,`<span class="pill">MTU ${esc(p.mtu)}</span> <span class="pill">Mux خاموش</span>`)).join('');if(d.xhttp)html+=card('XHTTP آیفون · H2 packet-up',d.xhttp.ios_uri,d.xhttp.traffic.total,'xhttp','ios-h2',d.xhttp.result,'<span class="pill">MTU 1280</span> <span class="pill">Mux خاموش</span>');$('#configs').innerHTML=html;if(d.last_device_test)renderResult(d.last_device_test)}
-async function load(){try{const d=await api('api/device-status');if(!testing&&!pendingReport)render(d);}catch(e){toast(e.message)}}
+async function load(){
+  if(loading||testing||sending)return;
+  loading=true;
+  try{
+    const d=await api('api/device-status');
+    if(testing||sending)return;
+    if(pendingReport&&d.last_device_test?.run_id===pendingReport.run_id)reportSaved();
+    if(!pendingReport)render(d);
+  }catch(e){
+    if(!testing)$('#updated').textContent='ارتباط موقتاً قطع شد. تلاش بعدی خودکار است.';
+  }finally{loading=false}
+}
 function renderResult(d){const h=Math.min(4,Math.floor(Number(d.bytes||0)/262144)),stable=d.ok&&d.echoes>=18&&d.close_code===1000;$('#testResult').innerHTML=`<div class="metric"><div><b>HTTPS</b><div class="ltr">${fmt(h)}/4 · ${fmt(d.bytes)} bytes · ${fmt(d.http_ms)} ms</div><div class="muted">${fmt(d.http_errors)} خطا</div></div><div><b>WebSocket</b><div class="ltr">${fmt(d.echoes)}/20 · ${fmt(d.rtt_ms)} ms</div></div><div><b>بسته‌شدن</b><div class="ltr">${esc(d.close_code||'-')} · clean=${esc(Boolean(d.clean))}</div></div></div><p class="${stable?'ok':'bad'}">${stable?'مسیر پایدار بود.':'اتصال ناقص یا ناپایدار بازتولید شد.'}</p>`}
 async function record(kind,key,result){if(kind==='primary'){toast('کانفیگ اصلی از روی ترافیک و تست‌های ایزوله بررسی می‌شود.');return}const path=kind==='ios'?'api/ios-result':'api/xhttp-result';try{await api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,result,note:'ثبت‌شده از پنل Safari آیفون'})});toast('نتیجه ثبت و به پنل مدیریتی ارسال شد.');load()}catch(e){toast(e.message)}}
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.copy)copy($('#'+b.dataset.copy).value);if(b.dataset.result)record(b.dataset.kind,b.dataset.key,b.dataset.result)});$('#refresh').onclick=load;
-let pendingReport=null,testing=false;
+let pendingReport=null,testing=false,loading=false,sending=false;
+function reportSaved(){
+  pendingReport=null;$('#retryReport').hidden=true;$('#runTest').disabled=false;
+  $('#reportState').textContent='گزارش با موفقیت ذخیره شد.';
+  $('#testLive').textContent='گزارش در پنل مدیریتی ذخیره شد.';
+}
 async function submitReport(){
-  if(!pendingReport)return;
+  if(!pendingReport||sending)return;
   const b=$('#retryReport'),live=$('#testLive');
-  b.disabled=true;
+  sending=true;b.disabled=true;
   try{
-    await api('api/device-result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(pendingReport)});
-    pendingReport=null;b.hidden=true;$('#runTest').disabled=false;
-    $('#reportState').textContent='گزارش با موفقیت ذخیره شد.';
-    live.textContent='گزارش در پنل مدیریتی ذخیره شد.';
+    const reply=await api('api/device-result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(pendingReport)});
+    if(!reply.ok)throw Error('unconfirmed');
+    reportSaved();
   }catch(e){
-    b.hidden=false;$('#reportState').textContent='ارسال گزارش ناموفق بود.';
-    live.textContent='نتیجه روی صفحه ماند. ارسال را دوباره امتحان کنید.';
-  }finally{b.disabled=false}
+    b.hidden=false;$('#reportState').textContent='در انتظار تأیید سرور';
+    live.textContent='تأیید ذخیره هنوز نرسیده است. صفحه را باز نگه دارید تا وضعیت را بررسی کنیم. می‌توانید ارسال را دوباره امتحان کنید.';
+  }finally{sending=false;b.disabled=false}
 }
 $('#retryReport').onclick=submitReport;
 async function payloadAttempt(i){
@@ -3196,12 +3231,14 @@ $('#runTest').onclick=async()=>{
   if(testing||pendingReport)return;
   const b=$('#runTest'),bar=$('#testProgress'),live=$('#testLive'),started=performance.now();
   const conn=navigator.connection||navigator.webkitConnection||{};
-  const out={schema:2,ua:navigator.userAgent,network:$('#network').value,vpn:$('#vpn').value,
+  const run_id=Array.from(crypto.getRandomValues(new Uint8Array(8)),v=>v.toString(16).padStart(2,'0')).join('');
+  const out={schema:2,run_id,ua:navigator.userAgent,network:$('#network').value,vpn:$('#vpn').value,
     bytes:0,http_ms:0,http_errors:0,http_attempts:[],echoes:0,rtt_ms:0,close_code:0,clean:false,
     duration_ms:0,ok:false,online:navigator.onLine,visibility:document.visibilityState,
     ws_opened:false,ws_sent:0,ws_errors:0,ws_end:'',
     connection:{type:conn.type||'',effectiveType:conn.effectiveType||'',downlink:conn.downlink??null,rtt:conn.rtt??null,saveData:Boolean(conn.saveData)}};
   testing=true;b.disabled=true;bar.value=0;live.textContent='در حال آزمون HTTPS…';
+  $('#reportState').textContent='آزمون در حال اجراست';
   try{
     for(let i=0;i<4;i++){
       const a=await payloadAttempt(i);
@@ -3216,7 +3253,7 @@ $('#runTest').onclick=async()=>{
     await submitReport();
   }finally{testing=false;b.disabled=Boolean(pendingReport)}
 };
-load();setInterval(()=>{if(!testing&&!pendingReport)load()},5000);
+load();setInterval(load,5000);
 
 </script></html>'''
 
@@ -3391,7 +3428,8 @@ class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
                 and len(body.get("http_attempts", [])) <= 4):
             return self.json_response(400, {"error": "نتیجه نامعتبر است."})
         try:
-            self.server.device_result = web_device_result_write(body)
+            with WEB_REPORT_LOCK:
+                self.server.device_result = web_device_result_write(body)
         except (ValueError, TypeError, OverflowError):
             return self.json_response(400, {"error": "نتیجه نامعتبر است."})
         return self.json_response(200, {"ok": True})
