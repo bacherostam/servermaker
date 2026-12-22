@@ -275,3 +275,9 @@ Offline tests cover one-time login (HTTP handler, replay, origin, expiry, cookie
 - [Cloudflare zone settings API](https://developers.cloudflare.com/api/zones/settings/methods/edit/)
 - [Docker with iptables / DOCKER-USER](https://docs.docker.com/engine/network/firewall-iptables/)
 - [Ubuntu OpenSSH Server](https://documentation.ubuntu.com/server/how-to/security/openssh-server/)
+
+### Optional IR to DE profile (3.5.0)
+
+When an administrator has separately provisioned an isolated TLS WebSocket relay, the dashboard and existing private Safari link can display its client profile. The admin dashboard also offers a local QR code. Treat both the QR and the Safari link as credentials. The normal Cloudflare profile remains available.
+
+The optional root-owned mode 0600 file `/etc/sermake/relay.json` contains an `enabled` boolean, a public IPv4 `entry` distinct from the server address, a numeric `port` above 1023, `sni` matching the managed client hostname, a separate UUIDv4 `client_id` and a dedicated `path` (slash followed by 32–80 URL-safe characters). Publish it only after verifying the entry, egress and failure behavior. Disable the relay on the server to revoke access. Removing this file only hides the profile and disables new QR generation. This optional integration never changes DNS, NPM, routes or the primary inbound.

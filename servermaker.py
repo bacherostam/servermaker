@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.4.0"
+VERSION = "3.5.0"
 WG_LINK = "sm-pair"
 WG_LINK_CONFIG = Path("/etc/wireguard") / (WG_LINK + ".conf")
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
@@ -2956,8 +2956,47 @@ def web_recommendation(device, ios, xhttp):
             "detail": "اگر پس از روشن‌کردن VPN ترافیک صفر ماند، لینک در برنامه پشتیبانی نمی‌شود یا تنظیمات import/transport اشتباه است. ابتدا XHTTP آیفون را بسازید."}
 
 
+def relay_profile(s):
+    """Expose just the separately provisioned client profile. Never infer a fallback address."""
+    try:
+        row = json.loads(read_private_text(TOKEN_DIR / "relay.json", 4096))
+        if not isinstance(row, dict) or row.get("enabled") is not True:
+            return None
+        address = row["entry"]
+        port = row["port"]
+        secret = row["client_id"]
+        path = row["path"]
+        host = row["sni"]
+        if not all(isinstance(v, str) for v in (address, secret, path, host)):
+            return None
+        entry = ipaddress.IPv4Address(address)
+        if (not entry.is_global or entry.is_multicast or not s.get("public_ip")
+                or str(entry) == s["public_ip"] or host != s["proxy"]
+                or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,251}[a-z0-9]", host)
+                or type(port) is not int or not 1024 <= port <= 65535
+                or secret == s["client_uuid"] or str(uuid.UUID(secret)) != secret
+                or uuid.UUID(secret).version != 4 or path == s["ws_path"]
+                or not re.fullmatch(r"/[A-Za-z0-9_-]{32,80}", path)):
+            return None
+        try:
+            ipaddress.ip_address(host)
+            return None
+        except ValueError:
+            pass
+        query = urllib.parse.urlencode({"encryption": "none", "security": "tls",
+                                        "sni": host, "type": "ws", "host": host,
+                                        "path": path, "alpn": "http/1.1"})
+        uri = f"vless://{secret}@{entry}:{port}?{query}#SERMAKE-IR-DE"
+        REDACTIONS.update((secret, address, path, uri))
+        return {"title": "ایران به آلمان · SERMAKE-IR-DE", "uri": uri}
+    except (OSError, Failure, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
 def web_allowed_config_uris(s):
     values = {client_uri(s)}
+    if relay := relay_profile(s):
+        values.add(relay["uri"])
     if safari_url := safari_test_url(s):
         values.add(safari_url)
     ios = read_ios_test()
@@ -2974,7 +3013,8 @@ def web_qr_png(s, value):
             "این کانفیگ متعلق به پروفایل فعال SERMAKE نیست.")
     require(shutil.which("qrencode"), "مولد QR روی سرور نصب نیست؛ از دکمهٔ کپی استفاده کنید.")
     try:
-        result = subprocess.run(["qrencode", "-t", "PNG", "-l", "M", "-m", "3", "-s", "7", "-o", "-", value],
+        result = subprocess.run(["qrencode", "-t", "PNG", "-l", "M", "-m", "4", "-s", "7", "-o", "-"],
+                                input=value.encode("utf-8"),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 timeout=15, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -3011,7 +3051,7 @@ def web_status_payload(s, token, server):
             "panel_url": f"https://{s['panel']}{s['panel_path']}",
             "safari_url": safari_test_url(s),
             "client_uri": client_uri(s), "containers": web_container_summary(),
-            "wireguard": wireguard_status(),
+            "wireguard": wireguard_status(), "relay": relay_profile(s),
             "csrf": web_csrf(s, token), "job": server.job, "xhttp": xhttp_payload,
             "ios": ios_payload, "last_device_test": device,
             "device_reports": web_device_reports_read(),
@@ -3041,6 +3081,7 @@ def web_device_status_payload(s, server):
         "version": VERSION,
         "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "primary": {"title": "کانفیگ اصلی WebSocket", "uri": client_uri(s)},
+        "relay": relay_profile(s),
         "ios": ios,
         "xhttp": xhttp_payload,
         "last_device_test": server.device_result,
@@ -3193,7 +3234,7 @@ async function api(path,opt={}){
 async function copy(v){try{await navigator.clipboard.writeText(v);toast('در کلیپ‌بورد آیفون کپی شد.')}catch(e){toast('متن کانفیگ را لمس و Copy کن.')}}
 function buttons(kind,key,result){return `<div class="row"><button class="good" data-result="works" data-kind="${kind}" data-key="${esc(key)}">پایدار بود</button><button class="warn" data-result="unstable" data-kind="${kind}" data-key="${esc(key)}">ناپایدار بود</button><button class="bad" data-result="fails" data-kind="${kind}" data-key="${esc(key)}">کار نکرد</button></div><p class="muted">نتیجهٔ ثبت‌شده: ${esc(({works:'پایدار',unstable:'ناپایدار',fails:'ناموفق','not-tested':'هنوز ثبت نشده'})[result]||result)}</p>`}
 function card(title,uri,traffic,kind,key,result,extra=''){const id='c-'+Math.random().toString(16).slice(2),resultUi=kind==='primary'?'':buttons(kind,key,result);return `<article class="profile"><h3>${esc(title)}</h3>${extra}<p style="display:${kind==='primary'?'none':'block'}"><b class="${traffic>0?'ok':'muted'}">${fmt(traffic)} بایت ترافیک احرازشدهٔ Xray</b></p><textarea id="${id}" readonly>${esc(uri)}</textarea><div class="row"><a class="btn" href="${esc(uri)}">بازکردن در برنامه</a><button data-copy="${id}">کپی کانفیگ</button></div>${resultUi}</article>`}
-function render(d){state=d;$('#updated').textContent=d.updated||'-';let html=card(d.primary.title,d.primary.uri,0,'primary','primary','not-tested','<span class="pill">استفادهٔ روزمره</span>');if(d.ios)html+=d.ios.profiles.map(p=>card(p.title,p.uri,p.traffic.total,'ios',p.key,p.result,`<span class="pill">MTU ${esc(p.mtu)}</span> <span class="pill">Mux خاموش</span>`)).join('');if(d.xhttp)html+=card('XHTTP آیفون · H2 packet-up',d.xhttp.ios_uri,d.xhttp.traffic.total,'xhttp','ios-h2',d.xhttp.result,'<span class="pill">MTU 1280</span> <span class="pill">Mux خاموش</span>');$('#configs').innerHTML=html;if(d.last_device_test)renderResult(d.last_device_test)}
+function render(d){state=d;$('#updated').textContent=d.updated||'-';let html=card(d.primary.title,d.primary.uri,0,'primary','primary','not-tested','<span class="pill">استفادهٔ روزمره</span>');if(d.relay)html+=card(d.relay.title,d.relay.uri,0,'primary','relay','not-tested','<span class="pill">ورودی مستقل ایران · Mux خاموش</span>');if(d.ios)html+=d.ios.profiles.map(p=>card(p.title,p.uri,p.traffic.total,'ios',p.key,p.result,`<span class="pill">MTU ${esc(p.mtu)}</span> <span class="pill">Mux خاموش</span>`)).join('');if(d.xhttp)html+=card('XHTTP آیفون · H2 packet-up',d.xhttp.ios_uri,d.xhttp.traffic.total,'xhttp','ios-h2',d.xhttp.result,'<span class="pill">MTU 1280</span> <span class="pill">Mux خاموش</span>');$('#configs').innerHTML=html;if(d.last_device_test)renderResult(d.last_device_test)}
 async function load(){
   if(loading||testing||sending)return;
   loading=true;
@@ -3343,6 +3384,7 @@ def web_dashboard_html():
 <section id="server" class="card"><div class="between"><div><h2>سلامت سرور و Cloudflare</h2><p class="muted">TLS، دادهٔ VLESS، کانتینرها و Origin Guard بدون تغییر تنظیمات بررسی می‌شوند.</p></div><button data-job="server">اجرای آزمایش کامل سرور</button></div><div id="services" class="metric"></div>
 <div id="wgLink" class="notice" hidden><div class="between"><b>ارتباط خصوصی دو سرور · WireGuard</b><span id="wgState"></span></div>
 <p id="wgStats" class="ltr"></p><p class="muted">شمارنده‌ها مربوط به کل تونل بین دو سرور هستند. برای بررسی رفت‌وبرگشت بسته‌ها، آزمایش کامل سرور را اجرا کنید.</p></div><div id="checks"></div></section>
+<section id="relayCard" class="card" hidden><div class="between"><div><h2>ایران به آلمان · SERMAKE-IR-DE</h2><p class="muted">ورودی مستقل ایران با TLS و WebSocket. در برنامهٔ آیفون Mux را خاموش کنید.</p></div><div class="row"><button data-copy-id="relayUri">کپی کانفیگ</button><button class="alt" data-qr-id="relayUri" data-qr-title="SERMAKE-IR-DE">نمایش QR</button></div></div><textarea class="ltr" id="relayUri" readonly rows="4"></textarea></section>
 <section id="config" class="card"><div class="between"><div><h2>پنل و کانفیگ اصلی</h2><p class="muted">برای استفادهٔ روزمره؛ پروفایل‌های بالا فقط برای جداسازی عیب هستند.</p></div><div class="row"><a id="panelLink" class="btn" target="_blank" rel="noopener">باز کردن 3x-ui</a><button id="copyClient">کپی کانفیگ</button><button id="qrClient" class="alt">نمایش QR</button></div></div><textarea id="client" readonly rows="4"></textarea></section>
 <section id="operations" class="card jobbar"><div class="between"><h3>عملیات جاری</h3><span id="jobState" class="pill">آماده</span></div><div id="jobText" class="muted">آماده</div><progress id="progress" max="100" value="0"></progress><p id="jobError" class="bad"></p></section>
 </div></section></div><div id="toast"></div><div id="qrModal" class="modal"><div class="modalbox"><div class="between"><h2 id="qrTitle">QR کانفیگ</h2><button id="closeQr" class="alt">بستن</button></div><img id="qrImage" alt="QR کانفیگ"><p class="muted">با اسکنر داخلی برنامهٔ کلاینت اسکن کنید؛ دوربین معمولی ممکن است لینک VLESS را باز نکند.</p></div></div>
@@ -3350,7 +3392,7 @@ def web_dashboard_html():
 let csrf='',state=null,poll=null,refreshTimer=null,qrUrl='';const $=q=>document.querySelector(q),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(s){const t=$('#toast');t.textContent=s;t.style.display='block';clearTimeout(t._timer);t._timer=setTimeout(()=>t.style.display='none',3500)}
 async function api(path,opt={}){opt.credentials='same-origin';opt.cache='no-store';opt.headers={...(opt.headers||{}),'Accept':'application/json'};if(opt.method&&opt.method!=='GET')opt.headers['X-CSRF-Token']=csrf;const r=await fetch(path,opt);if(r.status===401){showLogin();throw Error('ورود منقضی شده است.')}const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'خطای سرور');return d}
-function showLogin(){$('#login').style.display='block';$('#app').style.display='none';$('#logout').hidden=true}function showApp(){$('#login').style.display='none';$('#app').style.display='grid';$('#logout').hidden=false}
+function showLogin(){renderRelay(null);$('#login').style.display='block';$('#app').style.display='none';$('#logout').hidden=true}function showApp(){$('#login').style.display='none';$('#app').style.display='grid';$('#logout').hidden=false}
 async function load(){try{const d=await api('api/status');state=d;csrf=d.csrf;showApp();render(d)}catch(e){if(String(e).includes('منقضی'))showLogin()}}
 function yes(v){return `<span class="${v?'ok':'bad'}">${v?'فعال':'غیرفعال'}</span>`}function fmt(n){return new Intl.NumberFormat('fa-IR').format(Number(n||0))}function labelResult(r){return({works:'پایدار',unstable:'ناپایدار',fails:'ناموفق','not-tested':'ثبت‌نشده'})[r]||r}
 function renderSafariLink(url){
@@ -3365,7 +3407,11 @@ function renderLink(w){
   $('#wgState').textContent=({recent:'دست‌دهی اخیر',waiting:'در انتظار اولین اتصال',stale:'دست‌دهی قدیمی',unavailable:'ارتباط قابل بررسی نیست'})[w.state]||'نامشخص';
   $('#wgStats').textContent=w.rx==null?'':('RX '+fmt(w.rx)+' B  ·  TX '+fmt(w.tx)+' B'+(w.age==null?'':'  ·  '+fmt(w.age)+' s'));
 }
-function render(d){renderLink(d.wireguard);$('#phase').innerHTML=yes(d.phase==='complete');$('#host').textContent=d.hostname;$('#guard').innerHTML=yes(d.origin_guard);$('#tls').innerHTML=yes(d.backend_tls);$('#security').textContent=d.security;$('#version').textContent='SERMAKE '+d.version;$('#panelLink').href=d.panel_url;$('#client').value=d.client_uri;renderSafariLink(d.safari_url);const report=d.device_reports?.[0]||d.last_device_test;$('#deviceReport').value=report?JSON.stringify(report,null,2):'هنوز گزارشی ثبت نشده است.';$('#services').innerHTML=Object.values(d.containers).map(x=>`<div><span class="dot ${x.running?'on':''}"></span> <b>${esc(x.label)}</b><div class="muted ltr">${esc(x.state)}</div></div>`).join('');renderJob(d.job);renderIos(d.ios);renderXhttp(d.xhttp);renderRecommendation(d.recommendation);if(d.last_device_test)renderDevice(d.last_device_test);else $('#deviceResult').innerHTML='<p class="muted">هنوز آزمونی از پنل Safari آیفون دریافت نشده است.</p>'}
+function renderRelay(p){
+  $('#relayCard').hidden=!p;
+  $('#relayUri').value=p?.uri||'';
+}
+function render(d){renderLink(d.wireguard);renderRelay(d.relay);$('#phase').innerHTML=yes(d.phase==='complete');$('#host').textContent=d.hostname;$('#guard').innerHTML=yes(d.origin_guard);$('#tls').innerHTML=yes(d.backend_tls);$('#security').textContent=d.security;$('#version').textContent='SERMAKE '+d.version;$('#panelLink').href=d.panel_url;$('#client').value=d.client_uri;renderSafariLink(d.safari_url);const report=d.device_reports?.[0]||d.last_device_test;$('#deviceReport').value=report?JSON.stringify(report,null,2):'هنوز گزارشی ثبت نشده است.';$('#services').innerHTML=Object.values(d.containers).map(x=>`<div><span class="dot ${x.running?'on':''}"></span> <b>${esc(x.label)}</b><div class="muted ltr">${esc(x.state)}</div></div>`).join('');renderJob(d.job);renderIos(d.ios);renderXhttp(d.xhttp);renderRecommendation(d.recommendation);if(d.last_device_test)renderDevice(d.last_device_test);else $('#deviceResult').innerHTML='<p class="muted">هنوز آزمونی از پنل Safari آیفون دریافت نشده است.</p>'}
 function renderRecommendation(r){if(!r)return;const xhttpAction=['prefer-xhttp','edge-intermittent'].includes(r.code)?'<div class="row" style="margin-top:12px"><button data-job="xhttp">ساخت/بررسی XHTTP آیفون</button></div>':'';$('#recommendation').innerHTML=`<div class="recommend ${esc(r.tone)}"><h2>${esc(r.title)}</h2><div>${esc(r.detail)}</div>${xhttpAction}</div>`}
 function renderJob(j){if(!j)return;$('#progress').value=j.progress||0;$('#jobText').textContent=j.message||'آماده';$('#jobError').textContent=j.error||'';$('#jobState').textContent=j.state==='running'?'در حال اجرا':j.state==='error'?'خطا':'آماده';if(j.result?.checks)$('#checks').innerHTML=j.result.checks.map(x=>`<div class="line"><span class="${x.ok?'ok':'bad'}">${x.ok?'✓':'✗'}</span> ${esc(x.name)} <span class="muted ltr">${esc(x.detail||'')}</span></div>`).join('');if(j.state==='running'&&!poll)poll=setInterval(load,1500);if(j.state!=='running'&&poll){clearInterval(poll);poll=null}}
 function resultButtons(kind,key,current){return `<div class="row"><button class="good" data-record-kind="${kind}" data-record-key="${esc(key)}" data-record="works">پایدار</button><button class="warnbtn" data-record-kind="${kind}" data-record-key="${esc(key)}" data-record="unstable">ناپایدار</button><button class="red" data-record-kind="${kind}" data-record-key="${esc(key)}" data-record="fails">ناموفق</button><span class="pill">نتیجه: ${esc(labelResult(current))}</span></div>`}

@@ -20,6 +20,56 @@ def state():
     }
 
 
+class RelayProfileTests(unittest.TestCase):
+    def row(self):
+        return dict(entry="1.1.1.1", port=24443, sni="node.example.com", path="/"+"u"*36,
+                    client_id="1823dfb3-2a69-42be-8d75-9c0b316a3419", enabled=True)
+
+    def test_isolated_uri_and_qr_allowlist(self):
+        row = self.row()
+        s = state()
+        with patch.object(sm,"read_private_text",return_value=json.dumps(row)), \
+                patch.object(sm,"read_ios_test",return_value=None), patch.object(sm,"read_xhttp_test",return_value=None):
+            p = sm.relay_profile(s)
+            self.assertEqual(set(p), {"title", "uri"})
+            u = sm.urllib.parse.urlsplit(p["uri"])
+            self.assertEqual((u.username,u.hostname,u.port,u.fragment),(row["client_id"],row["entry"],24443,"SERMAKE-IR-DE"))
+            q = sm.urllib.parse.parse_qs(u.query)
+            self.assertEqual(q,dict(security=["tls"],type=["ws"],sni=[s["proxy"]],host=[s["proxy"]],
+                                     path=[row["path"]],encryption=["none"],alpn=["http/1.1"]))
+            self.assertNotIn(s["public_ip"],p["uri"])
+            self.assertIn(p["uri"],sm.web_allowed_config_uris(s))
+            self.assertIn(sm.client_uri(s),sm.web_allowed_config_uris(s))
+            for v in (row["entry"],row["client_id"],row["path"]):
+                self.assertNotIn(v,sm.redact(v))
+
+    def test_reject_origin_or_reused_identity_and_bad_input(self):
+        s=dict(state(),public_ip="8.8.8.8")
+        for changes in (dict(entry=s["public_ip"]),dict(entry="127.0.0.1"),dict(entry="10.0.0.1"),
+                        dict(entry="ff02::1"),dict(enabled=1),dict(enabled=False),dict(port=True),
+                        dict(port=443),dict(port=65536),dict(sni=s["panel"]),dict(sni="127.0.0.1"),
+                        dict(client_id=s["client_uuid"]),dict(client_id="abc"),dict(path="bad?evil"),
+                        dict(path=s["ws_path"]),dict(path=[])):
+            with self.subTest(changes=changes),patch.object(sm,"read_private_text",return_value=json.dumps(dict(self.row(),**changes))):
+                self.assertIsNone(sm.relay_profile(s))
+
+    def test_optional_private_file_and_rotation(self):
+        with patch.object(sm,"read_private_text",side_effect=[FileNotFoundError(),sm.Failure("unsafe"),"null","!", "{}"]):
+            for _ in range(5):
+                self.assertIsNone(sm.relay_profile(state()))
+        with patch.object(sm,"read_private_text",return_value=json.dumps(self.row())):
+            uri=sm.relay_profile(state())["uri"]
+        with patch.object(sm,"read_private_text",return_value=json.dumps(dict(self.row(),enabled=False))), \
+                patch.object(sm,"read_ios_test",return_value=None), patch.object(sm,"read_xhttp_test",return_value=None):
+            self.assertNotIn(uri,sm.web_allowed_config_uris(state()))
+
+    def test_dashboard_and_phone_render_optional_profile(self):
+        self.assertIn('data-qr-id="relayUri"',sm.web_dashboard_html())
+        self.assertIn("renderRelay(d.relay)",sm.web_dashboard_html())
+        self.assertIn("card(d.relay.title,d.relay.uri",sm.safari_test_html())
+        self.assertNotIn("api/qr",sm.safari_test_html())
+
+
 class WireGuardTests(unittest.TestCase):
     def observe(self, *, probe=True, address="10.1.2.3/32", dev="sm-pair", hs="990",
                 transfer="peer 20 30", ping="3 packets transmitted, 3 received, 0% packet loss"):
@@ -1914,7 +1964,7 @@ class WebDashboardTests(unittest.TestCase):
              patch.object(sm.subprocess,"run",return_value=png) as execute:
             self.assertTrue(sm.web_qr_png(s,uri).startswith(b"\x89PNG"))
         command=execute.call_args.args[0]
-        self.assertEqual(command[0],"qrencode");self.assertEqual(command[-1],uri)
+        self.assertEqual(command[0],"qrencode");self.assertNotIn(uri,command);self.assertEqual(execute.call_args.kwargs["input"],uri.encode())
         self.assertNotIn("curl",command)
 
 
