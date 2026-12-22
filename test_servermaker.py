@@ -2,6 +2,7 @@
 import json
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 import servermaker as sm
@@ -1324,6 +1325,8 @@ class QuickLoginTests(unittest.TestCase):
                 patch.object(sm,"npm_auth",return_value="fake"),patch.object(sm,"npm_call",side_effect=npm), \
                 patch.object(sm,"npm_ready",return_value={"setup":True}),patch.object(sm,"compose"), \
                 patch.object(sm,"verify_panel"),patch.object(sm,"run",side_effect=probe), \
+                patch.object(sm,"choose",return_value="1"), \
+                patch.object(sm,"live_terminal",return_value=True), \
                 patch.object(sm,"copy_public_link",side_effect=copy) as copied, \
                 patch.object(sm,"native_browser_cookie",return_value="3x-ui=example; Secure; HttpOnly"):
                 sm.quick_panel_login(s)
@@ -1334,7 +1337,7 @@ class QuickLoginTests(unittest.TestCase):
     def test_details_one_time_link_option(self):
         s=state()
         s["phase"]="complete"
-        with patch.object(sm,"choose",return_value="1"),patch.object(sm,"quick_panel_login") as login,patch.object(sm,"prompt_input"):
+        with patch.object(sm,"choose",return_value="2"),patch.object(sm,"quick_panel_login") as login,patch.object(sm,"prompt_input"):
             sm.details(s,"xui")
             login.assert_called_once_with(s)
         with patch.object(sm,"choose",return_value="0"),patch.object(sm,"quick_panel_login") as login:
@@ -1365,10 +1368,10 @@ class QuickLoginTests(unittest.TestCase):
 
     def test_ios_resume_completes_existing_or_partial_transaction(self):
         s=state();session={"phase":"preparing","profiles":[{"id":"a"},{"id":"b"}]}
-        with patch.object(sm,"ios_test_presence",return_value=2),patch.object(sm,"verify_origin"),patch.object(sm,"write_ios_test") as save,patch.object(sm,"ios_xui_update") as update:
+        with patch.object(sm,"ios_test_presence",return_value=2),patch.object(sm,"verify_origin"),patch.object(sm,"verify_ios_profiles"),patch.object(sm,"write_ios_test") as save,patch.object(sm,"ios_xui_update") as update:
             self.assertEqual(sm.resume_ios_test(s,session)["phase"],"active");update.assert_not_called();save.assert_called_once()
         session["phase"]="preparing"
-        with patch.object(sm,"ios_test_presence",return_value=1),patch.object(sm,"verify_origin"),patch.object(sm,"write_ios_test"),patch.object(sm,"ios_xui_update") as update:
+        with patch.object(sm,"ios_test_presence",return_value=1),patch.object(sm,"verify_origin"),patch.object(sm,"verify_ios_profiles"),patch.object(sm,"write_ios_test"),patch.object(sm,"ios_xui_update") as update:
             sm.resume_ios_test(s,session);self.assertEqual([x.args[2] if len(x.args)>2 else False for x in update.call_args_list],[True,False])
 
 
@@ -1395,7 +1398,7 @@ class QuickLoginTests(unittest.TestCase):
         def call(path,method="GET",data=None,csrf=None):
             calls.append((path,method,data))
             if path.endswith("/inbounds/list"): return [row]
-        with patch.object(sm,"xui_session",return_value=(call,"csrf")),patch.object(sm,"verify_origin"):
+        with patch.object(sm,"xui_session",return_value=(call,"csrf")),patch.object(sm,"verify_origin"),patch.object(sm,"compose"):
             sm.ios_xui_update(s,session)
         add=next(x for x in calls if x[0].endswith("/clients/add"))
         self.assertEqual(add[2]["inboundIds"],[9])
@@ -1403,7 +1406,7 @@ class QuickLoginTests(unittest.TestCase):
         calls.clear()
         row["settings"]=json.dumps({"clients":[{"id":s["client_uuid"],"enable":True},
                                                 {"id":client_id,"email":session["profiles"][0]["email"],"enable":True}]})
-        with patch.object(sm,"xui_session",return_value=(call,"csrf")),patch.object(sm,"verify_origin"):
+        with patch.object(sm,"xui_session",return_value=(call,"csrf")),patch.object(sm,"verify_origin"),patch.object(sm,"compose"):
             sm.ios_xui_update(s,session,True)
         self.assertTrue(any(x[0].endswith("/clients/del/sermake-ios-safe-1280-abc123") for x in calls))
 
@@ -1601,16 +1604,18 @@ class OriginMobileTests(unittest.TestCase):
         s=state();session={"path":"/sermake-xhttp-"+"a"*12+"/","port":10001,
                            "client_id":"11111111-1111-1111-1111-111111111111"}
         config=sm.xhttp_proxy_config(s,session)
-        self.assertIn("proxy_pass https://xui:10001;",config)
+        self.assertIn("grpc_pass grpcs://xui:10001;",config)
+        self.assertNotIn("proxy_http_version 1.1",config)
         self.assertNotIn(s["public_ip"],config)
-        auto_uri=sm.xhttp_test_uri(s,session,"auto")
-        packet_uri=sm.xhttp_test_uri(s,session,"packet-up")
-        stream_uri=sm.xhttp_test_uri(s,session,"stream-up")
-        self.assertIn("type=xhttp",auto_uri)
-        self.assertNotIn("mode=",auto_uri)
-        self.assertIn("mode=packet-up",packet_uri)
+        ios_uri=sm.xhttp_test_uri(s,session,"ios-h2")
+        android_uri=sm.xhttp_test_uri(s,session,"android-h3")
+        stream_uri=sm.xhttp_test_uri(s,session,"stream-h2")
+        self.assertIn("type=xhttp",ios_uri)
+        self.assertIn("mode=packet-up",ios_uri)
+        self.assertIn("alpn=h2",ios_uri)
+        self.assertIn("alpn=h3",android_uri)
         self.assertIn("mode=stream-up",stream_uri)
-        self.assertNotIn(s["public_ip"],auto_uri+packet_uri+stream_uri)
+        self.assertNotIn(s["public_ip"],ios_uri+android_uri+stream_uri)
 
     def test_xhttp_persisted_uuid_and_transport_are_verified(self):
         s=state();session={"path":"/sermake-xhttp-"+"a"*12+"/","port":10001,
@@ -1621,7 +1626,8 @@ class OriginMobileTests(unittest.TestCase):
                                                 "email":session["email"],
                                                 "enable":True,"expiryTime":0}]}),
              "streamSettings":json.dumps({"network":"xhttp","security":"tls",
-                 "xhttpSettings":{"host":s["proxy"],"path":session["path"]}})}
+                 "tlsSettings":{"alpn":["h2"]},
+                 "xhttpSettings":{"path":session["path"]}})}
         sm.validate_xhttp_inbound(s,session,row)
         self.assertTrue(session["client_verified"])
         bad=dict(row);bad["settings"]=json.dumps({"clients":[]})
@@ -1630,9 +1636,28 @@ class OriginMobileTests(unittest.TestCase):
 
     def test_xhttp_edge_status_explains_protocol_http_400(self):
         label=sm.xhttp_edge_status({"edge_status":"400","edge_reachable":True})
-        self.assertIn("Reached",label)
-        self.assertIn("expected HTTP 400",label)
+        self.assertIn("reached",label)
+        self.assertIn("HTTP 400",label)
         self.assertNotIn("Not verified",label)
+
+    def test_xhttp_authenticated_probe_requires_uuid_traffic(self):
+        s=state();session={"path":"/sermake-xhttp-"+"a"*12+"/","port":10001,
+                           "client_id":"11111111-1111-4111-8111-111111111111",
+                           "email":"sermake-xhttp-aaaaaaaaaaaa"}
+        def compose(*args,**kwargs):
+            if args[:3]==("ps","-q","xui"): return "a"*64
+            if args[:3]==("exec","-T","xui"): return "/app/bin/xray-linux-amd64"
+            raise AssertionError(args)
+        def run(*args,**kwargs):
+            if args[:3]==("docker","inspect","-f"): return "172.18.0.2"
+            if args and args[0]=="curl": return "204"
+            raise AssertionError(args)
+        with patch.object(sm,"compose",side_effect=compose),patch.object(sm,"run",side_effect=run), \
+             patch.object(sm,"xhttp_stats",side_effect=[(0,0),(1,1)]), \
+             patch.object(sm.subprocess,"run",return_value=SimpleNamespace(returncode=0,stdout=b"",stderr=b"")), \
+             patch.object(sm.time,"sleep"):
+            sm.verify_xhttp_authenticated(s,session)
+        self.assertTrue(session["synthetic_verified"])
 
     def test_dns_audit_proxies_only_stale_sermake_hostname(self):
         s=state();domain={"zone":"example.com"}
@@ -1723,7 +1748,7 @@ class OriginMobileTests(unittest.TestCase):
         def call(path,method="GET",data=None,csrf=None):
             if path.endswith("/inbounds/list"): return [row]
             if "/inbounds/update/" in path: writes.append(data);row.update(data)
-        with patch.object(sm,"xui_session",return_value=(call,"fake")),patch.object(sm,"verify_origin"):
+        with patch.object(sm,"xui_session",return_value=(call,"fake")),patch.object(sm,"verify_origin"),patch.object(sm,"compose"):
             sm.mobile_xray_upgrade(s);sm.mobile_xray_upgrade(s)
         self.assertEqual(len(writes),1)
         self.assertEqual(row["settings"],original)
@@ -1741,6 +1766,19 @@ class OriginMobileTests(unittest.TestCase):
         with patch.object(sm,"cf",side_effect=cf):
             sm.ensure_cloudflare_websockets("fake","zone");sm.ensure_cloudflare_websockets("fake","zone")
         self.assertEqual(writes,[{"value":"on"}])
+
+    def test_cloudflare_xhttp_enables_h2_h3_grpc_and_origin_h2(self):
+        values={"http2":"off","http3":"off","grpc":"off","origin_max_http_version":"1"}
+        writes=[]
+        def cf(token,path,method="GET",body=None):
+            name=path.rsplit("/",1)[-1]
+            if method=="PATCH":
+                writes.append((name,body["value"]));values[name]=body["value"]
+            return {"value":values[name],"editable":True}
+        with patch.object(sm,"cf",side_effect=cf):
+            sm.ensure_cloudflare_xhttp("fake","zone")
+        self.assertEqual(writes,[("http2","on"),("http3","on"),("grpc","on"),
+                                 ("origin_max_http_version",2)])
 
 
 if __name__ == "__main__":

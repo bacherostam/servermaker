@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.6.0"
+VERSION = "2.7.0"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -924,10 +924,9 @@ def oauth_access_token(state, poll_secret, verifier):
     print("  On the Cloudflare consent screen, enable Account API Tokens Write.")
     print("  Keep User Details Read enabled to detect your administrator email.")
     print("  SERMAKE creates a persistent token restricted to your selected zone.")
-    if copy_public_link(url):
-        print("  Clipboard copy requested (requires terminal OSC 52 support).")
     print("  " + url)
     print_qr(url)
+    copy_items_menu([("Cloudflare authorization link", url)], back_label="Start waiting")
     print("  Waiting for authorization (10 minutes). Type m + Enter for manual token.")
     deadline = time.monotonic() + 600
     # Mark polling as an interruptible interactive boundary, not a package operation.
@@ -1073,6 +1072,27 @@ def copy_public_link(url):
         return True
     return False
 
+
+def copy_items_menu(items, *, back_label="Continue"):
+    """Offer explicit numbered clipboard actions without logging payloads."""
+    if not live_terminal():
+        return
+    clean = [(str(label), str(value)) for label, value in items if value not in (None, "")]
+    if not clean:
+        return
+    options = [(str(index), f"Copy {label} to clipboard")
+               for index, (label, _value) in enumerate(clean, 1)]
+    options.append(("0", back_label))
+    choice = choose(options, "Clipboard", default="0")
+    if choice == "0":
+        return
+    label, value = clean[int(choice) - 1]
+    if copy_public_link(value):
+        note(f"{label} copied to the terminal clipboard.")
+    else:
+        note("This terminal does not support OSC 52 clipboard copy; copy the displayed value manually.",
+             important=True)
+
 def prepare_qr():
     if not shutil.which("qrencode") and live_terminal():
         try:
@@ -1098,10 +1118,9 @@ def display_cf_token_link(zone, *, settings_only=False):
     print(f"  IMPORTANT: select ONLY the zone {zone} before creating the token.")
     if not settings_only:
         print("  Optional: add User > User Details > Read to detect your email.")
-    if copy_public_link(url):
-        print("  Clipboard copy requested (requires terminal OSC 52 support).")
     print("  " + url)
     print_qr(url)
+    copy_items_menu([("Cloudflare token setup link", url)], back_label="Continue")
     print("  Create the scoped token in Cloudflare, then paste it here.")
     print("  " + style("╰───────────────────────────────────────╯", "blue"))
 
@@ -1938,17 +1957,17 @@ def mobile_xray_upgrade(s):
         update = dict(old, streamSettings=json.dumps(transport))
         changed = True
         call(prefix + f"/inbounds/update/{inbound['id']}", "POST", update, csrf)
-        call(prefix + "/server/restartXrayService", "POST", {}, csrf)
-        wait_for("WebSocket after Xray update", lambda: verify_origin(s), seconds=60)
         current = next(r for r in call(prefix + "/inbounds/list") if r.get("id") == inbound["id"])
         require(xui_json_object(current["streamSettings"], "streamSettings")["wsSettings"].get("heartbeatPeriod") == 30,
                 "3x-ui did not persist the WebSocket heartbeat.")
+        compose("restart", "xui", quiet=True)
+        wait_for("WebSocket after Xray update", lambda: verify_origin(s), seconds=90)
     except (Failure, OSError, ValueError, StopIteration, KeyboardInterrupt):
         if changed and old:
             try:
                 call(prefix + f"/inbounds/update/{old['id']}", "POST", old, csrf)
-                call(prefix + "/server/restartXrayService", "POST", {}, csrf)
-                wait_for("restored WebSocket", lambda: verify_origin(s), seconds=60)
+                compose("restart", "xui", quiet=True)
+                wait_for("restored WebSocket", lambda: verify_origin(s), seconds=90)
             except (Failure, OSError):
                 note("Xray rollback could not be verified; inspect the managed inbound.", important=True)
         raise
@@ -2250,9 +2269,8 @@ def quick_panel_login(s):
         server.deadline = time.monotonic() + QUICK_LOGIN_TTL
         link = f"https://{host}{path}#{key}"
         print("\n  " + style("One-time panel login", "green"))
-        if copy_public_link(link):
-            print("  Clipboard copy requested (OSC 52).")
         print("  " + link)
+        copy_items_menu([("one-time panel login link", link)], back_label="Start waiting")
         print(f"  Open within {QUICK_LOGIN_TTL} seconds. This link is private; Ctrl+C cancels.")
         with interactive_prompt():
             while not server.finished.wait(0.25):
@@ -2921,6 +2939,8 @@ def physical_iphone_probe(s):
         print("  " + link)
         prepare_qr()
         print_qr(link)
+        copy_items_menu([("physical iPhone test link", link)], back_label="Start test")
+        server.deadline = time.monotonic() + IPHONE_PROBE_TTL
         announced = False
         with interactive_prompt():
             while not server.finished.wait(0.25):
@@ -3019,12 +3039,20 @@ def read_xhttp_test():
     if not path.exists():
         return None
     data = json.loads(read_private_text(path, 65536))
-    require(isinstance(data, dict) and data.get("schema") == 1
+    require(isinstance(data, dict) and data.get("schema") in (1, 2)
             and data.get("phase") in ("preparing", "active")
             and type(data.get("port")) is int
             and re.fullmatch(r"/sermake-xhttp-[a-f0-9]{12}/", str(data.get("path", "")))
             and re.fullmatch(r"[0-9a-f-]{36}", str(data.get("client_id", ""))),
             "XHTTP test state is invalid.")
+    if data.get("schema") == 1:
+        legacy = data.get("selected_mode")
+        data["schema"] = 2
+        data["selected_mode"] = {
+            "auto": "ios-h2", "packet-up": "ios-h2", "stream-up": "stream-h2",
+        }.get(legacy, "ios-h2")
+        data.pop("synthetic_verified", None)
+        write_xhttp_test(data)
     return data
 
 
@@ -3032,7 +3060,7 @@ def write_xhttp_test(data):
     atomic_text(xhttp_test_file(), json.dumps(data, indent=2) + "\n")
 
 
-def xhttp_proxy_config(s, session):
+def legacy_xhttp_proxy_config(s, session):
     path = session["path"]
     port = session["port"]
     require(re.fullmatch(r"/sermake-xhttp-[a-f0-9]{12}/", path)
@@ -3060,6 +3088,30 @@ location ^~ {path} {{
 }}"""
 
 
+def xhttp_proxy_config(s, session):
+    path = session["path"]
+    port = session["port"]
+    require(re.fullmatch(r"/sermake-xhttp-[a-f0-9]{12}/", path)
+            and 10001 <= port <= 65535, "Invalid managed XHTTP route.")
+    return upstream_tls_config(s, INBOUND_PORT) + f"""
+
+# Temporary SERMAKE XHTTP compatibility route (HTTP/2 end-to-end)
+location ^~ {path} {{
+    client_max_body_size 0;
+    grpc_pass grpcs://xui:{port};
+    grpc_set_header Host $host;
+    grpc_set_header X-Forwarded-Proto https;
+    grpc_read_timeout 3600s;
+    grpc_send_timeout 3600s;
+    grpc_socket_keepalive on;
+    grpc_ssl_server_name on;
+    grpc_ssl_name {fqdn(s["proxy"])};
+    grpc_ssl_verify on;
+    grpc_ssl_verify_depth 3;
+    grpc_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+}}"""
+
+
 def xhttp_npm_route(s, token, session, *, install):
     host = fqdn(s["proxy"])
     rows = [r for r in npm_call("/nginx/proxy-hosts", token)
@@ -3069,16 +3121,18 @@ def xhttp_npm_route(s, token, session, *, install):
     endpoint = f"/nginx/proxy-hosts/{row['id']}"
     base = upstream_tls_config(s, INBOUND_PORT)
     temporary = xhttp_proxy_config(s, session)
+    legacy = legacy_xhttp_proxy_config(s, session)
     current = row.get("advanced_config")
     require(row.get("domain_names") == [host] and row.get("forward_host") == "xui"
             and row.get("forward_port") == INBOUND_PORT and row.get("forward_scheme") == "https"
             and row.get("allow_websocket_upgrade") and row.get("enabled"),
             "Managed client proxy differs from the expected route.")
-    source, target = (base, temporary) if install else (temporary, base)
+    target = temporary if install else base
     if current == target:
         return
-    require(current == source, "Client proxy has unrelated custom settings; refusing XHTTP route change.")
-    change_quick_login_proxy(endpoint, token, source, target)
+    allowed = (base, legacy) if install else (temporary, legacy)
+    require(current in allowed, "Client proxy has unrelated custom settings; refusing XHTTP route change.")
+    change_quick_login_proxy(endpoint, token, current, target)
     compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
 
 
@@ -3102,11 +3156,13 @@ def validate_xhttp_inbound(s, session, row):
     require(len(matches) == 1 and matches[0].get("enable") is True
             and int(matches[0].get("expiryTime") or 0) == 0,
             "3x-ui did not persist the active XHTTP test UUID.")
+    tls = stream.get("tlsSettings") or {}
     require(stream.get("network") == "xhttp" and stream.get("security") == "tls"
             and xhttp.get("path") == session["path"]
-            and xhttp.get("host") == s["proxy"]
-            and xhttp.get("mode") in (None, "", "auto"),
-            "3x-ui did not persist the managed XHTTP automatic server transport.")
+            and xhttp.get("host") in (None, "")
+            and xhttp.get("mode") in (None, "", "auto")
+            and tls.get("alpn") == ["h2"],
+            "3x-ui did not persist the managed HTTP/2 XHTTP server transport.")
     session["client_verified"] = True
     return row
 
@@ -3121,34 +3177,40 @@ def xhttp_inbound(s, session, *, remove=False):
             for row in matches:
                 require(row.get("port") == session["port"], "XHTTP test remark collision.")
                 call(prefix + f"/inbounds/del/{row['id']}", "POST", {}, csrf)
-            call(prefix + "/server/restartXrayService", "POST", {}, csrf)
+            compose("restart", "xui", quiet=True)
+            wait_for("primary WebSocket after XHTTP removal", lambda: verify_origin(s), seconds=90)
             return
         if matches:
             require(len(matches) == 1, "XHTTP test inbound collision.")
             current = matches[0]
             current_stream = xui_json_object(current.get("streamSettings"), "XHTTP inbound streamSettings")
             current_xhttp = dict(current_stream.get("xhttpSettings") or {})
-            if current_xhttp.get("mode") not in (None, "", "auto"):
-                current_xhttp.pop("mode", None)
-                current_stream["xhttpSettings"] = current_xhttp
+            current_tls = dict(current_stream.get("tlsSettings") or {})
+            desired_xhttp = {"path": session["path"]}
+            current_tls["alpn"] = ["h2"]
+            if current_xhttp != desired_xhttp or current_stream.get("tlsSettings", {}).get("alpn") != ["h2"]:
+                current_stream["xhttpSettings"] = desired_xhttp
+                current_stream["tlsSettings"] = current_tls
                 update = dict(current, streamSettings=json.dumps(current_stream))
                 for key in ("settings", "sniffing"):
                     if not isinstance(update.get(key), str):
                         update[key] = json.dumps(update.get(key) or {})
                 call(prefix + f"/inbounds/update/{current['id']}", "POST", update, csrf)
-                call(prefix + "/server/restartXrayService", "POST", {}, csrf)
                 rows = call(prefix + "/inbounds/list") or []
                 current = next((r for r in rows if r.get("id") == current["id"]), None)
                 require(current is not None, "XHTTP inbound disappeared during automatic-mode migration.")
-                note("Migrated the XHTTP server transport to automatic mode; client UUID retained.")
+                note("Migrated the XHTTP origin transport to HTTP/2; client UUID retained.")
+                compose("restart", "xui", quiet=True)
+                wait_for("primary WebSocket after XHTTP migration", lambda: verify_origin(s), seconds=90)
             validate_xhttp_inbound(s, session, current)
             session["inbound_id"] = current["id"]
             write_xhttp_test(session)
             return
         source = ios_managed_inbound(s, rows)
         stream = xui_json_object(source.get("streamSettings"), "managed streamSettings")
-        tls = stream.get("tlsSettings")
+        tls = dict(stream.get("tlsSettings") or {})
         require(isinstance(tls, dict), "Managed backend TLS settings are unavailable.")
+        tls["alpn"] = ["h2"]
         client = {"id": session["client_id"], "email": session["email"], "enable": True,
                   "flow": "", "limitIp": 0, "totalGB": 0, "expiryTime": 0,
                   "subId": secrets.token_hex(8), "reset": 0}
@@ -3159,7 +3221,7 @@ def xhttp_inbound(s, session, *, remove=False):
             "settings": json.dumps({"clients": [client], "decryption": "none", "fallbacks": []}),
             "streamSettings": json.dumps({
                 "network": "xhttp", "security": "tls", "tlsSettings": tls,
-                "xhttpSettings": {"host": s["proxy"], "path": session["path"]},
+                "xhttpSettings": {"path": session["path"]},
             }),
             "sniffing": json.dumps({"enabled": False, "destOverride": []}),
             "shareAddrStrategy": "custom", "shareAddr": s["proxy"],
@@ -3171,7 +3233,8 @@ def xhttp_inbound(s, session, *, remove=False):
         validate_xhttp_inbound(s, session, matches[0])
         session["inbound_id"] = matches[0]["id"]
         write_xhttp_test(session)
-        call(prefix + "/server/restartXrayService", "POST", {}, csrf)
+        compose("restart", "xui", quiet=True)
+        wait_for("primary WebSocket after XHTTP creation", lambda: verify_origin(s), seconds=90)
     finally:
         try:
             call("/logout", "POST", {}, csrf)
@@ -3180,18 +3243,19 @@ def xhttp_inbound(s, session, *, remove=False):
 
 
 XHTTP_CLIENT_MODES = {
-    "auto": ("Auto", None),
-    "packet-up": ("Packet-up", "packet-up"),
-    "stream-up": ("Stream-up", "stream-up"),
+    "ios-h2": ("iPhone H2 packet-up", "packet-up", "h2", "safari"),
+    "android-h3": ("Android H3 packet-up", "packet-up", "h3", "chrome"),
+    "stream-h2": ("H2 stream-up", "stream-up", "h2", "chrome"),
 }
 
 
-def xhttp_test_uri(s, session, mode="auto"):
+def xhttp_test_uri(s, session, mode="ios-h2"):
     require(mode in XHTTP_CLIENT_MODES, "Unknown XHTTP client test mode.")
     query_data = {
         "encryption": "none", "security": "tls", "sni": s["proxy"],
         "type": "xhttp", "host": s["proxy"], "path": session["path"],
-        "alpn": "http/1.1",
+        "alpn": XHTTP_CLIENT_MODES[mode][2],
+        "fp": XHTTP_CLIENT_MODES[mode][3],
     }
     wire_mode = XHTTP_CLIENT_MODES[mode][1]
     if wire_mode:
@@ -3209,8 +3273,8 @@ def verify_xhttp_public(s, session):
     status = run("curl", "--silent", "--show-error", "--max-time", "20", "--noproxy", "*",
                  "--resolve", f"{s['proxy']}:443:{ip}", "-o", "/dev/null", "-w", "%{http_code}",
                  f"https://{s['proxy']}{session['path']}", capture=True, quiet=True).strip()
-    require(re.fullmatch(r"\d{3}", status) and status not in ("000", "502", "503", "504", "525", "526"),
-            f"Cloudflare could not reach the XHTTP origin route (HTTP {status}).")
+    require(status == "400",
+            f"Cloudflare/XHTTP route preflight returned unexpected HTTP {status}; expected 400 before authentication.")
     session["edge_status"] = status
     session["edge_reachable"] = True
 
@@ -3220,8 +3284,94 @@ def xhttp_edge_status(session):
     if not session.get("edge_reachable"):
         return f"Not verified (HTTP {status})"
     if status == "400":
-        return "Reached; XHTTP rejected the unauthenticated HTTP probe (expected HTTP 400)"
+        return "Route preflight reached Xray (expected unauthenticated HTTP 400)"
     return f"Reached through Cloudflare (HTTP {status})"
+
+
+def verify_xhttp_authenticated(s, session):
+    """Run a real VLESS/XHTTP client through Cloudflare before showing any QR."""
+    baseline = sum(xhttp_stats(s, session))
+    container = compose("ps", "-q", "xui", capture=True, quiet=True).strip()
+    require(re.fullmatch(r"[a-f0-9]{12,64}", container or ""),
+            "Could not identify the managed 3x-ui container.")
+    xray = compose("exec", "-T", "xui", "sh", "-c",
+                   'for p in /app/bin/xray-linux-amd64 /app/bin/xray /usr/local/bin/xray; do '
+                   '[ -x "$p" ] && { printf "%s" "$p"; exit 0; }; done; exit 1',
+                   capture=True, quiet=True).strip()
+    require(xray.startswith("/") and re.fullmatch(r"[A-Za-z0-9_./-]+", xray),
+            "Xray client binary was not found inside the managed container.")
+    container_ip = run("docker", "inspect", "-f",
+                       "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+                       container, capture=True, quiet=True).strip()
+    require(ipaddress.ip_address(container_ip).version == 4,
+            "Managed Xray container has no reachable private IPv4 address.")
+    nonce = secrets.token_hex(6)
+    config_path = f"/tmp/sermake-xhttp-e2e-{nonce}.json"
+    log_path = f"/tmp/sermake-xhttp-e2e-{nonce}.log"
+    pid_path = f"/tmp/sermake-xhttp-e2e-{nonce}.pid"
+    local_port = 20000 + secrets.randbelow(30000)
+    config = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"listen": "0.0.0.0", "port": local_port,
+                      "protocol": "http", "settings": {}}],
+        "outbounds": [{
+            "tag": "proxy", "protocol": "vless",
+            "settings": {"vnext": [{"address": s["proxy"], "port": 443,
+                                      "users": [{"id": session["client_id"],
+                                                 "encryption": "none"}]}]},
+            "streamSettings": {
+                "network": "xhttp", "security": "tls",
+                "tlsSettings": {"serverName": s["proxy"], "alpn": ["h2"],
+                                "fingerprint": "chrome"},
+                "xhttpSettings": {"host": s["proxy"], "path": session["path"],
+                                  "mode": "packet-up"},
+            },
+        }],
+    }
+    base = ["docker", "exec", "-i", container]
+    try:
+        written = subprocess.run(
+            base + ["sh", "-c", 'umask 077; cat > "$1"', "sh", config_path],
+            input=json.dumps(config).encode(), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=15)
+        require(written.returncode == 0, "Could not stage the temporary XHTTP client config.")
+        started = subprocess.run(
+            ["docker", "exec", "-d", container, "sh", "-c",
+             '"$1" run -c "$2" >"$3" 2>&1 & echo $! >"$4"; wait',
+             "sh", xray, config_path, log_path, pid_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        require(started.returncode == 0, "Could not start the temporary XHTTP client.")
+        deadline = time.monotonic() + 30
+        last_error = None
+        while time.monotonic() < deadline:
+            try:
+                status = run("curl", "--silent", "--show-error", "--max-time", "10",
+                             "--proxy", f"http://{container_ip}:{local_port}",
+                             "--output", "/dev/null", "--write-out", "%{http_code}",
+                             "https://cp.cloudflare.com/generate_204",
+                             capture=True, quiet=True).strip()
+                if status == "204":
+                    break
+                last_error = f"HTTP {status}"
+            except Failure as exc:
+                last_error = str(exc)
+            time.sleep(1)
+        else:
+            raise Failure("Authenticated XHTTP end-to-end test failed through Cloudflare.",
+                          detail=redact(last_error or "No response"))
+        for _attempt in range(10):
+            if sum(xhttp_stats(s, session)) > baseline:
+                session["synthetic_verified"] = True
+                session["synthetic_verified_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                return
+            time.sleep(1)
+        raise Failure("XHTTP carried the synthetic request, but 3x-ui did not record its UUID traffic.")
+    finally:
+        subprocess.run(
+            ["docker", "exec", container, "sh", "-c",
+             'if [ -f "$1" ]; then kill "$(cat "$1")" 2>/dev/null || true; fi; '
+             'rm -f "$1" "$2" "$3"', "sh", pid_path, config_path, log_path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
 
 
 def start_xhttp_test(s):
@@ -3239,17 +3389,21 @@ def start_xhttp_test(s):
             port += 1
         nonce = secrets.token_hex(6)
         session = {
-            "schema": 1, "phase": "preparing", "created": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "schema": 2, "phase": "preparing", "created": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "port": port, "path": f"/sermake-xhttp-{nonce}/",
             "remark": f"sermake-xhttp-{nonce}", "client_id": str(uuid.uuid4()),
             "email": f"sermake-xhttp-{nonce}", "result": "not-tested", "note": "",
+            "selected_mode": "ios-h2",
         }
         write_xhttp_test(session)
     token = npm_auth(s)
+    cloudflare_token, zone_id = dns_token_for(s["zone"])
     try:
+        ensure_cloudflare_xhttp(cloudflare_token, zone_id)
         xhttp_inbound(s, session)
         xhttp_npm_route(s, token, session, install=True)
         verify_xhttp_public(s, session)
+        verify_xhttp_authenticated(s, session)
         session["phase"] = "active"
         write_xhttp_test(session)
     except BaseException:
@@ -3259,7 +3413,7 @@ def start_xhttp_test(s):
             xhttp_inbound(s, session, remove=True)
         xhttp_test_file().unlink(missing_ok=True)
         raise
-    note("Isolated automatic-mode XHTTP inbound and Cloudflare route created; no public origin port was opened.")
+    note("Authenticated XHTTP passed through Cloudflare and the isolated UUID recorded traffic; no public origin port was opened.")
     return session
 
 
@@ -3276,7 +3430,7 @@ def cleanup_xhttp_test(s):
     note("Temporary XHTTP inbound, client and NPM route removed.")
 
 
-def show_xhttp_test(s, session, mode="auto"):
+def show_xhttp_test(s, session, mode="ios-h2"):
     uri = xhttp_test_uri(s, session, mode)
     prepare_qr()
     banner("XHTTP physical-device test")
@@ -3284,10 +3438,12 @@ def show_xhttp_test(s, session, mode="auto"):
     field("Public endpoint", f"{s['proxy']}:443 via Cloudflare")
     field("Origin exposure", "Blocked; Docker-internal port only")
     field("Client UUID", "Verified in 3x-ui" if session.get("client_verified") else "Pending verification")
+    field("End-to-end test", "Passed with this UUID" if session.get("synthetic_verified") else "Not verified")
     field("MTU", "1280")
     field("Mux", "Off")
     print("\n  Import link:\n  " + uri)
     print_qr(uri)
+    copy_items_menu([("XHTTP import link", uri)], back_label="Continue")
     print("  Import this one profile, set MTU 1280 and Mux off, then browse for at least one minute.")
 
 
@@ -3310,7 +3466,7 @@ def xhttp_compatibility_menu(s):
     require(s["phase"] == "complete", "Complete installation first.")
     existing = read_xhttp_test()
     if existing:
-        xhttp_inbound(s, existing)
+        start_xhttp_test(s)
     while True:
         session = read_xhttp_test()
         banner("XHTTP compatibility test")
@@ -3318,17 +3474,17 @@ def xhttp_compatibility_menu(s):
             choice = choose([("1", "Create isolated XHTTP inbound and client"), ("0", "Back")])
             if choice == "0": return
             session = start_xhttp_test(s)
-            show_xhttp_test(s, session, "auto")
+            show_xhttp_test(s, session, "ios-h2")
         else:
             choice = choose([("1", "Show import link / QR"), ("2", "Record device result"),
                              ("3", "View traffic"), ("4", "Remove temporary XHTTP test"),
                              ("0", "Back")])
             if choice == "0": return
             if choice == "1":
-                mode_choice = choose([("1", "Auto mode (test first)"),
-                                      ("2", "Packet-up mode"),
-                                      ("3", "Stream-up mode"), ("0", "Back")])
-                selected = {"1":"auto", "2":"packet-up", "3":"stream-up"}.get(mode_choice)
+                mode_choice = choose([("1", "iPhone · HTTP/2 · packet-up"),
+                                      ("2", "Android · HTTP/3 · packet-up"),
+                                      ("3", "HTTP/2 · stream-up"), ("0", "Back")])
+                selected = {"1":"ios-h2", "2":"android-h3", "3":"stream-h2"}.get(mode_choice)
                 if selected:
                     session["selected_mode"] = selected
                     write_xhttp_test(session)
@@ -3345,6 +3501,7 @@ def xhttp_compatibility_menu(s):
                 field("Result", session.get("result", "not-tested"))
                 field("Traffic", f"up {up} · down {down} · total {up+down} bytes")
                 field("Cloudflare route", xhttp_edge_status(session))
+                field("Synthetic E2E", "Passed" if session.get("synthetic_verified") else "Not verified")
                 if up + down == 0:
                     note("No authenticated XHTTP connection has reached Xray yet. Choose 1, import the test link, connect it, and browse for at least one minute.")
                 else:
@@ -3422,8 +3579,8 @@ def ios_xui_update(s,session,remove=False):
                 call(prefix+"/clients/add","POST",
                      {"client":client,"inboundIds":[inbound["id"]]},csrf)
                 added.append(profile["email"])
-        call(prefix+"/server/restartXrayService","POST",{},csrf)
-        wait_for("existing WebSocket after iOS update",lambda:verify_origin(s),seconds=60)
+        compose("restart", "xui", quiet=True)
+        wait_for("existing WebSocket after iOS update",lambda:verify_origin(s),seconds=90)
     except(Failure,OSError,ValueError,KeyboardInterrupt):
         if added:
             for email in reversed(added):
@@ -3432,8 +3589,8 @@ def ios_xui_update(s,session,remove=False):
                     call(prefix+f"/clients/del/{encoded}","POST",{},csrf)
                 except Failure:pass
             try:
-                call(prefix+"/server/restartXrayService","POST",{},csrf)
-                wait_for("restored primary WebSocket",lambda:verify_origin(s),seconds=60)
+                compose("restart", "xui", quiet=True)
+                wait_for("restored primary WebSocket",lambda:verify_origin(s),seconds=90)
             except(Failure,OSError):note("iOS client rollback could not be verified.",important=True)
         raise
     finally:
@@ -3514,7 +3671,9 @@ def show_ios_profile(s,session):
     if choice=="0":return
     p=session["profiles"][int(choice)-1];uri=ios_profile_uri(s,p,p["id"]);prepare_qr();banner(p["title"])
     field("MTU",p["mtu"]);field("Mux","Off");field("Early data","Off");field("TLS fingerprint",p.get("fingerprint") or "Client default");field("ALPN",p.get("alpn") or "Automatic")
-    print("\n  Import link:\n  "+uri);print_qr(uri);print("  Set this MTU in SNI Tunnel, keep Mux off, connect and browse,\n  then record the result before the next profile.")
+    print("\n  Import link:\n  "+uri);print_qr(uri)
+    copy_items_menu([("iOS import link", uri)], back_label="Continue")
+    print("  Set this MTU in SNI Tunnel, keep Mux off, connect and browse,\n  then record the result before the next profile.")
 def record_ios_result(session):
     choice=choose([(str(i),p["title"]) for i,p in enumerate(session["profiles"],1)]+[("0","Back")],"Profile tested")
     if choice=="0":return
@@ -4347,14 +4506,30 @@ def create_dns_records(s, domain, token, zone_id):
 
 
 def ensure_cloudflare_websockets(token, zone_id):
-    path = f"/zones/{zone_id}/settings/websockets"
+    ensure_cloudflare_setting(token, zone_id, "websockets", "on", "WebSockets")
+
+
+def ensure_cloudflare_setting(token, zone_id, setting_name, expected, label):
+    require(re.fullmatch(r"[a-z0-9_]+", setting_name) and expected in ("on", 2),
+            "Invalid managed Cloudflare setting.")
+    path = f"/zones/{zone_id}/settings/{setting_name}"
     setting = cf(token, path)
-    if setting.get("value") == "on":
+    if str(setting.get("value")) == str(expected):
         return
-    require(setting.get("value") == "off" and setting.get("editable") is not False,
-            "Cloudflare WebSockets are unavailable; check zone settings.")
-    cf(token, path, "PATCH", {"value": "on"})
-    require(cf(token, path).get("value") == "on", "Cloudflare WebSockets were not enabled.")
+    require(setting.get("editable") is not False,
+            f"Cloudflare {label} is unavailable; check zone settings and plan support.")
+    cf(token, path, "PATCH", {"value": expected})
+    require(str(cf(token, path).get("value")) == str(expected),
+            f"Cloudflare did not persist the required {label} setting.")
+
+
+def ensure_cloudflare_xhttp(token, zone_id):
+    """Enable every Cloudflare protocol needed by the managed XHTTP profiles."""
+    ensure_cloudflare_setting(token, zone_id, "http2", "on", "HTTP/2")
+    ensure_cloudflare_setting(token, zone_id, "http3", "on", "HTTP/3")
+    ensure_cloudflare_setting(token, zone_id, "grpc", "on", "gRPC")
+    ensure_cloudflare_setting(token, zone_id, "origin_max_http_version", 2,
+                              "HTTP/2 to Origin")
 
 
 def secure_mobile_migration(s):
@@ -4611,6 +4786,9 @@ def provision(release, public_ip=None):
     print(f"  Panel  https://{s['panel']}{s['panel_path']}")
     print("  Command: sermake   |   Alias: c")
     print("  A changed server hostname will refresh the interactive shell after exiting setup.")
+    copy_items_menu([("panel URL", f"https://{s['panel']}{s['panel_path']}"),
+                     ("VLESS import link", client_uri(s)),
+                     ("SERMAKE command", "sermake")], back_label="Finish")
     return True
 
 
@@ -4632,15 +4810,21 @@ def end_section():
 def details(s, target):
     require(s["phase"] == "complete", "Complete installation first.")
     banner("3x-ui access" if target == "xui" else "Nginx Proxy Manager access")
+    copyable = []
     if target == "xui":
         section("PANEL")
-        field("URL", f"https://{s['panel']}{s['panel_path']}")
+        panel_url = f"https://{s['panel']}{s['panel_path']}"
+        field("URL", panel_url)
         field("Username", s["panel_user"])
         field("Password", s["panel_password"])
         field("TLS", "End-to-end" if s.get("backend_tls") else "At reverse proxy")
+        copyable.extend([("panel URL", panel_url), ("panel username", s["panel_user"]),
+                         ("panel password", s["panel_password"])])
         for d in s.get("domains", []):
             if d.get("phase") == "complete" and d.get("panel"):
-                field("Panel alias", f"https://{d['panel']}{s['panel_path']}")
+                alias = f"https://{d['panel']}{s['panel_path']}"
+                field("Panel alias", alias)
+                copyable.append(("panel alias", alias))
         end_section()
         section("CLIENT CONNECTIONS")
         nodes = [s["proxy"]] + [d["proxy"] for d in s.get("domains", [])
@@ -4650,26 +4834,38 @@ def details(s, target):
         for node in nodes:
             field("Hostname", node)
             print("  " + style("│  Import link", "dim"))
-            print("  " + client_uri(s, node))
+            uri = client_uri(s, node)
+            print("  " + uri)
+            copyable.append((f"VLESS link for {node}", uri))
         end_section()
     else:
         section("ADMIN ACCOUNT")
         field("Local URL", "http://127.0.0.1:8181/")
         field("Email", s["email"])
         field("Password", s["npm_password"])
+        copyable.extend([("NPM local URL", "http://127.0.0.1:8181/"),
+                         ("NPM email", s["email"]), ("NPM password", s["npm_password"])])
         end_section()
         section("PRIVATE SSH TUNNEL")
         user = os.environ.get("SUDO_USER") or "root"
         conn = os.environ.get("SSH_CONNECTION", "").split()
         port = conn[3] if len(conn) == 4 and conn[3].isdigit() else "22"
-        print(f"  ssh -N -L 8181:127.0.0.1:{NPM_PORT} -p {port} {user}@{s['public_ip']}")
+        tunnel = f"ssh -N -L 8181:127.0.0.1:{NPM_PORT} -p {port} {user}@{s['public_ip']}"
+        print("  " + tunnel)
+        copyable.append(("NPM SSH tunnel command", tunnel))
         end_section()
     print("\n  " + style("Private credentials — do not share.", "yellow"))
+    print()
+    actions = [("1", "Copy a displayed link, credential or command")]
     if target == "xui":
-        print()
-        if choose([("1", "Copy one-time panel login link"), ("0", "Back")], default="0") == "1":
-            quick_panel_login(s)
-            prompt_input("\n  Press Enter to return to the menu...")
+        actions.append(("2", "Create one-time panel login link"))
+    actions.append(("0", "Back"))
+    action = choose(actions, default="0")
+    if action == "1":
+        copy_items_menu(copyable, back_label="Back")
+    elif action == "2":
+        quick_panel_login(s)
+        prompt_input("\n  Press Enter to return to the menu...")
 
 def usage_bar(used, total):
     percent = min(100, max(0, round(100 * used / max(total, 1))))
@@ -4792,7 +4988,9 @@ def xui_menu(s):
             continue
         elif choice == "2":
             # Native binary output may contain private credentials; display only, never log it.
-            print(compose("exec", "-T", "xui", "/app/x-ui", "setting", "-show", capture=True))
+            settings_output = compose("exec", "-T", "xui", "/app/x-ui", "setting", "-show", capture=True)
+            print(settings_output)
+            copy_items_menu([("displayed 3x-ui settings", settings_output)], back_label="Back")
         elif choice in {"3", "4", "5"}:
             require(not PENDING.exists(), "Wait for SSH security confirmation or rollback.")
             action = {"3": "start", "4": "stop", "5": "restart"}[choice]
