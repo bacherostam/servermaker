@@ -112,6 +112,8 @@ The route remains behind the existing orange-cloud panel DNS record and the Clou
 
 Version 3.0.1 also recognizes and preserves an active SERMAKE-managed XHTTP compatibility route during an in-place upgrade. Only the exact route reconstructed from the root-only XHTTP state is accepted; unrelated NPM advanced configuration still stops migration instead of being overwritten.
 
+Version 3.0.2 recognizes exact SERMAKE-generated XHTTP and physical-iPhone probe routes from their signed structure even if a temporary state file is stale. It also gives every bootstrap download a unique cache key, preventing a previously cached program/checksum pair from running after a newer launcher is fetched. Unrelated custom NPM configuration is still never overwritten.
+
 ### Repair, update and cleanup
 
 - **Reinstall / repair:** pulls the pinned images and recreates only the managed containers, retaining configuration, databases, clients, passwords and certificates. Brief interruption is expected.

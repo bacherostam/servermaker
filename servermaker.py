@@ -45,7 +45,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.0.1"
+VERSION = "3.0.2"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2093,7 +2093,9 @@ def mobile_proxy_upgrade(s):
                     f"Client proxy differs from managed settings: {name}")
             target = upstream_tls_config(s, INBOUND_PORT)
             old = row.get("advanced_config")
-            if old == target or old in active_xhttp_configs:
+            if (old == target or old in active_xhttp_configs
+                    or managed_xhttp_proxy_config(s, old)
+                    or managed_iphone_probe_config(s, old)):
                 continue
             require(old in (upstream_tls_config(s, INBOUND_PORT, mobile=False),
                             legacy_mobile_upstream_tls_config(s)),
@@ -3905,6 +3907,24 @@ location ^~ {path} {{
     grpc_ssl_verify_depth 3;
     grpc_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
 }}"""
+
+
+def managed_xhttp_proxy_config(s, value):
+    """Recognize an exact SERMAKE XHTTP route even when its state file is stale."""
+    if not isinstance(value, str):
+        return False
+    paths = re.findall(r"\nlocation \^~ (/sermake-xhttp-[a-f0-9]{12}/) \{\n", value)
+    current_ports = re.findall(r"\n    grpc_pass grpcs://xui:([0-9]{5});\n", value)
+    legacy_ports = re.findall(r"\n    proxy_pass https://xui:([0-9]{5});\n", value)
+    if len(paths) != 1 or len(current_ports) + len(legacy_ports) != 1:
+        return False
+    try:
+        port = int((current_ports or legacy_ports)[0])
+        session = {"path": paths[0], "port": port}
+        expected = xhttp_proxy_config(s, session) if current_ports else legacy_xhttp_proxy_config(s, session)
+    except (Failure, KeyError, TypeError, ValueError):
+        return False
+    return value == expected
 
 
 def xhttp_npm_route(s, token, session, *, install):

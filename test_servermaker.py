@@ -1913,6 +1913,36 @@ class OriginMobileTests(unittest.TestCase):
         self.assertEqual(writes,[])
         self.assertEqual(row["advanced_config"],managed)
 
+    def test_mobile_proxy_recognizes_live_xhttp_route_without_matching_state(self):
+        s=state();s["proxy"]="node-542038fe.joojooz.dpdns.org"
+        live={"path":"/sermake-xhttp-9dab64088cf9/","port":10002}
+        managed=sm.xhttp_proxy_config(s,live)
+        self.assertEqual(__import__("hashlib").sha256(managed.encode()).hexdigest(),
+                         "c395beac375b82155c81526c97c4ca6354209e856560cd120cd695bb7800f312")
+        self.assertTrue(sm.managed_xhttp_proxy_config(s,managed))
+        self.assertFalse(sm.managed_xhttp_proxy_config(s,managed+"\ncustom;"))
+        stale={"schema":2,"phase":"active","path":"/sermake-xhttp-"+"b"*12+"/",
+               "port":10003,"client_id":"11111111-1111-4111-8111-111111111111"}
+        row={"id":1,"domain_names":[s["proxy"]],"forward_host":"xui",
+             "forward_port":sm.INBOUND_PORT,"forward_scheme":"https",
+             "allow_websocket_upgrade":True,"enabled":True,"advanced_config":managed}
+        writes=[]
+        def npm(path,token,method="GET",data=None):
+            if path=="/nginx/proxy-hosts": return [row]
+            if method=="PUT": writes.append(dict(data));row.update(data)
+            return row
+        with patch.object(sm,"read_xhttp_test",return_value=stale), \
+             patch.object(sm,"npm_auth",return_value="fake"),patch.object(sm,"npm_call",side_effect=npm), \
+             patch.object(sm,"compose"),patch.object(sm,"verify_origin"):
+            sm.mobile_proxy_upgrade(s)
+        self.assertEqual(writes,[])
+
+    def test_bootstrap_uses_per_run_cache_buster(self):
+        launcher=Path(__file__).with_name("install.sh").read_text()
+        self.assertIn('cache_key="${release}-$(date +%s%N)-$$"',launcher)
+        self.assertIn('servermaker.py?v=$cache_key',launcher)
+        self.assertIn('servermaker.sha256?v=$cache_key',launcher)
+
     def test_mobile_proxy_still_rejects_unrelated_custom_config_with_xhttp_state(self):
         s=state();session={"schema":2,"phase":"active","path":"/sermake-xhttp-"+"a"*12+"/",
                            "port":10001,"client_id":"11111111-1111-4111-8111-111111111111"}

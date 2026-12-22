@@ -7,7 +7,9 @@ __sermake_install() (
     set -euo pipefail
     umask 077
     local base="https://raw.githubusercontent.com/bacherostam/servermaker/main"
-    local release="3.0.1"
+    local release="3.0.2"
+    local cache_key
+    cache_key="${release}-$(date +%s%N)-$$"
     local tmp
     tmp="$(mktemp -d)" || return 1
     trap 'rm -rf -- "${tmp:-}"' EXIT
@@ -25,8 +27,8 @@ __sermake_install() (
         fi
     fi
     echo "  Downloading SERMAKE ..."
-    curl -fsS --proto '=https' --max-time 120 "$base/servermaker.py?v=$release" -o "$tmp/servermaker.py" || return "$?"
-    curl -fsS --proto '=https' --max-time 30 "$base/servermaker.sha256?v=$release" -o "$tmp/servermaker.sha256" || return "$?"
+    curl -fsS --proto '=https' --max-time 120 "$base/servermaker.py?v=$cache_key" -o "$tmp/servermaker.py" || return "$?"
+    curl -fsS --proto '=https' --max-time 30 "$base/servermaker.sha256?v=$cache_key" -o "$tmp/servermaker.sha256" || return "$?"
     # Same-repository checksum detects partial/mixed releases, not a compromised repository.
     python3 - "$tmp" <<'PY' || return "$?"
 import hashlib, pathlib, re, sys
