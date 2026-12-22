@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.7.1"
+VERSION = "2.7.2"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -1064,13 +1064,52 @@ def cf_token_url(zone, *, settings_only=False):
     return "https://dash.cloudflare.com/profile/api-tokens?" + urllib.parse.urlencode(data, quote_via=urllib.parse.quote)
 
 def copy_public_link(url):
-    # OSC 52 writes the terminal's local clipboard over SSH on compatible terminals.
-    # Callers decide whether a link is safe to copy. Never log the clipboard payload.
-    if live_terminal():
-        sys.stdout.write("\x1b]52;c;" + base64.b64encode(url.encode()).decode("ascii") + "\x07")
-        sys.stdout.flush()
-        return True
-    return False
+    """Copy locally when possible, otherwise request the SSH terminal via OSC 52.
+
+    OSC 52 deliberately has no acknowledgement, so a remote process must never
+    claim that the desktop clipboard changed.  Callers decide whether a value is
+    safe to copy.  The payload is neither passed to the shell nor diagnostic log.
+    """
+    if not live_terminal():
+        return "unavailable"
+
+    # A directly attached Linux desktop can provide a verifiable local copy.
+    if not os.environ.get("SSH_CONNECTION"):
+        commands = []
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+            commands.append(["wl-copy"])
+        if os.environ.get("DISPLAY") and shutil.which("xclip"):
+            commands.append(["xclip", "-selection", "clipboard"])
+        if os.environ.get("DISPLAY") and shutil.which("xsel"):
+            commands.append(["xsel", "--clipboard", "--input"])
+        for command in commands:
+            try:
+                copied = subprocess.run(command, input=url, text=True,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        timeout=5, check=False)
+                if copied.returncode == 0:
+                    return "copied"
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    # tmux can forward through the terminal's advertised clipboard capability.
+    if os.environ.get("TMUX") and shutil.which("tmux"):
+        try:
+            copied = subprocess.run(["tmux", "set-buffer", "-w", "--", url],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=5, check=False)
+            if copied.returncode == 0:
+                return "requested"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    sequence = "\x1b]52;c;" + base64.b64encode(url.encode()).decode("ascii") + "\x07"
+    # GNU screen needs a DCS pass-through wrapper. Plain terminals receive OSC 52 directly.
+    if os.environ.get("STY"):
+        sequence = "\x1bP" + sequence + "\x1b\\"
+    sys.stdout.write(sequence)
+    sys.stdout.flush()
+    return "requested"
 
 
 def copy_items_menu(items, *, back_label="Continue"):
@@ -1080,17 +1119,23 @@ def copy_items_menu(items, *, back_label="Continue"):
     clean = [(str(label), str(value)) for label, value in items if value not in (None, "")]
     if not clean:
         return
-    options = [(str(index), f"Copy {label} to clipboard")
+    options = [(str(index), f"Send {label} to local clipboard")
                for index, (label, _value) in enumerate(clean, 1)]
     options.append(("0", back_label))
     choice = choose(options, "Clipboard", default="0")
     if choice == "0":
         return
     label, value = clean[int(choice) - 1]
-    if copy_public_link(value):
+    result = copy_public_link(value)
+    if result == "copied":
         note(f"{label} copied to the terminal clipboard.")
+    elif result == "requested" or result is True:  # True keeps external callers backward-compatible.
+        note("Clipboard request sent to the SSH terminal. Try Paste now. "
+             "If the value is absent, this terminal blocks OSC 52 and a server program cannot override it; "
+             "use the displayed value/QR or enable remote clipboard access in the terminal settings.",
+             important=True)
     else:
-        note("This terminal does not support OSC 52 clipboard copy; copy the displayed value manually.",
+        note("No usable clipboard channel is available; copy the displayed value manually or scan its QR.",
              important=True)
 
 def prepare_qr():

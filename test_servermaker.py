@@ -1344,6 +1344,28 @@ class QuickLoginTests(unittest.TestCase):
             sm.details(s,"xui")
             login.assert_not_called()
 
+    def test_osc52_copy_reports_request_not_confirmed_success(self):
+        import io
+        import contextlib
+        out=io.StringIO()
+        with patch.object(sm,"live_terminal",return_value=True), \
+             patch.dict(sm.os.environ,{"SSH_CONNECTION":"client server 22","TERM":"xterm"},clear=True), \
+             contextlib.redirect_stdout(out):
+            result=sm.copy_public_link("vless://example")
+        self.assertEqual(result,"requested")
+        self.assertIn("\x1b]52;c;",out.getvalue())
+        self.assertNotIn("vless://example",out.getvalue())
+
+    def test_clipboard_menu_does_not_claim_unacknowledged_ssh_copy(self):
+        with patch.object(sm,"live_terminal",return_value=True), \
+             patch.object(sm,"choose",return_value="1"), \
+             patch.object(sm,"copy_public_link",return_value="requested"), \
+             patch.object(sm,"note") as note:
+            sm.copy_items_menu([("import link","vless://example")])
+        message=note.call_args.args[0]
+        self.assertIn("request sent",message)
+        self.assertNotIn("copied",message)
+
 
     def test_ios_profile_matrix_is_safe_standard_ws(self):
         from urllib.parse import urlsplit,parse_qs
