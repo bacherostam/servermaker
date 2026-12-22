@@ -114,6 +114,8 @@ Version 3.0.1 also recognizes and preserves an active SERMAKE-managed XHTTP comp
 
 Version 3.0.2 recognizes exact SERMAKE-generated XHTTP and physical-iPhone probe routes from their signed structure even if a temporary state file is stale. It also gives every bootstrap download a unique cache key, preventing a previously cached program/checksum pair from running after a newer launcher is fetched. Unrelated custom NPM configuration is still never overwritten.
 
+Version 3.1.0 turns the persistent dashboard into an iPhone-first troubleshooting center. It bundles the Vazirmatn font locally, runs a sustained physical-Safari HTTPS/WebSocket test, creates isolated WebSocket and XHTTP profiles, reads authenticated per-UUID Xray traffic, renders local QR codes, records device outcomes, and explains whether a failure is before Cloudflare, on WebSocket, before Xray authentication, or after the tunnel reaches Xray. A deliberate repair action reapplies only the managed mobile/origin settings and retains the existing fail-closed protection for unrelated custom NPM configuration. No new public origin port is opened.
+
 ### Repair, update and cleanup
 
 - **Reinstall / repair:** pulls the pinned images and recreates only the managed containers, retaining configuration, databases, clients, passwords and certificates. Brief interruption is expected.

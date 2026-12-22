@@ -1513,6 +1513,95 @@ class WebDashboardTests(unittest.TestCase):
         self.assertNotIn("ListenStream=",unit)
         self.assertNotIn("0.0.0.0",unit)
 
+    def test_dashboard_is_vazirmatn_rtl_and_iphone_first(self):
+        page=sm.web_dashboard_html()
+        self.assertIn('lang="fa" dir="rtl"',page)
+        self.assertIn("font-family:Vazirmatn",page)
+        self.assertIn("vazirmatn-arabic-400-normal.woff2",page)
+        self.assertIn("مرکز تشخیص و اصلاح اتصال آیفون",page)
+        self.assertIn("آزمون ۲۵ ثانیه‌ای",page)
+        self.assertIn('data-job="ios-start"',page)
+        self.assertIn('data-job="repair-mobile"',page)
+        self.assertNotIn("fonts.googleapis.com",page)
+
+    def test_bundled_vazirmatn_assets_match_pinned_checksums(self):
+        import base64,hashlib
+        folder=Path(__file__).with_name("assets")
+        for name,expected in sm.WEB_FONT_ASSETS.items():
+            encoded=(folder/(name+".b64")).read_text()
+            raw=base64.b64decode("".join(encoded.split()),validate=True)
+            self.assertEqual(hashlib.sha256(raw).hexdigest(),expected)
+        self.assertIn("SIL OPEN FONT LICENSE",(folder/"Vazirmatn-OFL.txt").read_text())
+
+    def test_dashboard_installs_and_serves_pinned_font_locally(self):
+        import tempfile,re
+        source=Path(__file__).with_name("assets")
+        calls=[]
+        def download(*args,**kwargs):
+            url=next(x for x in args if isinstance(x,str) and "/assets/" in x)
+            name=re.search(r"/assets/([^?]+)\.b64",url).group(1)
+            calls.append(name)
+            return (source/(name+".b64")).read_text()
+        with tempfile.TemporaryDirectory() as d,patch.object(sm,"WEB_ASSET_DIR",Path(d)),patch.object(sm,"run",side_effect=download):
+            sm.ensure_web_assets();sm.ensure_web_assets()
+            self.assertEqual(sorted(calls),sorted(sm.WEB_FONT_ASSETS))
+            server=self.server();name=next(iter(sm.WEB_FONT_ASSETS))
+            code,headers,body=self.exchange(server,"GET","/assets/"+name)
+            self.assertEqual(code,200);self.assertEqual(headers["Content-Type"],"font/woff2")
+            self.assertTrue(body)
+
+    def test_iphone_recommendation_distinguishes_edge_xray_and_winner(self):
+        unstable={"bytes":1048576,"http_errors":0,"echoes":9,"close_code":1006,"ok":False}
+        self.assertEqual(sm.web_recommendation(unstable,None,None)["code"],"prefer-xhttp")
+        stable={"bytes":1048576,"http_errors":0,"echoes":20,"close_code":1000,"ok":True}
+        xhttp={"traffic":{"total":9000},"result":"unstable"}
+        self.assertEqual(sm.web_recommendation(stable,None,xhttp)["code"],"after-xray")
+        xhttp["result"]="works"
+        self.assertEqual(sm.web_recommendation(stable,None,xhttp)["code"],"xhttp-winner")
+
+    def test_dashboard_persists_structured_device_result(self):
+        import tempfile
+        server=self.server();token=sm.web_session_token(server.state)
+        cookie="sermake_web="+token
+        body={"schema":2,"ua":"iPhone","bytes":1048576,"http_ms":900,
+              "http_errors":0,"echoes":20,"rtt_ms":120,"close_code":1000,
+              "clean":True,"duration_ms":24000,"ok":True}
+        with tempfile.TemporaryDirectory() as d,patch.object(sm,"WEB_DEVICE_RESULT",Path(d)/"device.json"):
+            code,_,_=self.exchange(server,"POST","/api/device-result",
+                                   origin="https://panel.example.com",cookie=cookie,
+                                   csrf=sm.web_csrf(server.state,token),body=body)
+            self.assertEqual(code,200)
+            saved=sm.web_device_result_read()
+            self.assertEqual(saved["echoes"],20)
+            self.assertEqual(saved["close_code"],1000)
+            self.assertTrue(saved["ok"])
+
+    def test_dashboard_records_ios_profile_result_without_touching_uuid(self):
+        server=self.server();token=sm.web_session_token(server.state);cookie="sermake_web="+token
+        session={"schema":1,"phase":"active","profiles":[{"key":"safe-1280","id":"a","result":"not-tested"}]}
+        with patch.object(sm,"read_ios_test",return_value=session),patch.object(sm,"write_ios_test") as save:
+            code,_,_=self.exchange(server,"POST","/api/ios-result",
+                                   origin="https://panel.example.com",cookie=cookie,
+                                   csrf=sm.web_csrf(server.state,token),
+                                   body={"key":"safe-1280","result":"works","note":""})
+        self.assertEqual(code,200);self.assertEqual(session["profiles"][0]["id"],"a")
+        self.assertEqual(session["profiles"][0]["result"],"works");save.assert_called_once_with(session)
+
+    def test_qr_refuses_arbitrary_unmanaged_value(self):
+        with self.assertRaisesRegex(sm.Failure,"متعلق به پروفایل فعال"):
+            sm.web_qr_png(self.dashboard_state(),"vless://attacker.example")
+
+    def test_qr_accepts_only_current_managed_uri_and_stays_local(self):
+        s=self.dashboard_state();uri=sm.client_uri(s)
+        png=SimpleNamespace(returncode=0,stdout=b"\x89PNG\r\n\x1a\nlocal",stderr=b"")
+        with patch.object(sm,"read_ios_test",return_value=None),patch.object(sm,"read_xhttp_test",return_value=None), \
+             patch.object(sm.shutil,"which",return_value="/usr/bin/qrencode"), \
+             patch.object(sm.subprocess,"run",return_value=png) as execute:
+            self.assertTrue(sm.web_qr_png(s,uri).startswith(b"\x89PNG"))
+        command=execute.call_args.args[0]
+        self.assertEqual(command[0],"qrencode");self.assertEqual(command[-1],uri)
+        self.assertNotIn("curl",command)
+
 
     def test_ios_profile_matrix_is_safe_standard_ws(self):
         from urllib.parse import urlsplit,parse_qs

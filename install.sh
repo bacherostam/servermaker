@@ -7,7 +7,7 @@ __sermake_install() (
     set -euo pipefail
     umask 077
     local base="https://raw.githubusercontent.com/bacherostam/servermaker/main"
-    local release="3.0.2"
+    local release="3.1.0"
     local cache_key
     cache_key="${release}-$(date +%s%N)-$$"
     local tmp
