@@ -70,6 +70,51 @@ class RelayProfileTests(unittest.TestCase):
         self.assertNotIn("api/qr",sm.safari_test_html())
 
 
+    def routed(self, name=None, **changes):
+        secret=dict(self.row(),split=True,networks=["192.0.2.0/24"])
+        secret.update(changes)
+        s=dict(state(),safari_path="/sermake-device-"+"d"*32+"/")
+        with patch.object(sm,"read_private_text",return_value=json.dumps(secret)):
+            return sm.relay_profile(s,export=name)
+
+    def test_device_specific_links_only_when_split_enabled(self):
+        p=self.routed()
+        self.assertNotIn("uri",p)
+        self.assertEqual(len(p["links"]),5)
+        for key in ["sing-box","xray","mihomo"]:
+            self.assertTrue(p["links"][key].startswith("https://node.example.com/sermake-device-"))
+            self.assertNotIn(self.row()["client_id"],p["links"][key])
+        uri=sm.urllib.parse.urlsplit(p["links"]["sing_qr"])
+        self.assertEqual(sm.urllib.parse.parse_qs(uri.query)["url"],[p["links"]["sing-box"]])
+        self.assertIsNone(self.routed("unknown"))
+        self.assertIsNone(self.routed("sing-box.json",split=False))
+        self.assertIsNone(self.routed("sing-box.json",networks=["0.0.0.0/0"]))
+        self.assertIsNone(self.routed("sing-box.json",enabled=False))
+
+    def test_tun_uses_local_rules_before_remote_and_no_tls_optout(self):
+        c=self.routed("sing-box.json")
+        self.assertEqual(c["inbounds"][0]["type"],"tun")
+        self.assertEqual(c["route"]["final"],"SERMAKE-IR-DE")
+        rules=c["route"]["rules"]
+        self.assertEqual(rules[2]["outbound"],"local")
+        self.assertIn("ir",rules[2]["domain_suffix"])
+        self.assertIn("192.0.2.0/24",rules[-2]["ip_cidr"])
+        self.assertEqual(rules[-1],{"network":"udp","action":"reject"})
+        self.assertEqual(c["outbounds"][1]["server"],self.row()["entry"])
+        self.assertFalse(c["outbounds"][1]["tls"]["insecure"])
+
+    def test_desktop_profiles_bind_local_and_route_ir_first(self):
+        c=self.routed("xray.json")
+        self.assertEqual(c["inbounds"][0]["listen"],"127.0.0.1")
+        self.assertEqual(c["outbounds"][0]["protocol"],"vless")
+        self.assertIn("geosite:ir",c["routing"]["rules"][0]["domain"])
+        self.assertIn("geoip:ir",c["routing"]["rules"][1]["ip"])
+        c=self.routed("mihomo.yaml")
+        self.assertFalse(c["allow-lan"])
+        self.assertFalse(c["proxies"][0]["skip-cert-verify"])
+        self.assertEqual(c["rules"][-1],"MATCH,SERMAKE-IR-DE")
+        self.assertIn("DOMAIN-SUFFIX,ir,DIRECT",c["rules"])
+
 class WireGuardTests(unittest.TestCase):
     def observe(self, *, probe=True, address="10.1.2.3/32", dev="sm-pair", hs="990",
                 transfer="peer 20 30", ping="3 packets transmitted, 3 received, 0% packet loss"):

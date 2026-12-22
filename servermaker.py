@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.5.0"
+VERSION = "3.5.1"
 WG_LINK = "sm-pair"
 WG_LINK_CONFIG = Path("/etc/wireguard") / (WG_LINK + ".conf")
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
@@ -2956,10 +2956,109 @@ def web_recommendation(device, ios, xhttp):
             "detail": "اگر پس از روشن‌کردن VPN ترافیک صفر ماند، لینک در برنامه پشتیبانی نمی‌شود یا تنظیمات import/transport اشتباه است. ابتدا XHTTP آیفون را بسازید."}
 
 
-def relay_profile(s):
+RELAY_FORMATS = ("sing-box.json", "xray.json", "mihomo.yaml")
+RELAY_SUFFIX = ["ir", "xn--mgba3a4f16a"]
+RELAY_LOCAL = ["10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+               "192.168.0.0/16", "::1/128", "fc00::/7", "fe80::/10"]
+
+
+def relay_links(s):
+    if not (base := safari_test_url(s)):
+        return {}
+    out = {k.split(".")[0]: base + "api/ir-de/" + k for k in RELAY_FORMATS}
+    out["sing_qr"] = "sing-box://import-remote-profile?url=" + urllib.parse.quote(out["sing-box"], safe="") + "#SERMAKE-IR-DE"
+    out["clash_qr"] = "clash://install-config?url=" + urllib.parse.quote(out["mihomo"], safe="") + "&name=SERMAKE-IR-DE"
+    return out
+
+
+def relay_routes(raw):
+    if not isinstance(raw, list) or len(raw) > 1024:
+        raise ValueError("Invalid relay rules")
+    result = []
+    for item in raw:
+        net = ipaddress.ip_network(item)
+        if net.prefixlen < (12 if net.version == 4 else 20) or str(net) != item:
+            raise ValueError("Invalid route size")
+        result.append(item)
+    return result
+
+
+def relay_config(r, name):
+    """Client-side rules only. No WAN or management endpoints other than the relay."""
+    tag = "SERMAKE-IR-DE"
+    entry, port, uid, host, path = (r[k] for k in ("entry", "port", "client_id", "sni", "path"))
+    extra = r.get("networks", [])
+    if name == "sing-box.json":
+        root = ("https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/"
+                "6dfc808de56044087fe8a392d829ac4d4e1bfa06/")
+        sets = [{"tag": key, "type": "remote", "format": "binary", "url": root + key + ".srs",
+                 "download_detour": "local", "update_interval": "720h"}
+                for key in ("geosite-ir", "geoip-ir")]
+        local = {"action": "route", "outbound": "local"}
+        rules = [{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"},
+                 {"domain_suffix": RELAY_SUFFIX, **local}, {"rule_set": "geosite-ir", **local},
+                 {"action": "resolve", "strategy": "prefer_ipv4"},
+                 {"ip_is_private": True, **local}, {"rule_set": "geoip-ir", **local}]
+        if extra:
+            rules.append({"ip_cidr": extra, **local})
+        rules.append({"network": "udp", "action": "reject"})
+        return {
+            "log": {"level": "warn"},
+            "dns": {"servers": [{"type": "local", "tag": "device"}], "final": "device"},
+            "inbounds": [{"type": "tun", "tag": "tun", "address": ["172.29.244.1/30", "fd8a:bf16:5400::1/126"],
+                          "mtu": 1280, "stack": "mixed", "auto_route": True, "strict_route": True}],
+            "outbounds": [{"type": "direct", "tag": "local"},
+                          {"type": "vless", "tag": tag, "server": entry, "server_port": port, "uuid": uid,
+                           "tls": {"enabled": True, "server_name": host, "insecure": False, "alpn": ["http/1.1"]},
+                           "transport": {"type": "ws", "path": path, "headers": {"Host": host}},
+                           "multiplex": {"enabled": False}}],
+            "route": {"auto_detect_interface": True, "default_domain_resolver": "device",
+                      "rule_set": sets, "rules": rules, "final": tag}}
+    if name == "xray.json":
+        return {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"listen": "127.0.0.1", "port": 10828, "protocol": "mixed",
+                          "settings": {"auth": "noauth", "udp": True},
+                          "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True}}],
+            "outbounds": [
+                {"tag": tag, "protocol": "vless",
+                 "settings": {"vnext": [{"address": entry, "port": port, "users": [{"id": uid, "encryption": "none"}]}]},
+                 "streamSettings": {"network": "ws", "security": "tls",
+                                    "tlsSettings": {"serverName": host, "alpn": ["http/1.1"], "allowInsecure": False},
+                                    "wsSettings": {"host": host, "path": path}}, "mux": {"enabled": False}},
+                {"tag": "local", "protocol": "freedom", "settings": {}},
+                {"tag": "block", "protocol": "blackhole", "settings": {}}],
+            "routing": {"domainStrategy": "IPOnDemand", "rules": [
+                {"type": "field", "domain": ["domain:" + k for k in RELAY_SUFFIX] + ["geosite:ir"],
+                 "outboundTag": "local"},
+                {"type": "field", "ip": ["geoip:ir", *RELAY_LOCAL, *extra], "outboundTag": "local"},
+                {"type": "field", "network": "udp", "outboundTag": "block"}]}}
+    if name == "mihomo.yaml":
+        entries = [("ir-domains", "domain", "text", "https://github.com/bootmortis/iran-hosted-domains/"
+                    "releases/download/202610230802/clash_rules_other.txt"),
+                   ("ir-net", "ipcidr", "mrs", "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/"
+                    "72a5474a02fc0877e3471fb9fe37c6c9ddc012cd/geo/geoip/ir.mrs")]
+        sets = {key: {"type": "http", "behavior": behavior, "format": fmt, "url": url,
+                      "path": "./ruleset/sermake-" + key + "." + fmt, "interval": 2592000,
+                      "proxy": "DIRECT"} for key, behavior, fmt, url in entries}
+        rules = ["DOMAIN-SUFFIX," + suffix + ",DIRECT" for suffix in RELAY_SUFFIX]
+        rules.extend(["RULE-SET,ir-domains,DIRECT", "RULE-SET,ir-net,DIRECT"])
+        for net in RELAY_LOCAL + extra:
+            rules.append(("IP-CIDR6," if ":" in net else "IP-CIDR,") + net + ",DIRECT")
+        return {"mixed-port": 10828, "allow-lan": False, "bind-address": "127.0.0.1", "mode": "rule",
+                "log-level": "warning", "ipv6": True,
+                "proxies": [{"name": tag, "type": "vless", "server": entry, "port": port, "uuid": uid,
+                             "tls": True, "servername": host, "skip-cert-verify": False, "udp": False,
+                             "network": "ws", "alpn": ["http/1.1"], "ws-opts": {"path": path, "headers": {"Host": host}}}],
+                "rule-providers": sets, "rules": rules + ["NETWORK,UDP,REJECT", "MATCH," + tag]}
+    raise ValueError("Unsupported profile format")
+
+
+
+def relay_profile(s, export=None):
     """Expose just the separately provisioned client profile. Never infer a fallback address."""
     try:
-        row = json.loads(read_private_text(TOKEN_DIR / "relay.json", 4096))
+        row = json.loads(read_private_text(TOKEN_DIR / "relay.json", 65536))
         if not isinstance(row, dict) or row.get("enabled") is not True:
             return None
         address = row["entry"]
@@ -2988,7 +3087,18 @@ def relay_profile(s):
                                         "path": path, "alpn": "http/1.1"})
         uri = f"vless://{secret}@{entry}:{port}?{query}#SERMAKE-IR-DE"
         REDACTIONS.update((secret, address, path, uri))
-        return {"title": "ایران به آلمان · SERMAKE-IR-DE", "uri": uri}
+        title = "ایران به آلمان · SERMAKE-IR-DE"
+        if row.get("split") is True:
+            row["networks"] = relay_routes(row.get("networks", []))
+            links = relay_links(s)
+            if not links:
+                return None
+            if export is not None:
+                return relay_config(row, export)
+            return {"title": title, "links": links}
+        if export is None and "split" not in row:
+            return {"title": title, "uri": uri}
+        return None
     except (OSError, Failure, ValueError, KeyError, TypeError, RecursionError):
         return None
 
@@ -2996,7 +3106,10 @@ def relay_profile(s):
 def web_allowed_config_uris(s):
     values = {client_uri(s)}
     if relay := relay_profile(s):
-        values.add(relay["uri"])
+        if "links" in relay:
+            values.update(relay["links"].values())
+        else:
+            values.add(relay["uri"])
     if safari_url := safari_test_url(s):
         values.add(safari_url)
     ios = read_ios_test()
@@ -3234,7 +3347,13 @@ async function api(path,opt={}){
 async function copy(v){try{await navigator.clipboard.writeText(v);toast('در کلیپ‌بورد آیفون کپی شد.')}catch(e){toast('متن کانفیگ را لمس و Copy کن.')}}
 function buttons(kind,key,result){return `<div class="row"><button class="good" data-result="works" data-kind="${kind}" data-key="${esc(key)}">پایدار بود</button><button class="warn" data-result="unstable" data-kind="${kind}" data-key="${esc(key)}">ناپایدار بود</button><button class="bad" data-result="fails" data-kind="${kind}" data-key="${esc(key)}">کار نکرد</button></div><p class="muted">نتیجهٔ ثبت‌شده: ${esc(({works:'پایدار',unstable:'ناپایدار',fails:'ناموفق','not-tested':'هنوز ثبت نشده'})[result]||result)}</p>`}
 function card(title,uri,traffic,kind,key,result,extra=''){const id='c-'+Math.random().toString(16).slice(2),resultUi=kind==='primary'?'':buttons(kind,key,result);return `<article class="profile"><h3>${esc(title)}</h3>${extra}<p style="display:${kind==='primary'?'none':'block'}"><b class="${traffic>0?'ok':'muted'}">${fmt(traffic)} بایت ترافیک احرازشدهٔ Xray</b></p><textarea id="${id}" readonly>${esc(uri)}</textarea><div class="row"><a class="btn" href="${esc(uri)}">بازکردن در برنامه</a><button data-copy="${id}">کپی کانفیگ</button></div>${resultUi}</article>`}
-function render(d){state=d;$('#updated').textContent=d.updated||'-';let html=card(d.primary.title,d.primary.uri,0,'primary','primary','not-tested','<span class="pill">استفادهٔ روزمره</span>');if(d.relay)html+=card(d.relay.title,d.relay.uri,0,'primary','relay','not-tested','<span class="pill">ورودی مستقل ایران · Mux خاموش</span>');if(d.ios)html+=d.ios.profiles.map(p=>card(p.title,p.uri,p.traffic.total,'ios',p.key,p.result,`<span class="pill">MTU ${esc(p.mtu)}</span> <span class="pill">Mux خاموش</span>`)).join('');if(d.xhttp)html+=card('XHTTP آیفون · H2 packet-up',d.xhttp.ios_uri,d.xhttp.traffic.total,'xhttp','ios-h2',d.xhttp.result,'<span class="pill">MTU 1280</span> <span class="pill">Mux خاموش</span>');$('#configs').innerHTML=html;if(d.last_device_test)renderResult(d.last_device_test)}
+function splitCard(p){
+  const u=p.links;
+  return '<article class="profile"><h3>'+esc(p.title)+'</h3><p>دامنه‌ها و IPهای شناخته‌شدهٔ ایران مستقیم باز می‌شوند. پروفایل کامل را در برنامه وارد کنید و قوانین مسیریابی را روشن نگه دارید.</p><div class="row"><a class="btn" href="'+esc(u.sing_qr)+'">ورود به sing-box</a><a class="btn" href="'+esc(u.clash_qr)+'">ورود به Mihomo</a></div>'+
+    ['sing-box','mihomo','xray'].map(k=>'<div class="row"><input id="ir-'+k+'" class="ltr" readonly value="'+esc(u[k])+'"><button data-copy="ir-'+k+'">کپی آدرس '+k+'</button></div>').join('')+
+    '<p class="muted">نشانی‌ها خصوصی‌اند و به صفحهٔ تست دسترسی می‌دهند. در صورت باز نشدن برنامه، آدرس را به عنوان پروفایل راه دور وارد کنید.</p></article>';
+}
+function render(d){state=d;$('#updated').textContent=d.updated||'-';let html=card(d.primary.title,d.primary.uri,0,'primary','primary','not-tested','<span class="pill">استفادهٔ روزمره</span>');if(d.relay?.links)html=splitCard(d.relay)+html;else if(d.relay)html+=card(d.relay.title,d.relay.uri,0,'primary','relay','not-tested','<span class="pill">ورودی مستقل ایران · Mux خاموش</span>');if(d.ios)html+=d.ios.profiles.map(p=>card(p.title,p.uri,p.traffic.total,'ios',p.key,p.result,`<span class="pill">MTU ${esc(p.mtu)}</span> <span class="pill">Mux خاموش</span>`)).join('');if(d.xhttp)html+=card('XHTTP آیفون · H2 packet-up',d.xhttp.ios_uri,d.xhttp.traffic.total,'xhttp','ios-h2',d.xhttp.result,'<span class="pill">MTU 1280</span> <span class="pill">Mux خاموش</span>');$('#configs').innerHTML=html;if(d.last_device_test)renderResult(d.last_device_test)}
 async function load(){
   if(loading||testing||sending)return;
   loading=true;
@@ -3384,6 +3503,13 @@ def web_dashboard_html():
 <section id="server" class="card"><div class="between"><div><h2>سلامت سرور و Cloudflare</h2><p class="muted">TLS، دادهٔ VLESS، کانتینرها و Origin Guard بدون تغییر تنظیمات بررسی می‌شوند.</p></div><button data-job="server">اجرای آزمایش کامل سرور</button></div><div id="services" class="metric"></div>
 <div id="wgLink" class="notice" hidden><div class="between"><b>ارتباط خصوصی دو سرور · WireGuard</b><span id="wgState"></span></div>
 <p id="wgStats" class="ltr"></p><p class="muted">شمارنده‌ها مربوط به کل تونل بین دو سرور هستند. برای بررسی رفت‌وبرگشت بسته‌ها، آزمایش کامل سرور را اجرا کنید.</p></div><div id="checks"></div></section>
+<section id="splitCard" class="card" hidden>
+<h2>ایران به آلمان · SERMAKE-IR-DE</h2>
+<p>مقصدهای شناخته‌شدهٔ ایرانی مستقیم باز می‌شوند. برای سایر مقصدها از ورودی ایران استفاده می‌شود. در صورت قطع خروجی، اتصال خارجی متوقف می‌شود.</p>
+<p class="muted">برای آیفون و اندروید از QR برنامهٔ sing-box استفاده کنید. در ویندوز، پروفایل کامل را با هستهٔ سازگار وارد کنید. برای Xray به فایل‌های GeoIP و GeoSite دارای گروه IR نیاز است. پورت محلی دو قالب دسکتاپ ۱۰۸۲۸ است.</p>
+<div id="splitLinks"></div>
+<p class="muted">آدرس‌ها و QRها خصوصی‌اند و به صفحهٔ آیفون هم دسترسی می‌دهند. آن‌ها را در سرویس‌های تبدیل لینک وارد نکنید.</p>
+</section>
 <section id="relayCard" class="card" hidden><div class="between"><div><h2>ایران به آلمان · SERMAKE-IR-DE</h2><p class="muted">ورودی مستقل ایران با TLS و WebSocket. در برنامهٔ آیفون Mux را خاموش کنید.</p></div><div class="row"><button data-copy-id="relayUri">کپی کانفیگ</button><button class="alt" data-qr-id="relayUri" data-qr-title="SERMAKE-IR-DE">نمایش QR</button></div></div><textarea class="ltr" id="relayUri" readonly rows="4"></textarea></section>
 <section id="config" class="card"><div class="between"><div><h2>پنل و کانفیگ اصلی</h2><p class="muted">برای استفادهٔ روزمره؛ پروفایل‌های بالا فقط برای جداسازی عیب هستند.</p></div><div class="row"><a id="panelLink" class="btn" target="_blank" rel="noopener">باز کردن 3x-ui</a><button id="copyClient">کپی کانفیگ</button><button id="qrClient" class="alt">نمایش QR</button></div></div><textarea id="client" readonly rows="4"></textarea></section>
 <section id="operations" class="card jobbar"><div class="between"><h3>عملیات جاری</h3><span id="jobState" class="pill">آماده</span></div><div id="jobText" class="muted">آماده</div><progress id="progress" max="100" value="0"></progress><p id="jobError" class="bad"></p></section>
@@ -3408,7 +3534,14 @@ function renderLink(w){
   $('#wgStats').textContent=w.rx==null?'':('RX '+fmt(w.rx)+' B  ·  TX '+fmt(w.tx)+' B'+(w.age==null?'':'  ·  '+fmt(w.age)+' s'));
 }
 function renderRelay(p){
-  $('#relayCard').hidden=!p;
+  const u=p?.links,links=$('#splitLinks');
+  $('#splitCard').hidden=!u;
+  $('#relayCard').hidden=!p?.uri;
+  if(!u)links.replaceChildren();
+  else if($('#src-sing-box')?.value!==u['sing-box']){
+    links.innerHTML=[['sing-box','sing_qr','sing-box'],['mihomo','clash_qr','Mihomo'],['xray','xray','Xray']].map(([key,qr,title])=>
+      '<article class="profile"><div class="between"><strong>'+title+'</strong><div class="row"><button data-copy-id="src-'+key+'">کپی نشانی</button><button class="alt" data-qr-id="qr-'+key+'" data-qr-title="SERMAKE-IR-DE · '+title+'">نمایش QR</button><a class="btn" href="'+esc(u[key])+'" download="SERMAKE-IR-DE-'+key+(key==='mihomo'?'.yaml':'.json')+'" rel="noreferrer">دریافت</a></div></div><input hidden id="qr-'+key+'" value="'+esc(u[qr])+'"><textarea readonly class="ltr" rows="2" id="src-'+key+'">'+esc(u[key])+'</textarea></article>').join('');
+  }
   $('#relayUri').value=p?.uri||'';
 }
 function render(d){renderLink(d.wireguard);renderRelay(d.relay);$('#phase').innerHTML=yes(d.phase==='complete');$('#host').textContent=d.hostname;$('#guard').innerHTML=yes(d.origin_guard);$('#tls').innerHTML=yes(d.backend_tls);$('#security').textContent=d.security;$('#version').textContent='SERMAKE '+d.version;$('#panelLink').href=d.panel_url;$('#client').value=d.client_uri;renderSafariLink(d.safari_url);const report=d.device_reports?.[0]||d.last_device_test;$('#deviceReport').value=report?JSON.stringify(report,null,2):'هنوز گزارشی ثبت نشده است.';$('#services').innerHTML=Object.values(d.containers).map(x=>`<div><span class="dot ${x.running?'on':''}"></span> <b>${esc(x.label)}</b><div class="muted ltr">${esc(x.state)}</div></div>`).join('');renderJob(d.job);renderIos(d.ios);renderXhttp(d.xhttp);renderRecommendation(d.recommendation);if(d.last_device_test)renderDevice(d.last_device_test);else $('#deviceResult').innerHTML='<p class="muted">هنوز آزمونی از پنل Safari آیفون دریافت نشده است.</p>'}
@@ -3580,6 +3713,15 @@ class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
                 return self.json_response(404, {"error": "Font unavailable"})
             return self.binary_response(200, "font/woff2", asset.read_bytes())
         if self.is_device_host():
+            if path.startswith("/api/ir-de/"):
+                name = path.removeprefix("/api/ir-de/")
+                if name in RELAY_FORMATS:
+                    body = relay_profile(self.server.state, export=name)
+                    if body:
+                        # JSON flow syntax is also valid YAML. Never cache client material.
+                        content_type = "application/yaml" if name.endswith(".yaml") else "application/json"
+                        return self.binary_response(200, content_type, json.dumps(body, separators=(",", ":")).encode())
+                return self.json_response(404, {"error": "Not found"})
             if path == "/api/device-status":
                 return self.json_response(200, web_device_status_payload(self.server.state, self.server))
             if path == "/api/payload":
