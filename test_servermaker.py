@@ -115,6 +115,51 @@ class RelayProfileTests(unittest.TestCase):
         self.assertEqual(c["rules"][-1],"MATCH,SERMAKE-IR-DE")
         self.assertIn("DOMAIN-SUFFIX,ir,DIRECT",c["rules"])
 
+    def test_explicit_direct_udp_links_and_validation(self):
+        p=self.routed(direct_udp=True)
+        self.assertTrue(p["direct_udp"])
+        self.assertIn("IR-DE-UDP",p["title"])
+        self.assertIn("/api/ir-de/udp/sing-box.json",p["links"]["sing-box"])
+        self.assertIn("#SERMAKE-IR-DE-UDP",p["links"]["sing_qr"])
+        self.assertIn("&name=SERMAKE-IR-DE-UDP",p["links"]["clash_qr"])
+        self.assertIsNone(self.routed(direct_udp=1))
+        self.assertIsNone(self.routed(direct_udp="false"))
+        self.assertIsNone(self.routed(direct_udp=True,split=False))
+        with patch.object(sm,"read_private_text",return_value=json.dumps(self.row())):
+            self.assertIsNone(sm.relay_profile(state(),"xray.json",require_udp=True))
+
+    def test_udp_configs_keep_local_exceptions_and_tls(self):
+        for name in sm.RELAY_FORMATS:
+            cfg=self.routed(name,direct_udp=True)
+            data=json.dumps(cfg)
+            self.assertNotIn(state()["public_ip"],data)
+            self.assertIn("SERMAKE-IR-DE-UDP",data)
+            self.assertIn("192.0.2.0/24",data)
+            self.assertNotIn("UDP,REJECT",data)
+        c=self.routed("sing-box.json",direct_udp=True)
+        self.assertEqual(c["outbounds"][1]["packet_encoding"],"xudp")
+        self.assertFalse(c["outbounds"][1]["tls"]["insecure"])
+        self.assertFalse(any(r.get("action")=="reject" for r in c["route"]["rules"]))
+        self.assertEqual(c["route"]["final"],c["outbounds"][1]["tag"])
+        self.assertIn("ir",c["route"]["rules"][2]["domain_suffix"])
+        self.assertEqual(c["route"]["rules"][2]["outbound"],"local")
+        c=self.routed("xray.json",direct_udp=True)
+        self.assertTrue(c["inbounds"][0]["settings"]["udp"])
+        self.assertEqual(c["outbounds"][0]["protocol"],"vless")
+        self.assertEqual([r["outboundTag"] for r in c["routing"]["rules"]],["local","local"])
+        self.assertIn("geoip:ir",c["routing"]["rules"][1]["ip"])
+        c=self.routed("mihomo.yaml",direct_udp=True)
+        self.assertTrue(c["proxies"][0]["udp"])
+        self.assertEqual(c["proxies"][0]["packet-encoding"],"xudp")
+        self.assertEqual(c["rules"][-1],"MATCH,SERMAKE-IR-DE-UDP")
+        self.assertIn("DOMAIN-SUFFIX,ir,DIRECT",c["rules"])
+
+    def test_proxy_mode_still_blocks_foreign_udp(self):
+        self.assertFalse(self.routed()["direct_udp"])
+        self.assertNotIn("/udp/",self.routed()["links"]["xray"])
+        self.assertIn("NETWORK,UDP,REJECT",self.routed("mihomo.yaml")["rules"])
+        self.assertEqual(self.routed("xray.json")["routing"]["rules"][-1]["outboundTag"],"block")
+
 class WireGuardTests(unittest.TestCase):
     def observe(self, *, probe=True, address="10.1.2.3/32", dev="sm-pair", hs="990",
                 transfer="peer 20 30", ping="3 packets transmitted, 3 received, 0% packet loss"):

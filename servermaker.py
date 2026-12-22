@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.5.1"
+VERSION = "3.6.0"
 WG_LINK = "sm-pair"
 WG_LINK_CONFIG = Path("/etc/wireguard") / (WG_LINK + ".conf")
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
@@ -2962,12 +2962,14 @@ RELAY_LOCAL = ["10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
                "192.168.0.0/16", "::1/128", "fc00::/7", "fe80::/10"]
 
 
-def relay_links(s):
+def relay_links(s, *, direct_udp=False):
     if not (base := safari_test_url(s)):
         return {}
-    out = {k.split(".")[0]: base + "api/ir-de/" + k for k in RELAY_FORMATS}
-    out["sing_qr"] = "sing-box://import-remote-profile?url=" + urllib.parse.quote(out["sing-box"], safe="") + "#SERMAKE-IR-DE"
-    out["clash_qr"] = "clash://install-config?url=" + urllib.parse.quote(out["mihomo"], safe="") + "&name=SERMAKE-IR-DE"
+    path = "api/ir-de/udp/" if direct_udp else "api/ir-de/"
+    tag = "SERMAKE-IR-DE-UDP" if direct_udp else "SERMAKE-IR-DE"
+    out = {k.split(".")[0]: base + path + k for k in RELAY_FORMATS}
+    out["sing_qr"] = "sing-box://import-remote-profile?url=" + urllib.parse.quote(out["sing-box"], safe="") + "#" + tag
+    out["clash_qr"] = "clash://install-config?url=" + urllib.parse.quote(out["mihomo"], safe="") + "&name=" + tag
     return out
 
 
@@ -2985,7 +2987,8 @@ def relay_routes(raw):
 
 def relay_config(r, name):
     """Client-side rules only. No WAN or management endpoints other than the relay."""
-    tag = "SERMAKE-IR-DE"
+    direct_udp = r.get("direct_udp") is True
+    tag = "SERMAKE-IR-DE-UDP" if direct_udp else "SERMAKE-IR-DE"
     entry, port, uid, host, path = (r[k] for k in ("entry", "port", "client_id", "sni", "path"))
     extra = r.get("networks", [])
     if name == "sing-box.json":
@@ -3001,7 +3004,8 @@ def relay_config(r, name):
                  {"ip_is_private": True, **local}, {"rule_set": "geoip-ir", **local}]
         if extra:
             rules.append({"ip_cidr": extra, **local})
-        rules.append({"network": "udp", "action": "reject"})
+        if not direct_udp:
+            rules.append({"network": "udp", "action": "reject"})
         return {
             "log": {"level": "warn"},
             "dns": {"servers": [{"type": "local", "tag": "device"}], "final": "device"},
@@ -3011,10 +3015,17 @@ def relay_config(r, name):
                           {"type": "vless", "tag": tag, "server": entry, "server_port": port, "uuid": uid,
                            "tls": {"enabled": True, "server_name": host, "insecure": False, "alpn": ["http/1.1"]},
                            "transport": {"type": "ws", "path": path, "headers": {"Host": host}},
+                           **({"packet_encoding": "xudp"} if direct_udp else {}),
                            "multiplex": {"enabled": False}}],
             "route": {"auto_detect_interface": True, "default_domain_resolver": "device",
                       "rule_set": sets, "rules": rules, "final": tag}}
     if name == "xray.json":
+        rules = [
+            {"type": "field", "domain": ["domain:" + k for k in RELAY_SUFFIX] + ["geosite:ir"],
+             "outboundTag": "local"},
+            {"type": "field", "ip": ["geoip:ir", *RELAY_LOCAL, *extra], "outboundTag": "local"}]
+        if not direct_udp:
+            rules.append({"type": "field", "network": "udp", "outboundTag": "block"})
         return {
             "log": {"loglevel": "warning"},
             "inbounds": [{"listen": "127.0.0.1", "port": 10828, "protocol": "mixed",
@@ -3028,11 +3039,7 @@ def relay_config(r, name):
                                     "wsSettings": {"host": host, "path": path}}, "mux": {"enabled": False}},
                 {"tag": "local", "protocol": "freedom", "settings": {}},
                 {"tag": "block", "protocol": "blackhole", "settings": {}}],
-            "routing": {"domainStrategy": "IPOnDemand", "rules": [
-                {"type": "field", "domain": ["domain:" + k for k in RELAY_SUFFIX] + ["geosite:ir"],
-                 "outboundTag": "local"},
-                {"type": "field", "ip": ["geoip:ir", *RELAY_LOCAL, *extra], "outboundTag": "local"},
-                {"type": "field", "network": "udp", "outboundTag": "block"}]}}
+            "routing": {"domainStrategy": "IPOnDemand", "rules": rules}}
     if name == "mihomo.yaml":
         entries = [("ir-domains", "domain", "text", "https://github.com/bootmortis/iran-hosted-domains/"
                     "releases/download/202610230802/clash_rules_other.txt"),
@@ -3045,21 +3052,30 @@ def relay_config(r, name):
         rules.extend(["RULE-SET,ir-domains,DIRECT", "RULE-SET,ir-net,DIRECT"])
         for net in RELAY_LOCAL + extra:
             rules.append(("IP-CIDR6," if ":" in net else "IP-CIDR,") + net + ",DIRECT")
+        if not direct_udp:
+            rules.append("NETWORK,UDP,REJECT")
+        rules.append("MATCH," + tag)
         return {"mixed-port": 10828, "allow-lan": False, "bind-address": "127.0.0.1", "mode": "rule",
                 "log-level": "warning", "ipv6": True,
                 "proxies": [{"name": tag, "type": "vless", "server": entry, "port": port, "uuid": uid,
-                             "tls": True, "servername": host, "skip-cert-verify": False, "udp": False,
+                             "tls": True, "servername": host, "skip-cert-verify": False, "udp": direct_udp,
+                             **({"packet-encoding": "xudp"} if direct_udp else {}),
                              "network": "ws", "alpn": ["http/1.1"], "ws-opts": {"path": path, "headers": {"Host": host}}}],
-                "rule-providers": sets, "rules": rules + ["NETWORK,UDP,REJECT", "MATCH," + tag]}
+                "rule-providers": sets, "rules": rules}
     raise ValueError("Unsupported profile format")
 
 
 
-def relay_profile(s, export=None):
+def relay_profile(s, export=None, *, require_udp=False):
     """Expose just the separately provisioned client profile. Never infer a fallback address."""
     try:
         row = json.loads(read_private_text(TOKEN_DIR / "relay.json", 65536))
         if not isinstance(row, dict) or row.get("enabled") is not True:
+            return None
+        direct_udp = row.get("direct_udp", False)
+        if type(direct_udp) is not bool or (require_udp and not direct_udp):
+            return None
+        if direct_udp and row.get("split") is not True:
             return None
         address = row["entry"]
         port = row["port"]
@@ -3090,12 +3106,14 @@ def relay_profile(s, export=None):
         title = "ایران به آلمان · SERMAKE-IR-DE"
         if row.get("split") is True:
             row["networks"] = relay_routes(row.get("networks", []))
-            links = relay_links(s)
+            links = relay_links(s, direct_udp=direct_udp)
+            if direct_udp:
+                title += "-UDP"
             if not links:
                 return None
             if export is not None:
                 return relay_config(row, export)
-            return {"title": title, "links": links}
+            return {"title": title, "links": links, "direct_udp": direct_udp}
         if export is None and "split" not in row:
             return {"title": title, "uri": uri}
         return None
@@ -3349,7 +3367,8 @@ function buttons(kind,key,result){return `<div class="row"><button class="good" 
 function card(title,uri,traffic,kind,key,result,extra=''){const id='c-'+Math.random().toString(16).slice(2),resultUi=kind==='primary'?'':buttons(kind,key,result);return `<article class="profile"><h3>${esc(title)}</h3>${extra}<p style="display:${kind==='primary'?'none':'block'}"><b class="${traffic>0?'ok':'muted'}">${fmt(traffic)} بایت ترافیک احرازشدهٔ Xray</b></p><textarea id="${id}" readonly>${esc(uri)}</textarea><div class="row"><a class="btn" href="${esc(uri)}">بازکردن در برنامه</a><button data-copy="${id}">کپی کانفیگ</button></div>${resultUi}</article>`}
 function splitCard(p){
   const u=p.links;
-  return '<article class="profile"><h3>'+esc(p.title)+'</h3><p>دامنه‌ها و IPهای شناخته‌شدهٔ ایران مستقیم باز می‌شوند. پروفایل کامل را در برنامه وارد کنید و قوانین مسیریابی را روشن نگه دارید.</p><div class="row"><a class="btn" href="'+esc(u.sing_qr)+'">ورود به sing-box</a><a class="btn" href="'+esc(u.clash_qr)+'">ورود به Mihomo</a></div>'+
+  const mode=p.direct_udp?'خروجی مستقیم آلمان با TCP و UDP فعال است. سایت‌های خارجی IP آلمان را می‌بینند. برای تماس، حالت VPN را فعال کنید.':'این نسخه از UDP خارجی پشتیبانی نمی‌کند.';
+  return '<article class="profile"><h3>'+esc(p.title)+'</h3><p>'+mode+'</p><p>دامنه‌ها و IPهای شناخته‌شدهٔ ایران مستقیم باز می‌شوند. پروفایل کامل را در برنامه وارد کنید و قوانین مسیریابی را روشن نگه دارید.</p><div class="row"><a class="btn" href="'+esc(u.sing_qr)+'">ورود به sing-box</a><a class="btn" href="'+esc(u.clash_qr)+'">ورود به Mihomo</a></div>'+
     ['sing-box','mihomo','xray'].map(k=>'<div class="row"><input id="ir-'+k+'" class="ltr" readonly value="'+esc(u[k])+'"><button data-copy="ir-'+k+'">کپی آدرس '+k+'</button></div>').join('')+
     '<p class="muted">نشانی‌ها خصوصی‌اند و به صفحهٔ تست دسترسی می‌دهند. در صورت باز نشدن برنامه، آدرس را به عنوان پروفایل راه دور وارد کنید.</p></article>';
 }
@@ -3504,8 +3523,9 @@ def web_dashboard_html():
 <div id="wgLink" class="notice" hidden><div class="between"><b>ارتباط خصوصی دو سرور · WireGuard</b><span id="wgState"></span></div>
 <p id="wgStats" class="ltr"></p><p class="muted">شمارنده‌ها مربوط به کل تونل بین دو سرور هستند. برای بررسی رفت‌وبرگشت بسته‌ها، آزمایش کامل سرور را اجرا کنید.</p></div><div id="checks"></div></section>
 <section id="splitCard" class="card" hidden>
-<h2>ایران به آلمان · SERMAKE-IR-DE</h2>
-<p>مقصدهای شناخته‌شدهٔ ایرانی مستقیم باز می‌شوند. برای سایر مقصدها از ورودی ایران استفاده می‌شود. در صورت قطع خروجی، اتصال خارجی متوقف می‌شود.</p>
+<h2 id="splitTitle">ایران به آلمان</h2>
+<p id="relayMode"></p>
+<p>مقصدهای شناخته‌شدهٔ ایرانی مستقیم باز می‌شوند. برای سایر مقصدها از ورودی ایران استفاده می‌شود. پروفایل کامل را در حالت مسیریابی خودکار وارد کنید.</p>
 <p class="muted">برای آیفون و اندروید از QR برنامهٔ sing-box استفاده کنید. در ویندوز، پروفایل کامل را با هستهٔ سازگار وارد کنید. برای Xray به فایل‌های GeoIP و GeoSite دارای گروه IR نیاز است. پورت محلی دو قالب دسکتاپ ۱۰۸۲۸ است.</p>
 <div id="splitLinks"></div>
 <p class="muted">آدرس‌ها و QRها خصوصی‌اند و به صفحهٔ آیفون هم دسترسی می‌دهند. آن‌ها را در سرویس‌های تبدیل لینک وارد نکنید.</p>
@@ -3536,11 +3556,13 @@ function renderLink(w){
 function renderRelay(p){
   const u=p?.links,links=$('#splitLinks');
   $('#splitCard').hidden=!u;
+  $('#splitTitle').textContent=p?.title||'';
+  $('#relayMode').textContent=p?.direct_udp?'خروجی مستقیم آلمان · TCP و UDP فعال است. سایت‌های خارجی IP آلمان را می‌بینند. برای تماس روی گوشی، حالت VPN را فعال کنید.':'UDP خارجی در این نسخه بسته است.';
   $('#relayCard').hidden=!p?.uri;
   if(!u)links.replaceChildren();
   else if($('#src-sing-box')?.value!==u['sing-box']){
     links.innerHTML=[['sing-box','sing_qr','sing-box'],['mihomo','clash_qr','Mihomo'],['xray','xray','Xray']].map(([key,qr,title])=>
-      '<article class="profile"><div class="between"><strong>'+title+'</strong><div class="row"><button data-copy-id="src-'+key+'">کپی نشانی</button><button class="alt" data-qr-id="qr-'+key+'" data-qr-title="SERMAKE-IR-DE · '+title+'">نمایش QR</button><a class="btn" href="'+esc(u[key])+'" download="SERMAKE-IR-DE-'+key+(key==='mihomo'?'.yaml':'.json')+'" rel="noreferrer">دریافت</a></div></div><input hidden id="qr-'+key+'" value="'+esc(u[qr])+'"><textarea readonly class="ltr" rows="2" id="src-'+key+'">'+esc(u[key])+'</textarea></article>').join('');
+      '<article class="profile"><div class="between"><strong>'+title+'</strong><div class="row"><button data-copy-id="src-'+key+'">کپی نشانی</button><button class="alt" data-qr-id="qr-'+key+'" data-qr-title="'+esc(p.title)+' · '+title+'">نمایش QR</button><a class="btn" href="'+esc(u[key])+'" download="SERMAKE-IR-DE-'+(p.direct_udp?'UDP-':'')+key+(key==='mihomo'?'.yaml':'.json')+'" rel="noreferrer">دریافت</a></div></div><input hidden id="qr-'+key+'" value="'+esc(u[qr])+'"><textarea readonly class="ltr" rows="2" id="src-'+key+'">'+esc(u[key])+'</textarea></article>').join('');
   }
   $('#relayUri').value=p?.uri||'';
 }
@@ -3715,8 +3737,11 @@ class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
         if self.is_device_host():
             if path.startswith("/api/ir-de/"):
                 name = path.removeprefix("/api/ir-de/")
+                require_udp = name.startswith("udp/")
+                if require_udp:
+                    name = name.removeprefix("udp/")
                 if name in RELAY_FORMATS:
-                    body = relay_profile(self.server.state, export=name)
+                    body = relay_profile(self.server.state, export=name, require_udp=require_udp)
                     if body:
                         # JSON flow syntax is also valid YAML. Never cache client material.
                         content_type = "application/yaml" if name.endswith(".yaml") else "application/json"
