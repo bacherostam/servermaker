@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.6.1"
+VERSION = "3.7.0"
 WG_LINK = "sm-pair"
 WG_LINK_CONFIG = Path("/etc/wireguard") / (WG_LINK + ".conf")
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
@@ -3066,6 +3066,16 @@ def relay_config(r, name):
 
 
 
+def relay_split_configured(uri):
+    """A deployment receipt bound to this exact node, never a live health claim."""
+    try:
+        receipt = json.loads(read_private_text(TOKEN_DIR / "relay-split.json", 1024))
+        return (isinstance(receipt, dict) and receipt.get("enabled") is True
+                and receipt.get("node_sha256") == hashlib.sha256(uri.encode("ascii")).hexdigest())
+    except (OSError, Failure, ValueError, RecursionError):
+        return False
+
+
 def relay_profile(s, export=None, *, require_udp=False):
     """Expose just the separately provisioned client profile. Never infer a fallback address."""
     try:
@@ -3114,7 +3124,8 @@ def relay_profile(s, export=None, *, require_udp=False):
                 return None
             if export is not None:
                 return relay_config(row, export)
-            return {"title": title, "uri": uri, "links": links, "direct_udp": direct_udp}
+            return {"title": title, "uri": uri, "links": links, "direct_udp": direct_udp,
+                    "server_split": relay_split_configured(uri)}
         if export is None and "split" not in row:
             return {"title": title, "uri": uri}
         return None
@@ -3368,7 +3379,10 @@ function card(title,uri,traffic,kind,key,result,extra=''){const id='c-'+Math.ran
 function splitCard(p){
   const u=p.links;
   const mode=p.direct_udp?'برای تماس، حالت VPN و پشتیبانی UDP را روشن کنید. سایت‌های خارجی IP آلمان را می‌بینند.':'این نسخه از UDP خارجی پشتیبانی نمی‌کند.';
-  const note='<span class="pill">VLESS · WS · TLS</span> <span class="pill">Mux خاموش</span><p>'+mode+'</p><p><b>مسیریابی ایران در لینک نیست.</b> قبل از اتصال، دامنه‌های ‎.ir و ‎.ایران و فهرست دامنه‌ها و IPهای ایران را در خود برنامه روی DIRECT بگذارید. وگرنه این ترافیک هم ممکن است از سرورها بگذرد.</p>';
+  const routing=p.server_split
+    ? '<b>مسیریابی ایران روی سرور تنظیم شده است.</b> مقصدهای ‎.ir و ‎.ایران و IPهای شناخته‌شدهٔ ایران از سرور ایران خارج می‌شوند. برای حذف مصرف سرور ایران هم باید در برنامه قانون DIRECT داشته باشید.'
+    : '<b>مسیریابی ایران در لینک نیست.</b> قبل از اتصال، دامنه‌های ‎.ir و ‎.ایران و فهرست دامنه‌ها و IPهای ایران را در خود برنامه روی DIRECT بگذارید. وگرنه این ترافیک هم ممکن است از سرورها بگذرد.';
+  const note='<span class="pill">VLESS · WS · TLS</span> <span class="pill">Mux خاموش</span><p>'+mode+'</p><p>'+routing+'</p>';
   const expanded=$('#fullProfiles')?.open?' open':'';
   return card('اندروید و آیفون · SERMAKE-Mobile',p.uri,0,'primary','relay','not-tested',note)+
     '<details id="fullProfiles" class="profile"'+expanded+'><summary>پیشرفته · پروفایل‌های کامل با قوانین ایران</summary><p>'+esc(p.title)+' · برای برنامه‌هایی که کل پروفایل را در حالت Rule وارد می‌کنند.</p><div class="row"><a class="btn" href="'+esc(u.sing_qr)+'">ورود به sing-box</a><a class="btn" href="'+esc(u.clash_qr)+'">ورود به Mihomo</a></div>'+
@@ -3530,7 +3544,8 @@ def web_dashboard_html():
 <div class="row"><button data-qr-id="relayUri" data-qr-title="Android + iPhone · VLESS">نمایش QR مشترک</button><button class="alt" data-copy-id="relayUri">کپی کانفیگ</button></div></div>
 <p>از داخل برنامه گزینهٔ اسکن QR را بزنید. Mux را خاموش نگه دارید و کد را با دیگران به اشتراک نگذارید.</p>
 <p id="relayMode" hidden></p>
-<p><b>مسیریابی ایران در QR نیست.</b> قبل از اتصال، دامنه‌های ‎.ir و ‎.ایران و فهرست دامنه‌ها و IPهای ایران را در خود برنامه روی DIRECT بگذارید. وگرنه این ترافیک هم ممکن است از سرورها بگذرد.</p>
+<p id="relayLocal"><b>مسیریابی ایران در QR نیست.</b> قبل از اتصال، دامنه‌های ‎.ir و ‎.ایران و فهرست دامنه‌ها و IPهای ایران را در خود برنامه روی DIRECT بگذارید. وگرنه این ترافیک هم ممکن است از سرورها بگذرد.</p>
+<p id="relayServer" hidden><b>مسیریابی ایران روی سرور تنظیم شده است.</b> دامنه‌های ‎.ir و ‎.ایران و IPهای شناخته‌شدهٔ ایران از سرور ایران خارج می‌شوند. این ترافیک از حجم سرور ایران مصرف می‌کند. قانون DIRECT روی دستگاه می‌تواند همین مصرف را هم حذف کند.</p>
 <details><summary>نمایش لینک خصوصی VLESS</summary><textarea class="ltr" id="relayUri" readonly rows="4"></textarea></details>
 <details id="splitCard" hidden>
 <summary>پیشرفته · پروفایل‌های کامل با قوانین ایران</summary>
@@ -3567,6 +3582,8 @@ function renderRelay(p){
   const u=p?.links,links=$('#splitLinks');
   $('#splitCard').hidden=!u;
   $('#relayMode').hidden=!u;
+  $('#relayLocal').hidden=!!p?.server_split;
+  $('#relayServer').hidden=!p?.server_split;
   $('#splitTitle').textContent=p?.title||'';
   $('#relayMode').textContent=p?.direct_udp?'خروجی مستقیم آلمان · TCP و UDP فعال است. سایت‌های خارجی IP آلمان را می‌بینند. برای تماس روی گوشی، حالت VPN را فعال کنید.':'UDP خارجی در این نسخه بسته است.';
   $('#relayCard').hidden=!p?.uri;
