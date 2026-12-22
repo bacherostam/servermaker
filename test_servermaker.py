@@ -77,9 +77,18 @@ class RelayProfileTests(unittest.TestCase):
         with patch.object(sm,"read_private_text",return_value=json.dumps(secret)):
             return sm.relay_profile(s,export=name)
 
-    def test_device_specific_links_only_when_split_enabled(self):
+    def test_single_mobile_node_and_advanced_links(self):
         p=self.routed()
-        self.assertNotIn("uri",p)
+        self.assertEqual(p["uri"],self.routed(direct_udp=True)["uri"])
+        self.assertEqual(p["uri"].count("vless://"),1)
+        self.assertNotIn("sermake-device-",p["uri"])
+        self.assertNotIn(state()["client_uuid"],p["uri"])
+        u=sm.urllib.parse.urlsplit(p["uri"])
+        self.assertEqual((u.scheme,u.username,u.hostname,u.port,u.fragment),
+                         ("vless",self.row()["client_id"],self.row()["entry"],24443,"SERMAKE-Mobile"))
+        self.assertEqual(sm.urllib.parse.parse_qs(u.query,keep_blank_values=True,strict_parsing=True),
+                         dict(encryption=["none"],security=["tls"],type=["ws"],host=[self.row()["sni"]],
+                              sni=[self.row()["sni"]],path=[self.row()["path"]],alpn=["http/1.1"]))
         self.assertEqual(len(p["links"]),5)
         for key in ["sing-box","xray","mihomo"]:
             self.assertTrue(p["links"][key].startswith("https://node.example.com/sermake-device-"))
@@ -90,6 +99,33 @@ class RelayProfileTests(unittest.TestCase):
         self.assertIsNone(self.routed("sing-box.json",split=False))
         self.assertIsNone(self.routed("sing-box.json",networks=["0.0.0.0/0"]))
         self.assertIsNone(self.routed("sing-box.json",enabled=False))
+
+    def test_mobile_qr_tracks_relay_changes_and_preserves_full_profiles(self):
+        s=dict(state(),safari_path="/sermake-device-"+"d"*32+"/")
+        row=dict(self.row(),split=True,direct_udp=True,networks=["192.0.2.0/24"])
+        p=self.routed(direct_udp=True)
+        with patch.object(sm,"read_ios_test",return_value=None), patch.object(sm,"read_xhttp_test",return_value=None), \
+                patch.object(sm,"read_private_text",return_value=json.dumps(row)) as read:
+            allowed=sm.web_allowed_config_uris(s)
+            self.assertIn(p["uri"],allowed)
+            self.assertTrue(set(p["links"].values()).issubset(allowed))
+            self.assertNotIn(p["uri"].replace("security=tls","security=none"),allowed)
+            self.assertNotIn(p["uri"],sm.redact(p["uri"]))
+            for change in (dict(enabled=False),dict(path="/"+"v"*36),dict(networks=["0.0.0.0/0"])):
+                read.return_value=json.dumps(dict(row,**change))
+                self.assertNotIn(p["uri"],sm.web_allowed_config_uris(s))
+
+    def test_mobile_ui_separates_the_node_from_optional_routing(self):
+        dashboard=sm.web_dashboard_html()
+        phone=sm.safari_test_html()
+        self.assertEqual(dashboard.count('data-qr-id="relayUri"'),1)
+        self.assertLess(dashboard.index('data-qr-id="relayUri"'),dashboard.index('<details id="splitCard"'))
+        self.assertIn("$('#relayUri').value=p?.uri",dashboard)
+        self.assertIn("SERMAKE-Mobile',p.uri",phone)
+        self.assertIn('<details id="fullProfiles"',phone)
+        for html in (dashboard,phone):
+            self.assertIn("مسیریابی ایران",html)
+            self.assertIn("DIRECT",html)
 
     def test_tun_uses_local_rules_before_remote_and_no_tls_optout(self):
         c=self.routed("sing-box.json")

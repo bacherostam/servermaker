@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.6.0"
+VERSION = "3.6.1"
 WG_LINK = "sm-pair"
 WG_LINK_CONFIG = Path("/etc/wireguard") / (WG_LINK + ".conf")
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
@@ -3101,7 +3101,8 @@ def relay_profile(s, export=None, *, require_udp=False):
         query = urllib.parse.urlencode({"encryption": "none", "security": "tls",
                                         "sni": host, "type": "ws", "host": host,
                                         "path": path, "alpn": "http/1.1"})
-        uri = f"vless://{secret}@{entry}:{port}?{query}#SERMAKE-IR-DE"
+        name = "SERMAKE-Mobile" if row.get("split") is True else "SERMAKE-IR-DE"
+        uri = f"vless://{secret}@{entry}:{port}?{query}#{name}"
         REDACTIONS.update((secret, address, path, uri))
         title = "ایران به آلمان · SERMAKE-IR-DE"
         if row.get("split") is True:
@@ -3113,7 +3114,7 @@ def relay_profile(s, export=None, *, require_udp=False):
                 return None
             if export is not None:
                 return relay_config(row, export)
-            return {"title": title, "links": links, "direct_udp": direct_udp}
+            return {"title": title, "uri": uri, "links": links, "direct_udp": direct_udp}
         if export is None and "split" not in row:
             return {"title": title, "uri": uri}
         return None
@@ -3124,10 +3125,9 @@ def relay_profile(s, export=None, *, require_udp=False):
 def web_allowed_config_uris(s):
     values = {client_uri(s)}
     if relay := relay_profile(s):
+        values.add(relay["uri"])
         if "links" in relay:
             values.update(relay["links"].values())
-        else:
-            values.add(relay["uri"])
     if safari_url := safari_test_url(s):
         values.add(safari_url)
     ios = read_ios_test()
@@ -3362,15 +3362,18 @@ async function api(path,opt={}){
     throw Error(controller.signal.aborted?'پاسخ سرور در ۱۲ ثانیه نرسید.':'ارتباط با سرور برقرار نشد.');
   }finally{clearTimeout(timer)}
 }
-async function copy(v){try{await navigator.clipboard.writeText(v);toast('در کلیپ‌بورد آیفون کپی شد.')}catch(e){toast('متن کانفیگ را لمس و Copy کن.')}}
+async function copy(v){try{await navigator.clipboard.writeText(v);toast('کانفیگ کپی شد.')}catch(e){toast('متن کانفیگ را لمس و Copy کن.')}}
 function buttons(kind,key,result){return `<div class="row"><button class="good" data-result="works" data-kind="${kind}" data-key="${esc(key)}">پایدار بود</button><button class="warn" data-result="unstable" data-kind="${kind}" data-key="${esc(key)}">ناپایدار بود</button><button class="bad" data-result="fails" data-kind="${kind}" data-key="${esc(key)}">کار نکرد</button></div><p class="muted">نتیجهٔ ثبت‌شده: ${esc(({works:'پایدار',unstable:'ناپایدار',fails:'ناموفق','not-tested':'هنوز ثبت نشده'})[result]||result)}</p>`}
 function card(title,uri,traffic,kind,key,result,extra=''){const id='c-'+Math.random().toString(16).slice(2),resultUi=kind==='primary'?'':buttons(kind,key,result);return `<article class="profile"><h3>${esc(title)}</h3>${extra}<p style="display:${kind==='primary'?'none':'block'}"><b class="${traffic>0?'ok':'muted'}">${fmt(traffic)} بایت ترافیک احرازشدهٔ Xray</b></p><textarea id="${id}" readonly>${esc(uri)}</textarea><div class="row"><a class="btn" href="${esc(uri)}">بازکردن در برنامه</a><button data-copy="${id}">کپی کانفیگ</button></div>${resultUi}</article>`}
 function splitCard(p){
   const u=p.links;
-  const mode=p.direct_udp?'خروجی مستقیم آلمان با TCP و UDP فعال است. سایت‌های خارجی IP آلمان را می‌بینند. برای تماس، حالت VPN را فعال کنید.':'این نسخه از UDP خارجی پشتیبانی نمی‌کند.';
-  return '<article class="profile"><h3>'+esc(p.title)+'</h3><p>'+mode+'</p><p>دامنه‌ها و IPهای شناخته‌شدهٔ ایران مستقیم باز می‌شوند. پروفایل کامل را در برنامه وارد کنید و قوانین مسیریابی را روشن نگه دارید.</p><div class="row"><a class="btn" href="'+esc(u.sing_qr)+'">ورود به sing-box</a><a class="btn" href="'+esc(u.clash_qr)+'">ورود به Mihomo</a></div>'+
+  const mode=p.direct_udp?'برای تماس، حالت VPN و پشتیبانی UDP را روشن کنید. سایت‌های خارجی IP آلمان را می‌بینند.':'این نسخه از UDP خارجی پشتیبانی نمی‌کند.';
+  const note='<span class="pill">VLESS · WS · TLS</span> <span class="pill">Mux خاموش</span><p>'+mode+'</p><p><b>مسیریابی ایران در لینک نیست.</b> قبل از اتصال، دامنه‌های ‎.ir و ‎.ایران و فهرست دامنه‌ها و IPهای ایران را در خود برنامه روی DIRECT بگذارید. وگرنه این ترافیک هم ممکن است از سرورها بگذرد.</p>';
+  const expanded=$('#fullProfiles')?.open?' open':'';
+  return card('اندروید و آیفون · SERMAKE-Mobile',p.uri,0,'primary','relay','not-tested',note)+
+    '<details id="fullProfiles" class="profile"'+expanded+'><summary>پیشرفته · پروفایل‌های کامل با قوانین ایران</summary><p>'+esc(p.title)+' · برای برنامه‌هایی که کل پروفایل را در حالت Rule وارد می‌کنند.</p><div class="row"><a class="btn" href="'+esc(u.sing_qr)+'">ورود به sing-box</a><a class="btn" href="'+esc(u.clash_qr)+'">ورود به Mihomo</a></div>'+
     ['sing-box','mihomo','xray'].map(k=>'<div class="row"><input id="ir-'+k+'" class="ltr" readonly value="'+esc(u[k])+'"><button data-copy="ir-'+k+'">کپی آدرس '+k+'</button></div>').join('')+
-    '<p class="muted">نشانی‌ها خصوصی‌اند و به صفحهٔ تست دسترسی می‌دهند. در صورت باز نشدن برنامه، آدرس را به عنوان پروفایل راه دور وارد کنید.</p></article>';
+    '<p class="muted">نشانی‌ها خصوصی‌اند و به صفحهٔ تست دسترسی می‌دهند. در صورت باز نشدن برنامه، آدرس را به عنوان پروفایل راه دور وارد کنید.</p></details>';
 }
 function render(d){state=d;$('#updated').textContent=d.updated||'-';let html=card(d.primary.title,d.primary.uri,0,'primary','primary','not-tested','<span class="pill">استفادهٔ روزمره</span>');if(d.relay?.links)html=splitCard(d.relay)+html;else if(d.relay)html+=card(d.relay.title,d.relay.uri,0,'primary','relay','not-tested','<span class="pill">ورودی مستقل ایران · Mux خاموش</span>');if(d.ios)html+=d.ios.profiles.map(p=>card(p.title,p.uri,p.traffic.total,'ios',p.key,p.result,`<span class="pill">MTU ${esc(p.mtu)}</span> <span class="pill">Mux خاموش</span>`)).join('');if(d.xhttp)html+=card('XHTTP آیفون · H2 packet-up',d.xhttp.ios_uri,d.xhttp.traffic.total,'xhttp','ios-h2',d.xhttp.result,'<span class="pill">MTU 1280</span> <span class="pill">Mux خاموش</span>');$('#configs').innerHTML=html;if(d.last_device_test)renderResult(d.last_device_test)}
 async function load(){
@@ -3522,15 +3525,22 @@ def web_dashboard_html():
 <section id="server" class="card"><div class="between"><div><h2>سلامت سرور و Cloudflare</h2><p class="muted">TLS، دادهٔ VLESS، کانتینرها و Origin Guard بدون تغییر تنظیمات بررسی می‌شوند.</p></div><button data-job="server">اجرای آزمایش کامل سرور</button></div><div id="services" class="metric"></div>
 <div id="wgLink" class="notice" hidden><div class="between"><b>ارتباط خصوصی دو سرور · WireGuard</b><span id="wgState"></span></div>
 <p id="wgStats" class="ltr"></p><p class="muted">شمارنده‌ها مربوط به کل تونل بین دو سرور هستند. برای بررسی رفت‌وبرگشت بسته‌ها، آزمایش کامل سرور را اجرا کنید.</p></div><div id="checks"></div></section>
-<section id="splitCard" class="card" hidden>
-<h2 id="splitTitle">ایران به آلمان</h2>
-<p id="relayMode"></p>
-<p>مقصدهای شناخته‌شدهٔ ایرانی مستقیم باز می‌شوند. برای سایر مقصدها از ورودی ایران استفاده می‌شود. پروفایل کامل را در حالت مسیریابی خودکار وارد کنید.</p>
-<p class="muted">برای آیفون و اندروید از QR برنامهٔ sing-box استفاده کنید. در ویندوز، پروفایل کامل را با هستهٔ سازگار وارد کنید. برای Xray به فایل‌های GeoIP و GeoSite دارای گروه IR نیاز است. پورت محلی دو قالب دسکتاپ ۱۰۸۲۸ است.</p>
+<section id="relayCard" class="card" hidden>
+<div class="between"><div><h2>کانفیگ مشترک اندروید و آیفون</h2><p class="muted">ایران به آلمان · VLESS · WebSocket · TLS</p></div>
+<div class="row"><button data-qr-id="relayUri" data-qr-title="Android + iPhone · VLESS">نمایش QR مشترک</button><button class="alt" data-copy-id="relayUri">کپی کانفیگ</button></div></div>
+<p>از داخل برنامه گزینهٔ اسکن QR را بزنید. Mux را خاموش نگه دارید و کد را با دیگران به اشتراک نگذارید.</p>
+<p id="relayMode" hidden></p>
+<p><b>مسیریابی ایران در QR نیست.</b> قبل از اتصال، دامنه‌های ‎.ir و ‎.ایران و فهرست دامنه‌ها و IPهای ایران را در خود برنامه روی DIRECT بگذارید. وگرنه این ترافیک هم ممکن است از سرورها بگذرد.</p>
+<details><summary>نمایش لینک خصوصی VLESS</summary><textarea class="ltr" id="relayUri" readonly rows="4"></textarea></details>
+<details id="splitCard" hidden>
+<summary>پیشرفته · پروفایل‌های کامل با قوانین ایران</summary>
+<h3 id="splitTitle">ایران به آلمان</h3>
+<p>پروفایل کامل را در حالت Rule وارد کنید تا مقصدهای شناخته‌شدهٔ ایرانی مستقیم باز شوند.</p>
+<p class="muted">برای Xray به فایل‌های GeoIP و GeoSite دارای گروه IR نیاز است. پورت محلی دو قالب دسکتاپ ۱۰۸۲۸ است.</p>
 <div id="splitLinks"></div>
 <p class="muted">آدرس‌ها و QRها خصوصی‌اند و به صفحهٔ آیفون هم دسترسی می‌دهند. آن‌ها را در سرویس‌های تبدیل لینک وارد نکنید.</p>
+</details>
 </section>
-<section id="relayCard" class="card" hidden><div class="between"><div><h2>ایران به آلمان · SERMAKE-IR-DE</h2><p class="muted">ورودی مستقل ایران با TLS و WebSocket. در برنامهٔ آیفون Mux را خاموش کنید.</p></div><div class="row"><button data-copy-id="relayUri">کپی کانفیگ</button><button class="alt" data-qr-id="relayUri" data-qr-title="SERMAKE-IR-DE">نمایش QR</button></div></div><textarea class="ltr" id="relayUri" readonly rows="4"></textarea></section>
 <section id="config" class="card"><div class="between"><div><h2>پنل و کانفیگ اصلی</h2><p class="muted">برای استفادهٔ روزمره؛ پروفایل‌های بالا فقط برای جداسازی عیب هستند.</p></div><div class="row"><a id="panelLink" class="btn" target="_blank" rel="noopener">باز کردن 3x-ui</a><button id="copyClient">کپی کانفیگ</button><button id="qrClient" class="alt">نمایش QR</button></div></div><textarea id="client" readonly rows="4"></textarea></section>
 <section id="operations" class="card jobbar"><div class="between"><h3>عملیات جاری</h3><span id="jobState" class="pill">آماده</span></div><div id="jobText" class="muted">آماده</div><progress id="progress" max="100" value="0"></progress><p id="jobError" class="bad"></p></section>
 </div></section></div><div id="toast"></div><div id="qrModal" class="modal"><div class="modalbox"><div class="between"><h2 id="qrTitle">QR کانفیگ</h2><button id="closeQr" class="alt">بستن</button></div><img id="qrImage" alt="QR کانفیگ"><p class="muted">با اسکنر داخلی برنامهٔ کلاینت اسکن کنید؛ دوربین معمولی ممکن است لینک VLESS را باز نکند.</p></div></div>
@@ -3556,6 +3566,7 @@ function renderLink(w){
 function renderRelay(p){
   const u=p?.links,links=$('#splitLinks');
   $('#splitCard').hidden=!u;
+  $('#relayMode').hidden=!u;
   $('#splitTitle').textContent=p?.title||'';
   $('#relayMode').textContent=p?.direct_udp?'خروجی مستقیم آلمان · TCP و UDP فعال است. سایت‌های خارجی IP آلمان را می‌بینند. برای تماس روی گوشی، حالت VPN را فعال کنید.':'UDP خارجی در این نسخه بسته است.';
   $('#relayCard').hidden=!p?.uri;
