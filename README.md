@@ -120,6 +120,8 @@ Version 3.1.1 restarts the persistent web daemon after every install or update i
 
 Version 3.1.2 lets a web operation safely take over a verified SERMAKE terminal session that is merely waiting at an idle prompt. The existing pidfd-protected handoff still refuses to terminate a busy maintenance task, a pending SSH-security transaction, or an unrelated process, eliminating false “another operation” failures without weakening concurrency safety.
 
+Version 3.1.3 replaces the dashboard installer’s fragile translated-text assertion with a stable machine-readable `/healthz` readiness contract. The end-to-end NPM/HTTPS check now retries through daemon and reverse-proxy restart races and requires the exact running SERMAKE version before committing dashboard readiness.
+
 ### Repair, update and cleanup
 
 - **Reinstall / repair:** pulls the pinned images and recreates only the managed containers, retaining configuration, databases, clients, passwords and certificates. Brief interruption is expected.

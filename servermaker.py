@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.1.2"
+VERSION = "3.1.3"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -3001,6 +3001,10 @@ class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if path == "/healthz":
+            # Stable machine-readable readiness contract.  Never couple
+            # deployment health to translated or redesigned page text.
+            return self.json_response(200, {"ok": True, "version": VERSION})
         if path.startswith("/assets/"):
             name = path.removeprefix("/assets/")
             if name not in WEB_FONT_ASSETS:
@@ -3286,10 +3290,18 @@ def ensure_web_dashboard(s):
         npm_call(f"/nginx/proxy-hosts/{row['id']}", token, "PUT", {"advanced_config": target})
     compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
     host = fqdn(s["panel"])
-    page = run("curl", "--fail", "--silent", "--show-error", "--max-time", "10",
-               "--noproxy", "*", "--resolve", f"{host}:443:127.0.0.1",
-               f"https://{host}{web_dashboard_path(s)}", capture=True, quiet=True)
-    require("مدیریت سرور و آزمایش اتصال" in page, "SERMAKE web dashboard HTTPS check failed.")
+    def https_ready():
+        raw = run("curl", "--fail", "--silent", "--show-error", "--max-time", "10",
+                  "--noproxy", "*", "--resolve", f"{host}:443:127.0.0.1",
+                  f"https://{host}{web_dashboard_path(s)}healthz", capture=True, quiet=True)
+        try:
+            health = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise Failure("SERMAKE web dashboard returned invalid health data.") from exc
+        require(health == {"ok": True, "version": VERSION},
+                "SERMAKE web dashboard version is not ready.")
+        return True
+    wait_for("SERMAKE web dashboard HTTPS", https_ready, seconds=45)
     s["web_ready"] = True
     save_state(s)
     write_results(s)

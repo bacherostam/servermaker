@@ -1507,6 +1507,13 @@ class WebDashboardTests(unittest.TestCase):
                                            body={"kind":"server"})[0],202)
             worker.return_value.start.assert_called_once()
 
+    def test_dashboard_health_is_machine_readable_and_does_not_require_login(self):
+        server=self.server()
+        code,headers,body=self.exchange(server,"GET","/healthz")
+        self.assertEqual(code,200)
+        self.assertEqual(headers["Cache-Control"],"no-store, max-age=0")
+        self.assertEqual(json.loads(body),{"ok":True,"version":sm.VERSION})
+
     def test_dashboard_service_has_no_tcp_listener(self):
         unit=sm.web_service_text()
         self.assertIn("--web-daemon",unit)
@@ -1526,6 +1533,13 @@ class WebDashboardTests(unittest.TestCase):
         source=inspect.getsource(sm.web_operation_lock)
         self.assertIn("replace_previous_session(lock, timeout=8)",source)
         self.assertIn("یک عملیات واقعی SERMAKE هنوز در حال اجراست",source)
+
+    def test_dashboard_readiness_does_not_depend_on_persian_page_copy(self):
+        import inspect
+        source=inspect.getsource(sm.ensure_web_dashboard)
+        self.assertIn('web_dashboard_path(s)}healthz',source)
+        self.assertIn('wait_for("SERMAKE web dashboard HTTPS", https_ready',source)
+        self.assertNotIn('"مدیریت سرور و آزمایش اتصال" in page',source)
 
     def test_dashboard_is_vazirmatn_rtl_and_iphone_first(self):
         page=sm.web_dashboard_html()
