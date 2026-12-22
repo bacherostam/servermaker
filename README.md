@@ -130,6 +130,10 @@ Version 3.3.0 separates the authenticated laptop dashboard from a passwordless p
 
 Version 3.3.1 fixes upgrades from installations with an existing web dashboard and no Safari test path. The installer writes existing credentials, creates the Safari route, and checks its HTTPS health before adding the device URL to the credentials file.
 
+Version 3.3.2 checks the verified source version against the bootstrap and logs the executed Python file's SHA-256. A matching but stale bootstrap and source can still identify an older release. Check the logged digest against the intended commit. An interrupted upgrade can recover a missing or invalid device capability from an exact managed NPM configuration. Ambiguous or custom routes require inspection. A retry preserves existing test outcomes when the transport stays unchanged.
+
+Choose the network and VPN state on the phone for each run. Each of four 256 KiB downloads has a 15-second deadline. Partial bytes appear in the attempt records. The WebSocket test has a 30-second deadline. The report distinguishes a requested close, a local deadline and a close observed before the page requested one. Code 1006 alone cannot locate a fault. A browser report does not prove use of a specific tunnel. Compare isolated client counters before and after a separate transfer.
+
 ### Repair, update and cleanup
 
 - **Reinstall / repair:** pulls the pinned images and recreates only the managed containers, retaining configuration, databases, clients, passwords and certificates. Brief interruption is expected.

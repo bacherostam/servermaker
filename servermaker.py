@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.3.1"
+VERSION = "3.3.2"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -369,7 +369,7 @@ def start_log():
     fd, filename = tempfile.mkstemp(prefix=datetime.datetime.now().strftime("%Y%m%d-%H%M%S-"), suffix=".log", dir=LOG_DIR)
     os.close(fd)
     LOG_FILE = Path(filename)
-    log("SERMAKE " + VERSION)
+    log("SERMAKE " + VERSION + " SHA256 " + hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
 
 
 def redact(value):
@@ -2079,6 +2079,35 @@ def client_proxy_config(s, *, include_safari=True):
             + (safari_test_route(s) if include_safari else ""))
 
 
+def recover_safari_path(s):
+    """Reconcile interrupted upgrades before rendering any client route or result."""
+    value = s.get("safari_path")
+    if isinstance(value, str) and re.fullmatch(r"/sermake-device-[a-f0-9]{32}/", value):
+        return
+    if not s.get("web_enabled") and not s.get("web_ready") and value in (None, ""):
+        return
+    rows = [r for r in npm_call("/nginx/proxy-hosts", npm_auth(s))
+            if s["proxy"] in r.get("domain_names", [])]
+    require(len(rows) == 1, "Could not uniquely identify the managed client proxy.")
+    row = rows[0]
+    require(row.get("domain_names") == [s["proxy"]] and row.get("enabled")
+            and row.get("allow_websocket_upgrade") and row.get("forward_scheme") == "https"
+            and row.get("forward_host") == "xui" and row.get("forward_port") == INBOUND_PORT,
+            "Cannot recover Safari state from an unmanaged client proxy.")
+    config = row.get("advanced_config") or ""
+    paths = re.findall(r"\nlocation \^~ (/sermake-device-[a-f0-9]{32}/) \{\n", config)
+    if not paths and "/sermake-device-" not in config and value in (None, ""):
+        return  # Pre-device installation. Generate only during dashboard setup.
+    require(len(paths) == 1, "Cannot recover a unique managed Safari test path.")
+    candidate = dict(s, web_enabled=True, safari_path=paths[0])
+    xhttp = read_xhttp_test()
+    expected = xhttp_proxy_config(candidate, xhttp) if xhttp else client_proxy_config(candidate)
+    require(config == expected, "Refusing to recover Safari state from a custom route.")
+    s.update(web_enabled=True, safari_path=paths[0])
+    register_secrets(s)
+    save_state(s)
+
+
 def panel_proxy_config(s):
     return upstream_tls_config(s, PANEL_PORT) + web_dashboard_route(s)
 
@@ -2111,7 +2140,7 @@ def mobile_xray_upgrade(s):
         ws = dict(transport["wsSettings"])
         require(not ws.get("acceptProxyProtocol"), "Custom PROXY protocol enabled; inspect manually.")
         if ws.get("heartbeatPeriod") == 30:
-            return
+            return False
         require(ws.get("heartbeatPeriod") in (0, None), "Custom WebSocket heartbeat; inspect manually.")
         old = dict(inbound)
         for key in ("settings", "streamSettings", "sniffing"):
@@ -2127,6 +2156,7 @@ def mobile_xray_upgrade(s):
                 "3x-ui did not persist the WebSocket heartbeat.")
         compose("restart", "xui", quiet=True)
         wait_for("WebSocket after Xray update", lambda: verify_origin(s), seconds=90)
+        return True
     except (Failure, OSError, ValueError, StopIteration, KeyboardInterrupt):
         if changed and old:
             try:
@@ -2164,7 +2194,7 @@ def mobile_proxy_upgrade(s):
                     and row.get("forward_port") == INBOUND_PORT and row.get("forward_scheme") == "https"
                     and row.get("allow_websocket_upgrade") and row.get("enabled"),
                     f"Client proxy differs from managed settings: {name}")
-            target = client_proxy_config(s)
+            target = client_proxy_config(s, include_safari=d is s)
             old = row.get("advanced_config")
             if (old == target or old in active_xhttp_configs
                     or managed_xhttp_proxy_config(s, old)
@@ -2185,6 +2215,7 @@ def mobile_proxy_upgrade(s):
             require(npm_call(path, token).get("advanced_config") == target, "NPM did not save mobile proxy settings.")
         compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
         wait_for("local origin after mobile proxy update", lambda: verify_origin(s), seconds=60)
+        return bool(changes)
     except (Failure, OSError, KeyboardInterrupt) as exc:
         for path, old in reversed(changes):
             try:
@@ -2638,8 +2669,8 @@ def web_device_result_read():
                 and all(type(value.get(k)) in (int, float) for k in
                         ("bytes", "http_ms", "echoes", "rtt_ms", "close_code")),
                 "Saved iPhone browser result is invalid.")
-        return value
-    except (Failure, ValueError, OSError):
+        return web_device_report(value)
+    except (Failure, KeyError, TypeError, ValueError, OverflowError, OSError):
         return None
 
 
@@ -2651,12 +2682,16 @@ def web_device_reports_read():
         require(isinstance(value, list) and len(value) <= 20
                 and all(isinstance(item, dict) and item.get("schema") == 2
                         for item in value), "Saved Safari report history is invalid.")
-        return value
-    except (Failure, ValueError, OSError):
+        return [web_device_report(item) for item in value]
+    except (Failure, KeyError, TypeError, ValueError, OverflowError, OSError):
         return []
 
 
-def web_device_result_write(value):
+def web_device_report(value):
+    """Keep arbitrary strings (including capability URLs in fetch errors) out of reports."""
+    def choice(text, allowed, default="unknown"):
+        return text if isinstance(text, str) and text in allowed else default
+
     attempts = []
     for item in value.get("http_attempts", [])[:4]:
         if not isinstance(item, dict):
@@ -2665,31 +2700,44 @@ def web_device_result_write(value):
             "status": max(0, min(599, int(item.get("status") or 0))),
             "bytes": max(0, min(4 * 1024 * 1024, int(item.get("bytes") or 0))),
             "ms": max(0, min(120000, int(item.get("ms") or 0))),
-            "error": str(item.get("error") or "")[:120],
+            "error": choice(item.get("error") or "", ("", "timeout", "network", "http",
+                                                        "length", "aborted"), "network"),
         })
     connection = value.get("connection") if isinstance(value.get("connection"), dict) else {}
     result = {
         "schema": 2,
-        "recorded": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "ua": str(value.get("ua") or "")[:500],
+        "recorded": str(value.get("recorded", "")) if re.fullmatch(
+            r"[0-9T.:+Z-]{10,40}", str(value.get("recorded", ""))) else "",
+        "ua": next((name for name in ("iPhone", "iPad", "Android", "Windows", "Macintosh")
+                    if name in str(value.get("ua"))), "other"),
+        "network": choice(value.get("network"), ("wifi", "lte", "5g", "cellular", "other")),
+        "vpn": choice(value.get("vpn"), ("off", "on")),
         "bytes": int(value["bytes"]), "http_ms": int(value["http_ms"]),
         "http_errors": int(value.get("http_errors") or 0),
         "echoes": int(value["echoes"]), "rtt_ms": int(value["rtt_ms"]),
         "close_code": int(value["close_code"]), "clean": bool(value.get("clean")),
         "duration_ms": int(value.get("duration_ms") or 0), "ok": bool(value["ok"]),
         "online": bool(value.get("online", True)),
-        "visibility": str(value.get("visibility") or "")[:32],
+        "visibility": choice(value.get("visibility"), ("visible", "hidden", "prerender")),
         "http_attempts": attempts,
         "ws_opened": bool(value.get("ws_opened")),
+        "ws_sent": max(0, min(20, int(value.get("ws_sent") or 0))),
+        "ws_end": choice(value.get("ws_end"), ("complete", "deadline", "remote", "open-error", "send-error")),
         "ws_errors": max(0, min(20, int(value.get("ws_errors") or 0))),
         "connection": {
-            "type": str(connection.get("type") or "")[:32],
-            "effectiveType": str(connection.get("effectiveType") or "")[:32],
+            "type": choice(connection.get("type"), ("wifi", "cellular", "ethernet", "none")),
+            "effectiveType": choice(connection.get("effectiveType"), ("slow-2g", "2g", "3g", "4g")),
             "downlink": connection.get("downlink") if type(connection.get("downlink")) in (int, float) else None,
             "rtt": connection.get("rtt") if type(connection.get("rtt")) in (int, float) else None,
             "saveData": bool(connection.get("saveData")),
         },
     }
+    return result
+
+
+def web_device_result_write(value):
+    result = web_device_report(value)
+    result["recorded"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     atomic_text(WEB_DEVICE_RESULT, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     history = [result] + [item for item in web_device_reports_read()
                           if item.get("recorded") != result["recorded"]]
@@ -2801,7 +2849,7 @@ def web_ios_payload(s):
 def web_recommendation(device, ios, xhttp):
     if not device:
         return {"code": "browser-first", "tone": "info", "title": "ابتدا آزمون واقعی آیفون را اجرا کنید",
-                "detail": "پنل جداگانهٔ Safari را با QR روی آیفون باز کنید و آزمون ۲۵ ثانیه‌ای را تا پایان باز نگه دارید؛ گزارش خودکار اینجا ثبت می‌شود."}
+                "detail": "پنل جداگانهٔ Safari را با QR روی آیفون باز کنید و آزمون را تا پایان باز نگه دارید؛ گزارش خودکار اینجا ثبت می‌شود."}
     payload_size = 262144
     https_ok = min(4, int(device.get("bytes", 0) or 0) // payload_size)
     https_errors = int(device.get("http_errors", 0) or 0)
@@ -3049,24 +3097,127 @@ def safari_test_html():
 @font-face{font-family:Vazirmatn;src:url('assets/vazirmatn-arabic-700-normal.woff2') format('woff2');font-weight:700 900;font-display:swap}
 @font-face{font-family:Vazirmatn;src:url('assets/vazirmatn-latin-400-normal.woff2') format('woff2');font-weight:400;font-display:swap;unicode-range:U+0000-024F}
 :root{color-scheme:dark;--bg:#06101d;--card:#10213a;--line:#29496e;--cyan:#37ccfa;--green:#32d39a;--red:#ff6687;--amber:#f7b64f;--muted:#a9bdd3;--text:#f2f8ff}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 85% -5%,#234d7b,var(--bg) 42%);color:var(--text);font-family:Vazirmatn,Tahoma,sans-serif;line-height:1.75;min-height:100vh}.shell{max-width:760px;margin:auto;padding:20px 13px 70px}.brand{direction:ltr;letter-spacing:5px;font-weight:900;font-size:23px}.muted{color:var(--muted)}.card{background:linear-gradient(145deg,#132846,var(--card));border:1px solid var(--line);border-radius:20px;padding:18px;margin:14px 0;box-shadow:0 18px 50px #0005}h1{font-size:25px;line-height:1.5}h2{font-size:20px}h3{font-size:17px}h1,h2,h3,p{margin-top:0}.pill{display:inline-block;background:#193653;border-radius:999px;padding:4px 10px;font-size:13px}.ok{color:var(--green)}.bad{color:var(--red)}.warn{color:var(--amber)}button,a.btn{font:inherit;border:0;border-radius:13px;padding:12px 15px;background:var(--cyan);color:#03283a;font-weight:800;text-decoration:none;display:inline-flex;justify-content:center;align-items:center;margin:3px;cursor:pointer}button.good{background:#08775f;color:#fff}button.warn{background:#8b5813;color:#fff}button.bad{background:#8c2038;color:#fff}.row{display:flex;flex-wrap:wrap;gap:6px}.row>*{flex:1 1 145px}.profile{border:1px solid var(--line);border-radius:16px;background:#081829;padding:14px;margin:11px 0}textarea{width:100%;min-height:92px;background:#04101d;color:#d4edff;border:1px solid var(--line);border-radius:11px;padding:11px;direction:ltr;text-align:left;word-break:break-all;resize:vertical;font:13px ui-monospace,monospace}.metric{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.metric>div{background:#071522;border:1px solid #24415f;border-radius:12px;padding:10px}.ltr{direction:ltr;text-align:left}progress{width:100%;height:14px;accent-color:var(--cyan)}#toast{position:fixed;bottom:15px;left:15px;right:15px;background:#183655;border:1px solid #4d779d;padding:13px;border-radius:13px;display:none;z-index:5}@media(max-width:520px){.metric{grid-template-columns:1fr}button,a.btn{width:100%;margin:3px 0}.card{padding:16px}}
-</style><main class="shell"><div class="brand">SERMAKE</div><p class="muted">آزمایش فیزیکی آیفون · بدون ورود به پنل مدیریت</p>
-<section class="card"><span class="pill">مرحلهٔ ۱</span><h1>آزمون مستقیم Safari</h1><p class="muted">چهار درخواست HTTPS و بیست رفت‌وبرگشت WebSocket از همین آیفون اجرا و گزارش کامل آن خودکار در پنل مدیریتی ذخیره می‌شود.</p><button id="runTest">شروع آزمون ۲۵ ثانیه‌ای</button><progress id="testProgress" max="24" value="0"></progress><p id="testLive" class="muted">آماده</p><div id="testResult"></div></section>
+select{font:inherit;background:#10213a;color:white;padding:.6em;border:1px solid #547297;border-radius:8px}button[hidden]{display:none}</style><main class="shell"><div class="brand">SERMAKE</div><p class="muted">آزمایش فیزیکی آیفون · بدون ورود به پنل مدیریت</p>
+<section class="card"><span class="pill">مرحلهٔ ۱</span><h1>آزمون مسیر Safari</h1><p class="muted">چهار درخواست HTTPS و بیست رفت‌وبرگشت WebSocket از همین آیفون اجرا و گزارش کامل آن خودکار در پنل مدیریتی ذخیره می‌شود.</p><div class="row"><label>شبکه <select id="network"><option value="unknown">نامشخص</option><option value="wifi">Wi-Fi</option><option value="lte">LTE</option><option value="5g">5G</option><option value="cellular">داده تلفن</option></select></label>
+<label>VPN <select id="vpn"><option value="unknown">نامشخص</option><option value="off">خاموش</option><option value="on">روشن</option></select></label></div>
+<p class="muted">شبکه و وضعیت VPN را انتخاب کنید. صفحه را تا پایان آزمون (حداکثر ۹۰ ثانیه) باز نگه دارید.</p>
+<button id="runTest">شروع آزمون</button> <button id="retryReport" hidden>ارسال دوبارهٔ گزارش</button><progress id="testProgress" max="24" value="0"></progress><p id="testLive" class="muted">آماده</p><div id="testResult"></div></section>
 <section class="card"><span class="pill">مرحلهٔ ۲ و ۳</span><h2>کانفیگ‌های آمادهٔ همین سرور</h2><p class="muted">هر کانفیگی که روی پنل مدیریتی ساخته شود، خودکار اینجا ظاهر می‌شود. آن را در برنامه باز کن، یک دقیقه وصل بمان و سپس نتیجه را همین‌جا ثبت کن.</p><div id="configs"><p class="muted">در حال دریافت کانفیگ‌ها…</p></div></section>
 <section class="card"><h2>ارتباط با پنل مدیریتی</h2><div class="metric"><div><b>آخرین همگام‌سازی</b><div id="updated" class="ltr muted">-</div></div><div><b>ارسال گزارش</b><div id="reportState" class="muted">آماده</div></div></div><button id="refresh">به‌روزرسانی کانفیگ و ترافیک</button><p class="muted">این نشانی تصادفی نقش مجوز آزمایش را دارد؛ آن را عمومی منتشر نکن.</p></section></main><div id="toast"></div>
 <script nonce="NONCE">
 const $=q=>document.querySelector(q),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),fmt=n=>new Intl.NumberFormat('fa-IR').format(Number(n||0));let state=null;
 function toast(s){const t=$('#toast');t.textContent=s;t.style.display='block';clearTimeout(t._);t._=setTimeout(()=>t.style.display='none',3500)}
-async function api(path,opt={}){opt.credentials='omit';opt.cache='no-store';opt.headers={...(opt.headers||{}),'Accept':'application/json'};const r=await fetch(path,opt),d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'خطای ارتباط با سرور');return d}
+async function api(path,opt={}){opt.credentials='omit';opt.cache='no-store';opt.headers={...(opt.headers||{}),'Accept':'application/json'};const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),12000);try{const r=await fetch(path,{...opt,signal:controller.signal}),d=await r.json();if(!r.ok)throw Error(d.error||'خطای ارتباط با سرور');return d}finally{clearTimeout(timer)}}
 async function copy(v){try{await navigator.clipboard.writeText(v);toast('در کلیپ‌بورد آیفون کپی شد.')}catch(e){toast('متن کانفیگ را لمس و Copy کن.')}}
 function buttons(kind,key,result){return `<div class="row"><button class="good" data-result="works" data-kind="${kind}" data-key="${esc(key)}">پایدار بود</button><button class="warn" data-result="unstable" data-kind="${kind}" data-key="${esc(key)}">ناپایدار بود</button><button class="bad" data-result="fails" data-kind="${kind}" data-key="${esc(key)}">کار نکرد</button></div><p class="muted">نتیجهٔ ثبت‌شده: ${esc(({works:'پایدار',unstable:'ناپایدار',fails:'ناموفق','not-tested':'هنوز ثبت نشده'})[result]||result)}</p>`}
-function card(title,uri,traffic,kind,key,result,extra=''){const id='c-'+Math.random().toString(16).slice(2),resultUi=kind==='primary'?'':buttons(kind,key,result);return `<article class="profile"><h3>${esc(title)}</h3>${extra}<p><b class="${traffic>0?'ok':'muted'}">${fmt(traffic)} بایت ترافیک احرازشدهٔ Xray</b></p><textarea id="${id}" readonly>${esc(uri)}</textarea><div class="row"><a class="btn" href="${esc(uri)}">بازکردن در برنامه</a><button data-copy="${id}">کپی کانفیگ</button></div>${resultUi}</article>`}
+function card(title,uri,traffic,kind,key,result,extra=''){const id='c-'+Math.random().toString(16).slice(2),resultUi=kind==='primary'?'':buttons(kind,key,result);return `<article class="profile"><h3>${esc(title)}</h3>${extra}<p style="display:${kind==='primary'?'none':'block'}"><b class="${traffic>0?'ok':'muted'}">${fmt(traffic)} بایت ترافیک احرازشدهٔ Xray</b></p><textarea id="${id}" readonly>${esc(uri)}</textarea><div class="row"><a class="btn" href="${esc(uri)}">بازکردن در برنامه</a><button data-copy="${id}">کپی کانفیگ</button></div>${resultUi}</article>`}
 function render(d){state=d;$('#updated').textContent=d.updated||'-';let html=card(d.primary.title,d.primary.uri,0,'primary','primary','not-tested','<span class="pill">استفادهٔ روزمره</span>');if(d.ios)html+=d.ios.profiles.map(p=>card(p.title,p.uri,p.traffic.total,'ios',p.key,p.result,`<span class="pill">MTU ${esc(p.mtu)}</span> <span class="pill">Mux خاموش</span>`)).join('');if(d.xhttp)html+=card('XHTTP آیفون · H2 packet-up',d.xhttp.ios_uri,d.xhttp.traffic.total,'xhttp','ios-h2',d.xhttp.result,'<span class="pill">MTU 1280</span> <span class="pill">Mux خاموش</span>');$('#configs').innerHTML=html;if(d.last_device_test)renderResult(d.last_device_test)}
-async function load(){try{render(await api('api/device-status'));}catch(e){toast(e.message)}}
+async function load(){try{const d=await api('api/device-status');if(!testing&&!pendingReport)render(d);}catch(e){toast(e.message)}}
 function renderResult(d){const h=Math.min(4,Math.floor(Number(d.bytes||0)/262144)),stable=d.ok&&d.echoes>=18&&d.close_code===1000;$('#testResult').innerHTML=`<div class="metric"><div><b>HTTPS</b><div class="ltr">${fmt(h)}/4 · ${fmt(d.bytes)} bytes · ${fmt(d.http_ms)} ms</div><div class="muted">${fmt(d.http_errors)} خطا</div></div><div><b>WebSocket</b><div class="ltr">${fmt(d.echoes)}/20 · ${fmt(d.rtt_ms)} ms</div></div><div><b>بسته‌شدن</b><div class="ltr">${esc(d.close_code||'-')} · clean=${esc(Boolean(d.clean))}</div></div></div><p class="${stable?'ok':'bad'}">${stable?'مسیر پایدار بود.':'اتصال ناقص یا ناپایدار بازتولید شد.'}</p>`}
 async function record(kind,key,result){if(kind==='primary'){toast('کانفیگ اصلی از روی ترافیک و تست‌های ایزوله بررسی می‌شود.');return}const path=kind==='ios'?'api/ios-result':'api/xhttp-result';try{await api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,result,note:'ثبت‌شده از پنل Safari آیفون'})});toast('نتیجه ثبت و به پنل مدیریتی ارسال شد.');load()}catch(e){toast(e.message)}}
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.copy)copy($('#'+b.dataset.copy).value);if(b.dataset.result)record(b.dataset.kind,b.dataset.key,b.dataset.result)});$('#refresh').onclick=load;
-$('#runTest').onclick=async()=>{const b=$('#runTest'),bar=$('#testProgress'),live=$('#testLive'),started=performance.now(),conn=navigator.connection||navigator.webkitConnection||{},out={schema:2,ua:navigator.userAgent,bytes:0,http_ms:0,http_errors:0,http_attempts:[],echoes:0,rtt_ms:0,close_code:0,clean:false,duration_ms:0,ok:false,online:navigator.onLine,visibility:document.visibilityState,ws_opened:false,ws_errors:0,connection:{type:conn.type||'',effectiveType:conn.effectiveType||'',downlink:conn.downlink??null,rtt:conn.rtt??null,saveData:Boolean(conn.saveData)}};b.disabled=true;bar.value=0;live.textContent='در حال آزمون HTTPS…';for(let i=0;i<4;i++){const t=performance.now(),a={status:0,bytes:0,ms:0,error:''},controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);try{const r=await fetch('api/payload?n='+Date.now()+'-'+i,{cache:'no-store',signal:controller.signal});a.status=r.status;if(!r.ok)throw Error('HTTP '+r.status);const buf=await r.arrayBuffer();a.bytes=buf.byteLength;out.bytes+=buf.byteLength;out.http_ms+=Math.round(performance.now()-t)}catch(e){out.http_errors++;a.error=(e?.name||'Error')+': '+(e?.message||'request failed')}finally{clearTimeout(timer);a.ms=Math.round(performance.now()-t);out.http_attempts.push(a);bar.value++}}live.textContent='در حال آزمون WebSocket…';await new Promise(resolve=>{let done=false,sent=0,sum=0,timer=null,pending=new Map(),ws;const finish=()=>{if(done)return;done=true;clearInterval(timer);clearTimeout(kill);out.rtt_ms=Math.round(sum/Math.max(1,out.echoes));resolve()};const kill=setTimeout(()=>{try{ws?.close()}catch(e){}finish()},30000);try{ws=new WebSocket(new URL('ws',location.href).href.replace(/^http/,'ws'))}catch(e){out.ws_errors++;finish();return}ws.onopen=()=>{out.ws_opened=true;timer=setInterval(()=>{if(sent>=20){clearInterval(timer);setTimeout(()=>{try{ws.close(1000,'complete')}catch(e){}},1200);return}const v='sermake-'+sent+'-'+Date.now();pending.set(v,performance.now());ws.send(v);sent++;bar.value=4+sent;live.textContent=`پاسخ WebSocket: ${out.echoes}/20`},1000)};ws.onmessage=e=>{const t=pending.get(String(e.data));if(t!==undefined){sum+=performance.now()-t;pending.delete(String(e.data));out.echoes++}};ws.onerror=()=>{out.ws_errors++};ws.onclose=e=>{out.close_code=e.code;out.clean=e.wasClean;finish()}});out.duration_ms=Math.round(performance.now()-started);out.ok=out.bytes>=1048576&&out.http_errors===0&&out.echoes>=18&&out.close_code===1000;renderResult(out);live.textContent='آزمون تمام شد؛ در حال ثبت گزارش روی پنل مدیریتی…';try{await api('api/device-result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});$('#reportState').textContent='گزارش با موفقیت ذخیره شد.';live.textContent='گزارش در پنل مدیریتی ذخیره شد.';await load()}catch(e){$('#reportState').textContent='ارسال گزارش ناموفق بود.';live.textContent='نتیجه روی صفحه ماند، اما ارسال گزارش ناموفق بود.';toast(e.message)}b.disabled=false};
-load();setInterval(load,5000);
+let pendingReport=null,testing=false;
+async function submitReport(){
+  if(!pendingReport)return;
+  const b=$('#retryReport'),live=$('#testLive');
+  b.disabled=true;
+  try{
+    await api('api/device-result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(pendingReport)});
+    pendingReport=null;b.hidden=true;$('#runTest').disabled=false;
+    $('#reportState').textContent='گزارش با موفقیت ذخیره شد.';
+    live.textContent='گزارش در پنل مدیریتی ذخیره شد.';
+  }catch(e){
+    b.hidden=false;$('#reportState').textContent='ارسال گزارش ناموفق بود.';
+    live.textContent='نتیجه روی صفحه ماند. ارسال را دوباره امتحان کنید.';
+  }finally{b.disabled=false}
+}
+$('#retryReport').onclick=submitReport;
+async function payloadAttempt(i){
+  const t=performance.now(),a={status:0,bytes:0,ms:0,error:''};
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);
+  try{
+    const r=await fetch('api/payload?n='+Date.now()+'-'+i,{credentials:'omit',cache:'no-store',signal:controller.signal});
+    a.status=r.status;
+    if(!r.ok){a.error='http';return a}
+    if(r.body?.getReader){
+      const reader=r.body.getReader();
+      while(true){const {done,value}=await reader.read();if(done)break;a.bytes+=value.byteLength}
+    }else{a.bytes=(await r.arrayBuffer()).byteLength}
+    if(a.bytes!==262144)a.error='length';
+  }catch(e){a.error=controller.signal.aborted?'timeout':e?.name==='AbortError'?'aborted':'network'}
+  finally{clearTimeout(timer);a.ms=Math.round(performance.now()-t)}
+  return a;
+}
+function echoTest(out,bar,live){
+  return new Promise(resolve=>{
+    let done=false,sum=0,timer,grace,ws;
+    const pending=new Map();
+    function finish(){
+      if(done)return;
+      done=true;clearInterval(timer);clearTimeout(grace);clearTimeout(kill);
+      out.rtt_ms=Math.round(sum/Math.max(1,out.echoes));resolve();
+    }
+    const kill=setTimeout(()=>{
+      out.ws_end='deadline';finish();try{ws?.close()}catch(e){}
+    },30000);
+    try{ws=new WebSocket(new URL('ws',location.href).href.replace(/^http/,'ws'))}
+    catch(e){out.ws_errors++;out.ws_end='open-error';finish();return}
+    ws.onopen=()=>{
+      if(done)return;
+      out.ws_opened=true;
+      timer=setInterval(()=>{
+        if(ws.readyState!==WebSocket.OPEN)return;
+        const v='sermake-'+out.ws_sent+'-'+Date.now();
+        pending.set(v,performance.now());
+        try{ws.send(v)}catch(e){out.ws_errors++;out.ws_end='send-error';finish();ws.close();return}
+        out.ws_sent++;bar.value=4+out.ws_sent;
+        live.textContent='پاسخ WebSocket: '+out.echoes+'/20';
+        if(out.ws_sent===20){
+          clearInterval(timer);
+          grace=setTimeout(()=>{if(!done){out.ws_end='complete';ws.close(1000,'complete')}},2200);
+        }
+      },1000);
+    };
+    ws.onmessage=e=>{
+      if(done)return;
+      const t=pending.get(String(e.data));
+      if(t!==undefined){sum+=performance.now()-t;pending.delete(String(e.data));out.echoes++}
+    };
+    ws.onerror=()=>{if(!done)out.ws_errors++};
+    ws.onclose=e=>{
+      if(done)return;
+      out.close_code=e.code;out.clean=e.wasClean;
+      if(!out.ws_end)out.ws_end='remote';
+      finish();
+    };
+  });
+}
+$('#runTest').onclick=async()=>{
+  if(testing||pendingReport)return;
+  const b=$('#runTest'),bar=$('#testProgress'),live=$('#testLive'),started=performance.now();
+  const conn=navigator.connection||navigator.webkitConnection||{};
+  const out={schema:2,ua:navigator.userAgent,network:$('#network').value,vpn:$('#vpn').value,
+    bytes:0,http_ms:0,http_errors:0,http_attempts:[],echoes:0,rtt_ms:0,close_code:0,clean:false,
+    duration_ms:0,ok:false,online:navigator.onLine,visibility:document.visibilityState,
+    ws_opened:false,ws_sent:0,ws_errors:0,ws_end:'',
+    connection:{type:conn.type||'',effectiveType:conn.effectiveType||'',downlink:conn.downlink??null,rtt:conn.rtt??null,saveData:Boolean(conn.saveData)}};
+  testing=true;b.disabled=true;bar.value=0;live.textContent='در حال آزمون HTTPS…';
+  try{
+    for(let i=0;i<4;i++){
+      const a=await payloadAttempt(i);
+      if(a.error)out.http_errors++;else out.bytes+=a.bytes;
+      out.http_ms+=a.ms;out.http_attempts.push(a);bar.value++;
+    }
+    live.textContent='در حال آزمون WebSocket…';
+    await echoTest(out,bar,live);
+    out.duration_ms=Math.round(performance.now()-started);
+    out.ok=out.bytes===1048576&&!out.http_errors&&out.echoes>=18&&out.clean&&out.close_code===1000&&out.ws_end==='complete';
+    renderResult(out);pendingReport=out;live.textContent='در حال ثبت گزارش روی پنل مدیریتی…';
+    await submitReport();
+  }finally{testing=false;b.disabled=Boolean(pendingReport)}
+};
+load();setInterval(()=>{if(!testing&&!pendingReport)load()},5000);
+
 </script></html>'''
 
 
@@ -3239,7 +3390,10 @@ class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
                 and isinstance(body.get("http_attempts", []), list)
                 and len(body.get("http_attempts", [])) <= 4):
             return self.json_response(400, {"error": "نتیجه نامعتبر است."})
-        self.server.device_result = web_device_result_write(body)
+        try:
+            self.server.device_result = web_device_result_write(body)
+        except (ValueError, TypeError, OverflowError):
+            return self.json_response(400, {"error": "نتیجه نامعتبر است."})
         return self.json_response(200, {"ok": True})
 
     def do_GET(self):
@@ -3305,7 +3459,8 @@ class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Connection", "Upgrade")
         self.send_header("Sec-WebSocket-Accept", accept)
         self.end_headers()
-        self.connection.settimeout(10)
+        # Allow the browser's 30-second test deadline to expire first.
+        self.connection.settimeout(35)
         try:
             while True:
                 head = self.rfile.read(2)
@@ -3475,6 +3630,7 @@ WantedBy=multi-user.target
 def ensure_web_dashboard(s):
     require(s.get("phase") == "complete" and s.get("backend_tls"),
             "Complete end-to-end TLS before enabling the web dashboard.")
+    recover_safari_path(s)
     changed = False
     if not s.get("web_path"):
         s["web_path"] = f"/sermake-{secrets.token_hex(8)}/"
@@ -5987,6 +6143,7 @@ def secure_mobile_migration(s):
     require(not PENDING.exists(), "Wait for security rollback before migration.")
     verify_managed_compose(s)
     verify_origin(s)
+    recover_safari_path(s)
     domains = [s] + [d for d in s.get("domains", []) if d.get("phase") == "complete"]
     if len(domains) != 1 + len(s.get("domains", [])):
         note("Pending additional domains are not changed; resume them from Manage domains after migration.", important=True)
@@ -6004,9 +6161,10 @@ def secure_mobile_migration(s):
     install_origin_guard()
     for d, token, zone_id, plan in plans:
         audit_origin_dns(s, d, token, zone_id)
-    mobile_xray_upgrade(s)
-    mobile_proxy_upgrade(s)
-    reset_ios_results_after_transport_change()
+    xray_changed = mobile_xray_upgrade(s)
+    proxy_changed = mobile_proxy_upgrade(s)
+    if xray_changed or proxy_changed:
+        reset_ios_results_after_transport_change()
     write_results(s)
     try:
         wait_for("Cloudflare public route", lambda: verify_public(s, data=True), seconds=90)
@@ -6969,6 +7127,7 @@ def main():
             return
         # Bootstrap, or the legacy downloaded Python script, starts/resumes the wizard.
         # Installed CLI opens the persistent menu instead.
+        provisioned = False
         if args.install or Path(__file__).resolve() != INSTALL.resolve():
             if not STATE.exists() and not ROOT.exists():
                 install_local_command()
@@ -6978,7 +7137,9 @@ def main():
                 note("Cleanup is incomplete. Use the management menu to resume.")
             elif not provision(release, args.public_ip):
                 return
-        if STATE.exists():
+            else:
+                provisioned = True
+        if STATE.exists() and not provisioned:
             current = read_state()
             if (current.get("phase") == "complete" and not current.get("cleanup_started")
                     and (args.install or not current.get("web_ready") or not current.get("safari_path"))):

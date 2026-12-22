@@ -502,7 +502,8 @@ class SermakeTests(unittest.TestCase):
             checksum=folder/"servermaker.sha256"
             scratch=folder/"tmp"
             scratch.mkdir()
-            payload.write_text("import os, pathlib, sys\n"
+            payload.write_text(f'VERSION = "{sm.VERSION}"\n'
+                               "import os, pathlib, sys\n"
                                "pathlib.Path(os.environ['SM_TEST_HOST']).write_text('de-fra-test')\n"
                                "sys.exit(int(os.environ.get('SM_TEST_EXIT','0')))\n")
             checksum.write_text(hashlib.sha256(payload.read_bytes()).hexdigest()+"  servermaker.py\n")
@@ -526,7 +527,8 @@ class SermakeTests(unittest.TestCase):
                 host.write_text("srv-old")
                 run_env={**env,"SM_MODE":mode,**extra}
                 if not interactive:
-                    p=subprocess.run(["bash","-c",shell],env=run_env,capture_output=True,text=True,timeout=10)
+                    p=subprocess.run(["bash","-c",shell],env=run_env,capture_output=True,text=True,
+                                     start_new_session=True,timeout=10)
                     return p.returncode,p.stdout+p.stderr
                 master,slave=pty.openpty()
                 tty.setraw(slave)
@@ -567,6 +569,16 @@ class SermakeTests(unittest.TestCase):
             self.assertEqual(rc,23,out)
             self.assertEqual(host.read_text(),"srv-old")
             self.assertFalse(list(scratch.iterdir()))
+            payload.write_text(payload.read_text().replace(sm.VERSION, "0.0.1"))
+            checksum.write_text(hashlib.sha256(payload.read_bytes()).hexdigest()+"  servermaker.py\n")
+            rc,out=invoke("--install",True)
+            self.assertNotEqual(rc,0)
+            self.assertIn("versions differ",out)
+            self.assertEqual(host.read_text(),"srv-old")
+            checksum.write_text("0"*64+"  servermaker.py\n")
+            rc,out=invoke("--install",True)
+            self.assertNotEqual(rc,0)
+            self.assertIn("checksum verification failed",out)
 
     def test_managed_launcher_and_symlink_are_idempotent(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1555,7 +1567,8 @@ class WebDashboardTests(unittest.TestCase):
              "advanced_config": sm.panel_proxy_config(s)},
             {"id": 2, "domain_names": [s["proxy"]], "forward_host": "xui",
              "forward_port": sm.INBOUND_PORT, "forward_scheme": "https", "enabled": True,
-             "allow_websocket_upgrade": True, "advanced_config": sm.client_proxy_config(s)},
+             "allow_websocket_upgrade": True, "advanced_config": sm.client_proxy_config(s),
+             "locations": [{"path": "/existing/", "forward_port": 10001}]},
         ]
 
         def npm(path, token, method="GET", data=None):
@@ -1596,6 +1609,48 @@ class WebDashboardTests(unittest.TestCase):
                 self.assertEqual(json.loads((root / "state.json").read_text())["safari_path"], s["safari_path"])
                 sm.ensure_web_dashboard(s)
                 self.assertEqual(sm.safari_test_url(s), safari_url)
+                self.assertEqual(rows[1]["locations"], [{"path": "/existing/", "forward_port": 10001}])
+
+    def test_interrupted_safari_migration_recovers_only_exact_route(self):
+        for xhttp in (None, {"path": "/sermake-xhttp-"+"a"*12+"/", "port": 10002}):
+            s = self.dashboard_state()
+            old = s["safari_path"]
+            config = sm.xhttp_proxy_config(s, xhttp) if xhttp else sm.client_proxy_config(s)
+            row = {"domain_names": [s["proxy"]], "forward_host": "xui", "enabled": True,
+                   "forward_scheme": "https", "forward_port": sm.INBOUND_PORT,
+                   "allow_websocket_upgrade": True, "advanced_config": config}
+            with patch.object(sm, "npm_auth"), patch.object(sm, "npm_call", return_value=[row]) as api, \
+                 patch.object(sm, "read_xhttp_test", return_value=xhttp), patch.object(sm,"save_state") as save:
+                for bad in (None, 42, "legacy", []):
+                    s["safari_path"] = bad
+                    sm.recover_safari_path(s)
+                    self.assertEqual(s["safari_path"], old)
+                self.assertEqual(save.call_count,4)
+                sm.recover_safari_path(s)
+                self.assertEqual(api.call_count,4)
+                s["safari_path"] = "legacy"
+                for custom in (config+"\n# custom", config+config, "", "location /custom {}"):
+                    row["advanced_config"] = custom
+                    with self.assertRaises(sm.Failure):
+                        sm.recover_safari_path(s)
+                    self.assertEqual(s["safari_path"], "legacy")
+                with self.assertRaises(sm.Failure):
+                    sm.safari_test_url(s)
+                self.assertEqual(save.call_count,4)
+
+    def test_safari_report_distinguishes_deadline_and_partial_failure_without_secrets(self):
+        marker = "sensitive-marker"
+        report = sm.web_device_report(dict(ua="iPhone "+marker, bytes=0, http_ms=15001, ok=False,
+            echoes=6, rtt_ms=300, close_code=0, network="wifi", vpn="off", ws_sent=12,
+            ws_end="deadline", http_attempts=[dict(status=200, bytes=64000, error="timeout"),
+                                             dict(error="TypeError "+marker)],
+            visibility=marker, connection={"type":marker}))
+        self.assertNotIn(marker,json.dumps(report))
+        self.assertEqual(report["ws_end"],"deadline")
+        self.assertEqual(report["http_attempts"][0]["bytes"],64000)
+        self.assertEqual(report["http_attempts"][0]["error"],"timeout")
+        self.assertEqual(report["http_attempts"][1]["error"],"network")
+        self.assertEqual((report["ua"],report["vpn"],report["network"]),("iPhone","off","wifi"))
 
     def test_dashboard_safely_takes_over_only_idle_sermake_prompt(self):
         import inspect

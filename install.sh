@@ -7,7 +7,7 @@ __sermake_install() (
     set -euo pipefail
     umask 077
     local base="https://raw.githubusercontent.com/bacherostam/servermaker/main"
-    local release="3.3.1"
+    local release="3.3.2"
     local cache_key
     cache_key="${release}-$(date +%s%N)-$$"
     local tmp
@@ -30,14 +30,18 @@ __sermake_install() (
     curl -fsS --proto '=https' --max-time 120 "$base/servermaker.py?v=$cache_key" -o "$tmp/servermaker.py" || return "$?"
     curl -fsS --proto '=https' --max-time 30 "$base/servermaker.sha256?v=$cache_key" -o "$tmp/servermaker.sha256" || return "$?"
     # Same-repository checksum detects partial/mixed releases, not a compromised repository.
-    python3 - "$tmp" <<'PY' || return "$?"
+    python3 - "$tmp" "$release" <<'PY' || return "$?"
 import hashlib, pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
 source = (p / "servermaker.py").read_bytes()
 expected = (p / "servermaker.sha256").read_text().split()
 if not expected or not re.fullmatch(r"[a-f0-9]{64}", expected[0]) or hashlib.sha256(source).hexdigest() != expected[0]:
     sys.exit("SERMAKE checksum verification failed. Retry after the release finishes publishing.")
+versions = re.findall(rb'^VERSION = "([0-9.]+)"$', source, re.MULTILINE)
+if versions != [sys.argv[2].encode()]:
+    sys.exit("SERMAKE bootstrap and verified source versions differ. Fetch the launcher again.")
 compile(source, "servermaker.py", "exec")
+print("  Verified SERMAKE " + sys.argv[2] + " SHA256 " + expected[0])
 PY
     # Explicit noninteractive management operations need no terminal or input.
     if [[ "${1:-}" == "--reset" || "${1:-}" == "--uninstall" || "${1:-}" == "--check" || "${1:-}" == "--self-test" || "${1:-}" == "--mobile-diagnostics" || "${1:-}" == "--ios-compatibility" ]]; then
