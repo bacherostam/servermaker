@@ -128,6 +128,8 @@ Version 3.2.0 adds a dashboard action that clears physical-Safari and recorded p
 
 Version 3.3.0 separates the authenticated laptop dashboard from a passwordless physical-iPhone Safari surface. The device page is published only on the orange-cloud client hostname under a random 128-bit capability path, through the existing NPM Unix-socket route, with no origin port or IP exposure. Profiles created on the management dashboard appear automatically on the iPhone page; Safari HTTPS/WebSocket diagnostics and per-profile outcomes are posted back into a bounded root-only report history. The management dashboard shows the device-page QR and a copyable structured report, eliminating cross-device configuration copying while keeping administrative operations authenticated.
 
+Version 3.3.1 fixes upgrades from installations with an existing web dashboard and no Safari test path. The installer writes existing credentials, creates the Safari route, and checks its HTTPS health before adding the device URL to the credentials file.
+
 ### Repair, update and cleanup
 
 - **Reinstall / repair:** pulls the pinned images and recreates only the managed containers, retaining configuration, databases, clients, passwords and certificates. Brief interruption is expected.

@@ -1544,7 +1544,58 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn('run("systemctl", "restart", WEB_UNIT.name',source)
         self.assertNotIn('run("systemctl", "enable", "--now", WEB_UNIT.name',source)
         main_source=inspect.getsource(sm.main)
-        self.assertIn("args.install or not current.get(\"web_ready\")",main_source)
+        self.assertIn('args.install or not current.get("web_ready") or not current.get("safari_path")', main_source)
+
+    def test_existing_dashboard_without_safari_path_upgrades_in_place(self):
+        s = self.dashboard_state()
+        del s["safari_path"]
+        rows = [
+            {"id": 1, "domain_names": [s["panel"]], "forward_host": "xui",
+             "forward_port": sm.PANEL_PORT, "forward_scheme": "https", "enabled": True,
+             "advanced_config": sm.panel_proxy_config(s)},
+            {"id": 2, "domain_names": [s["proxy"]], "forward_host": "xui",
+             "forward_port": sm.INBOUND_PORT, "forward_scheme": "https", "enabled": True,
+             "allow_websocket_upgrade": True, "advanced_config": sm.client_proxy_config(s)},
+        ]
+
+        def npm(path, token, method="GET", data=None):
+            if method == "PUT":
+                rows[int(path.rsplit("/", 1)[1]) - 1].update(data)
+            return rows
+
+        def check_health(label, check, **kwargs):
+            if label == "SERMAKE web socket":
+                return
+            if label == "SERMAKE Safari test panel HTTPS":
+                with patch.object(sm, "run", return_value='{"ok":true}'):
+                    with self.assertRaisesRegex(sm.Failure, "version is not ready"):
+                        check()
+            health = {"ok": True, "version": sm.VERSION}
+            if label == "SERMAKE Safari test panel HTTPS":
+                health["surface"] = "device"
+            with patch.object(sm, "run", return_value=json.dumps(health)):
+                self.assertTrue(check())
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            with patch.object(sm, "ROOT", root), patch.object(sm, "STATE", root / "state.json"), \
+                 patch.object(sm, "WEB_UNIT", root / "sermake-web.service"), \
+                 patch.object(sm, "ensure_web_assets"), patch.object(sm.shutil, "which", return_value="qrencode"), \
+                 patch.object(sm, "run"), patch.object(sm, "compose"), patch.object(sm, "npm_auth"), \
+                 patch.object(sm, "npm_call", side_effect=npm), patch.object(sm, "wait_for", side_effect=check_health):
+                # The origin/mobile migration writes credentials before dashboard setup.
+                sm.write_results(s)
+                previous = (root / "credentials.txt").read_text()
+                self.assertIn("SERMAKE web URL:", previous)
+                self.assertNotIn("iPhone Safari test URL:", previous)
+                sm.ensure_web_dashboard(s)
+                safari_url = sm.safari_test_url(s)
+                self.assertIn(s["safari_path"], rows[1]["advanced_config"])
+                self.assertIn(safari_url, (root / "credentials.txt").read_text())
+                self.assertTrue((root / "credentials.txt").read_text().startswith(previous))
+                self.assertEqual(json.loads((root / "state.json").read_text())["safari_path"], s["safari_path"])
+                sm.ensure_web_dashboard(s)
+                self.assertEqual(sm.safari_test_url(s), safari_url)
 
     def test_dashboard_safely_takes_over_only_idle_sermake_prompt(self):
         import inspect

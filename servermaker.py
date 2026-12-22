@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.3.0"
+VERSION = "3.3.1"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2041,6 +2041,9 @@ def safari_test_path(s):
 
 
 def safari_test_url(s):
+    # Older installs can already have a ready management dashboard.
+    if not s.get("safari_path"):
+        return None
     return f"https://{fqdn(s['proxy'])}{safari_test_path(s)}"
 
 
@@ -2841,7 +2844,9 @@ def web_recommendation(device, ios, xhttp):
 
 
 def web_allowed_config_uris(s):
-    values = {client_uri(s), safari_test_url(s)}
+    values = {client_uri(s)}
+    if safari_url := safari_test_url(s):
+        values.add(safari_url)
     ios = read_ios_test()
     if ios and ios.get("phase") == "active":
         values.update(ios_profile_uri(s, p, p["id"]) for p in ios["profiles"])
@@ -3081,7 +3086,7 @@ def web_dashboard_html():
 <section id="app" class="layout"><nav class="side"><a class="focus" href="#iphone">دستیار اتصال آیفون</a><a href="#profiles">پروفایل‌های آزمایشی</a><a href="#server">سلامت سرور</a><a href="#config">کانفیگ اصلی</a><a href="#operations">عملیات جاری</a></nav><div class="content">
 <div class="grid"><div class="card stat"><h3>وضعیت نصب</h3><div id="phase" class="value"></div><p id="host" class="muted ltr"></p></div><div class="card stat"><h3>محافظت مبدا</h3><div id="guard" class="value"></div><p class="muted">فقط از Cloudflare</p></div><div class="card stat"><h3>TLS سرتاسری</h3><div id="tls" class="value"></div><p class="muted">Cloudflare ← NPM ← Xray</p></div><div class="card stat"><h3>امنیت میزبان</h3><div id="security" class="value"></div><p id="version" class="muted ltr"></p></div></div>
 <section id="iphone" class="card"><div class="between"><div><span class="pill">پیشنهاد ویژهٔ آیفون</span><h1>دستیار تشخیص اتصال</h1><p class="muted">از لبهٔ Cloudflare تا ترافیک احرازشدهٔ Xray را مرحله‌به‌مرحله بررسی می‌کند.</p></div><div class="row"><button data-job="repair-mobile" class="alt">اعمال تعمیر امن مسیر موبایل</button><button data-job="results-reset" class="red">پاک‌کردن نتایج آزمون‌ها</button></div></div><div class="stepper"><div class="step active">۱. آزمون Safari</div><div class="step">۲. ساخت پروفایل</div><div class="step">۳. اتصال یک‌دقیقه‌ای</div><div class="step">۴. ثبت نتیجه</div></div><div id="recommendation"></div></section>
-<section class="card"><div class="between"><div><h2>۱. پنل مستقل Safari آیفون</h2><p class="muted">آزمون فیزیکی و کانفیگ‌های ساخته‌شده روی یک صفحهٔ جدا، بدون نام کاربری و رمز، اما با نشانی تصادفی نمایش داده می‌شوند. نتیجه‌ها خودکار به همین پنل مدیریتی برمی‌گردند.</p></div><div class="row"><a id="safariLink" class="btn" target="_blank" rel="noopener">باز کردن پنل آیفون</a><button id="copySafari">کپی نشانی</button><button id="qrSafari" class="alt">QR پنل آیفون</button></div></div><textarea id="safariUrl" readonly rows="2"></textarea><div id="deviceResult"></div><h3>آخرین گزارش فنی Safari</h3><textarea id="deviceReport" readonly rows="12">هنوز گزارشی ثبت نشده است.</textarea><button id="copyDeviceReport" class="alt">کپی گزارش برای بررسی</button></section>
+<section class="card"><div class="between"><div><h2>۱. پنل مستقل Safari آیفون</h2><p class="muted">آزمون فیزیکی و کانفیگ‌های ساخته‌شده روی یک صفحهٔ جدا، بدون نام کاربری و رمز، اما با نشانی تصادفی نمایش داده می‌شوند. نتیجه‌ها خودکار به همین پنل مدیریتی برمی‌گردند.</p></div><div class="row" id="safariActions" style="display:none"><a id="safariLink" class="btn" target="_blank" rel="noopener">باز کردن پنل آیفون</a><button id="copySafari">کپی نشانی</button><button id="qrSafari" class="alt">QR پنل آیفون</button></div></div><textarea id="safariUrl" readonly rows="2"></textarea><div id="deviceResult"></div><h3>آخرین گزارش فنی Safari</h3><textarea id="deviceReport" readonly rows="12">هنوز گزارشی ثبت نشده است.</textarea><button id="copyDeviceReport" class="alt">کپی گزارش برای بررسی</button></section>
 <section id="profiles" class="card"><div class="between"><div><h2>۲. پروفایل‌های WebSocket مخصوص آیفون</h2><p class="muted">هر پروفایل UUID مستقل دارد؛ بنابراین ترافیک واقعی همان تست جداگانه اندازه‌گیری می‌شود.</p></div><div class="row"><button data-job="ios-start">ساخت/بررسی پروفایل‌های WS</button><button data-job="ios-cleanup" class="red">حذف پروفایل‌های WS</button></div></div><div id="iosProfiles"><p class="muted">هنوز پروفایل آزمایشی ساخته نشده است.</p></div></section>
 <section class="card"><div class="between"><div><h2>۳. پروفایل جایگزین XHTTP برای آیفون</h2><p class="muted">HTTP/2 + packet-up، با UUID معتبر و پورت کاملاً داخلی. مبدا عمومی نمی‌شود.</p></div><div class="row"><button data-job="xhttp">ساخت/بررسی XHTTP</button><button data-job="xhttp-cleanup" class="red">حذف XHTTP</button></div></div><div id="xhttp"><p class="muted">هنوز پروفایل XHTTP ساخته نشده است.</p></div></section>
 <section class="card"><h2>روش تست ساده‌شده</h2><div class="notice">این پنل مدیریتی فقط روی لپ‌تاپ باز می‌ماند. یک‌بار QR پنل Safari را با آیفون باز کن؛ از آن پس آزمون، کانفیگ‌های تازه، ثبت نتیجه و مشاهدهٔ ترافیک همگی روی همان صفحهٔ آیفون انجام می‌شوند و گزارش کامل خودکار اینجا ذخیره می‌شود.</div></section>
@@ -3096,7 +3101,13 @@ async function api(path,opt={}){opt.credentials='same-origin';opt.cache='no-stor
 function showLogin(){$('#login').style.display='block';$('#app').style.display='none';$('#logout').hidden=true}function showApp(){$('#login').style.display='none';$('#app').style.display='grid';$('#logout').hidden=false}
 async function load(){try{const d=await api('api/status');state=d;csrf=d.csrf;showApp();render(d)}catch(e){if(String(e).includes('منقضی'))showLogin()}}
 function yes(v){return `<span class="${v?'ok':'bad'}">${v?'فعال':'غیرفعال'}</span>`}function fmt(n){return new Intl.NumberFormat('fa-IR').format(Number(n||0))}function labelResult(r){return({works:'پایدار',unstable:'ناپایدار',fails:'ناموفق','not-tested':'ثبت‌نشده'})[r]||r}
-function render(d){$('#phase').innerHTML=yes(d.phase==='complete');$('#host').textContent=d.hostname;$('#guard').innerHTML=yes(d.origin_guard);$('#tls').innerHTML=yes(d.backend_tls);$('#security').textContent=d.security;$('#version').textContent='SERMAKE '+d.version;$('#panelLink').href=d.panel_url;$('#client').value=d.client_uri;$('#safariLink').href=d.safari_url;$('#safariUrl').value=d.safari_url;const report=d.device_reports?.[0]||d.last_device_test;$('#deviceReport').value=report?JSON.stringify(report,null,2):'هنوز گزارشی ثبت نشده است.';$('#services').innerHTML=Object.values(d.containers).map(x=>`<div><span class="dot ${x.running?'on':''}"></span> <b>${esc(x.label)}</b><div class="muted ltr">${esc(x.state)}</div></div>`).join('');renderJob(d.job);renderIos(d.ios);renderXhttp(d.xhttp);renderRecommendation(d.recommendation);if(d.last_device_test)renderDevice(d.last_device_test);else $('#deviceResult').innerHTML='<p class="muted">هنوز آزمونی از پنل Safari آیفون دریافت نشده است.</p>'}
+function renderSafariLink(url){
+  $('#safariActions').style.display = url ? '' : 'none';
+  $('#safariUrl').value = url || 'نشانی پنل آیفون پس از تکمیل نصب نمایش داده می‌شود.';
+  if(url) $('#safariLink').href = url;
+  else $('#safariLink').removeAttribute('href');
+}
+function render(d){$('#phase').innerHTML=yes(d.phase==='complete');$('#host').textContent=d.hostname;$('#guard').innerHTML=yes(d.origin_guard);$('#tls').innerHTML=yes(d.backend_tls);$('#security').textContent=d.security;$('#version').textContent='SERMAKE '+d.version;$('#panelLink').href=d.panel_url;$('#client').value=d.client_uri;renderSafariLink(d.safari_url);const report=d.device_reports?.[0]||d.last_device_test;$('#deviceReport').value=report?JSON.stringify(report,null,2):'هنوز گزارشی ثبت نشده است.';$('#services').innerHTML=Object.values(d.containers).map(x=>`<div><span class="dot ${x.running?'on':''}"></span> <b>${esc(x.label)}</b><div class="muted ltr">${esc(x.state)}</div></div>`).join('');renderJob(d.job);renderIos(d.ios);renderXhttp(d.xhttp);renderRecommendation(d.recommendation);if(d.last_device_test)renderDevice(d.last_device_test);else $('#deviceResult').innerHTML='<p class="muted">هنوز آزمونی از پنل Safari آیفون دریافت نشده است.</p>'}
 function renderRecommendation(r){if(!r)return;const xhttpAction=['prefer-xhttp','edge-intermittent'].includes(r.code)?'<div class="row" style="margin-top:12px"><button data-job="xhttp">ساخت/بررسی XHTTP آیفون</button></div>':'';$('#recommendation').innerHTML=`<div class="recommend ${esc(r.tone)}"><h2>${esc(r.title)}</h2><div>${esc(r.detail)}</div>${xhttpAction}</div>`}
 function renderJob(j){if(!j)return;$('#progress').value=j.progress||0;$('#jobText').textContent=j.message||'آماده';$('#jobError').textContent=j.error||'';$('#jobState').textContent=j.state==='running'?'در حال اجرا':j.state==='error'?'خطا':'آماده';if(j.result?.checks)$('#checks').innerHTML=j.result.checks.map(x=>`<div class="line"><span class="${x.ok?'ok':'bad'}">${x.ok?'✓':'✗'}</span> ${esc(x.name)} <span class="muted ltr">${esc(x.detail||'')}</span></div>`).join('');if(j.state==='running'&&!poll)poll=setInterval(load,1500);if(j.state!=='running'&&poll){clearInterval(poll);poll=null}}
 function resultButtons(kind,key,current){return `<div class="row"><button class="good" data-record-kind="${kind}" data-record-key="${esc(key)}" data-record="works">پایدار</button><button class="warnbtn" data-record-kind="${kind}" data-record-key="${esc(key)}" data-record="unstable">ناپایدار</button><button class="red" data-record-kind="${kind}" data-record-key="${esc(key)}" data-record="fails">ناموفق</button><span class="pill">نتیجه: ${esc(labelResult(current))}</span></div>`}
@@ -3572,7 +3583,13 @@ def ensure_web_dashboard(s):
                   "--noproxy", "*", "--resolve", f"{device_host}:443:127.0.0.1",
                   f"https://{device_host}{safari_test_path(s)}healthz",
                   capture=True, quiet=True)
-        return json.loads(raw) == {"ok": True, "version": VERSION, "surface": "device"}
+        try:
+            health = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise Failure("SERMAKE Safari test panel returned invalid health data.") from exc
+        require(health == {"ok": True, "version": VERSION, "surface": "device"},
+                "SERMAKE Safari test panel version is not ready.")
+        return True
     wait_for("SERMAKE Safari test panel HTTPS", safari_ready, seconds=45)
     s["web_ready"] = True
     save_state(s)
@@ -3594,16 +3611,19 @@ def web_dashboard_details(s):
     url = f"https://{s['panel']}{web_dashboard_path(s)}"
     banner("SERMAKE web dashboard")
     field("URL", url)
-    field("Safari test", safari_test_url(s))
+    safari_url = safari_test_url(s)
+    if safari_url:
+        field("Safari test", safari_url)
     field("Username", s["web_user"])
     field("Password", s["web_password"])
     field("Exposure", "Cloudflare only; private Unix socket origin")
     prepare_qr()
     print_qr(url)
-    copy_items_menu([("SERMAKE web URL", url), ("iPhone Safari test URL", safari_test_url(s)),
-                     ("SERMAKE web username", s["web_user"]),
-                     ("SERMAKE web password", s["web_password"])],
-                    back_label="Back", browser_state=s)
+    items = [("SERMAKE web URL", url), ("SERMAKE web username", s["web_user"]),
+             ("SERMAKE web password", s["web_password"])]
+    if safari_url:
+        items.insert(1, ("iPhone Safari test URL", safari_url))
+    copy_items_menu(items, back_label="Back", browser_state=s)
 
 
 def quick_panel_login(s):
@@ -5175,9 +5195,10 @@ Client URI: {uri}
 """
     if s.get("web_ready"):
         summary += (f'SERMAKE web URL: https://{s["panel"]}{web_dashboard_path(s)}\n'
-                    f'iPhone Safari test URL: {safari_test_url(s)}\n'
                     f'SERMAKE web username: {s["web_user"]}\n'
                     f'SERMAKE web password: {s["web_password"]}\n')
+        if safari_url := safari_test_url(s):
+            summary += f'iPhone Safari test URL: {safari_url}\n'
     uris = [uri]
     for domain in s.get("domains", []):
         if domain.get("phase") == "complete":
@@ -6960,7 +6981,7 @@ def main():
         if STATE.exists():
             current = read_state()
             if (current.get("phase") == "complete" and not current.get("cleanup_started")
-                    and (args.install or not current.get("web_ready"))):
+                    and (args.install or not current.get("web_ready") or not current.get("safari_path"))):
                 configure_runtime(current)
                 register_secrets(current)
                 with stage(1, 1, "Enabling SERMAKE web dashboard"):
