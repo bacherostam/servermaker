@@ -20,6 +20,59 @@ def state():
     }
 
 
+class WireGuardTests(unittest.TestCase):
+    def observe(self, *, probe=True, address="10.1.2.3/32", dev="sm-pair", hs="990",
+                transfer="peer 20 30", ping="3 packets transmitted, 3 received, 0% packet loss"):
+        calls = []
+        def fake(*args, **kwargs):
+            self.assertTrue(kwargs["capture"] and kwargs["quiet"])
+            calls.append(args)
+            if args[0] == "wg":
+                return {"allowed-ips": "peer " + address, "latest-handshakes": "peer " + hs,
+                        "transfer": transfer}[args[-1]]
+            if args[0] == "ip":
+                return json.dumps([{"dev":dev}])
+            self.assertEqual(args[0], "ping")
+            self.assertEqual(args[args.index("-I")+1], "sm-pair")
+            self.assertEqual(args[-1], "10.1.2.3")
+            return ping
+        with patch.object(sm,"WG_LINK_CONFIG",Path(__file__)), patch.object(sm,"run",side_effect=fake), \
+             patch.object(sm.time,"time",return_value=1000):
+            return sm.wireguard_status(probe=probe), calls
+
+    def test_dedicated_link_counts_are_redacted_and_probe_is_explicit(self):
+        passive,calls=self.observe(probe=False)
+        self.assertEqual(passive, {"state":"recent","rx":20,"tx":30,"age":10,"probe":None})
+        self.assertFalse(any(c[0]=="ping" for c in calls))
+        active,_=self.observe()
+        self.assertTrue(active["probe"])
+        self.assertNotIn("peer",sm.wireguard_summary(active))
+        self.assertNotIn("10.1.2.3",json.dumps(active))
+
+    def test_no_recent_handshake_or_incomplete_echo(self):
+        self.assertEqual(self.observe(hs="0")[0]["state"],"waiting")
+        self.assertEqual(self.observe(hs="1")[0]["state"],"stale")
+        self.assertEqual(self.observe(hs="1010")[0]["state"],"stale")
+        self.assertFalse(self.observe(ping="3 packets transmitted, 2 received,")[0]["probe"])
+        self.assertEqual(self.observe(transfer="different 1 2")[0]["state"],"unavailable")
+
+    def test_no_public_or_default_route_probes(self):
+        for item in ({"address":"0.0.0.0/0"},{"address":"203.0.113.8/32"},
+                     {"address":"10.1.2.0/24"},{"address":"10.1.2.3/32\nsecond 10.1.2.4/32"},
+                     {"dev":"eth0"}):
+            report,calls=self.observe(**item)
+            self.assertEqual(report["state"],"unavailable")
+            self.assertFalse(any(c[0]=="ping" for c in calls))
+
+    def test_unconfigured_link_is_optional_and_admin_only(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(sm,"WG_LINK_CONFIG",Path(d)/"missing"), \
+                patch.object(sm,"run") as call:
+            self.assertIsNone(sm.wireguard_status())
+            call.assert_not_called()
+        self.assertIn("renderLink(d.wireguard)",sm.web_dashboard_html())
+        self.assertNotIn("wireguard",sm.safari_test_html().lower())
+
+
 class OfflineTests(unittest.TestCase):
     def test_dns_new_idempotent_conflict(self):
         s = state()

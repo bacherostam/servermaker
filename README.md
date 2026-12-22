@@ -136,6 +136,12 @@ Choose the network and VPN state on the phone for each run. Each of four 256 KiB
 
 Version 3.3.3 prevents overlapping device status polls. If a phone loses the response to a report upload, the next successful poll checks the saved run ID. Retrying the same report within the 20-entry history preserves its original timestamp and keeps any newer result in place. A pending report stays in memory while the page is open.
 
+### Optional server-to-server WireGuard checks (3.4.0)
+
+For hosts with a separately provisioned `wg-quick@sm-pair` link, the authenticated dashboard and `sermake --status` show handshake freshness and aggregate interface counters. The device page has no link controls or metadata. The installer does not create peers, open ports, or change routes for this feature.
+
+Run `sermake --wireguard-check` or the full server check in the dashboard for an active test. It requires a single private IPv4 /32 peer routed through `sm-pair`. The CLI exits successfully only for a recent handshake and three returned ICMP echoes with 1200-byte payloads. Counters include keepalives and other tunnel traffic. Verify application transfers separately. WireGuard configuration and key backups are outside the SERMAKE stack lifecycle.
+
 ### Repair, update and cleanup
 
 - **Reinstall / repair:** pulls the pinned images and recreates only the managed containers, retaining configuration, databases, clients, passwords and certificates. Brief interruption is expected.

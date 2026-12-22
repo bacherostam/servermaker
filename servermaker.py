@@ -46,7 +46,9 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.3.3"
+VERSION = "3.4.0"
+WG_LINK = "sm-pair"
+WG_LINK_CONFIG = Path("/etc/wireguard") / (WG_LINK + ".conf")
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2809,6 +2811,61 @@ def web_operation_lock():
         yield
 
 
+def wireguard_status(*, probe=False):
+    """Observe only the dedicated point-to-point interface. Never read private keys."""
+    if not WG_LINK_CONFIG.is_file() or WG_LINK_CONFIG.is_symlink():
+        return None
+    result = {"state": "unavailable", "age": None, "rx": None, "tx": None, "probe": None}
+
+    def single_peer(column):
+        lines = run("wg", "show", WG_LINK, column, capture=True, quiet=True, timeout=3).splitlines()
+        require(len(lines) == 1, "Expected one WireGuard peer.")
+        return lines[0].split()
+
+    try:
+        key, address = single_peer("allowed-ips")
+        route = ipaddress.IPv4Network(address)
+        require(route.prefixlen == 32 and any(route.subnet_of(ipaddress.IPv4Network(cidr))
+                for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")),
+                "Expected one private host route.")
+        peer = str(route.network_address)
+        routes = json.loads(run("ip", "-j", "route", "get", peer, capture=True, quiet=True, timeout=3))
+        require(isinstance(routes, list) and len(routes) == 1 and isinstance(routes[0], dict)
+                and routes[0].get("dev") == WG_LINK, "WireGuard route is not active.")
+        if probe:
+            result["probe"] = False
+            try:
+                # Bind to this interface and require the complete echo series.
+                data = run("ping", "-n", "-I", WG_LINK, "-M", "do", "-s", "1200",
+                           "-c", "3", "-i", "0.5", "-w", "6", peer, capture=True, quiet=True, timeout=8)
+                result["probe"] = bool(re.search(r"3 packets transmitted, 3 received,", data))
+            except Failure:
+                pass
+        hkey, timestamp = single_peer("latest-handshakes")
+        tkey, rx, tx = single_peer("transfer")
+        require(key == hkey == tkey and all(x.isdecimal() for x in (timestamp, rx, tx)),
+                "Inconsistent WireGuard snapshot.")
+        age = int(time.time()) - int(timestamp) if int(timestamp) else None
+        state = "waiting" if age is None else "recent" if 0 <= age <= 180 else "stale"
+        result.update(state=state, age=age, rx=int(rx), tx=int(tx))
+    except (Failure, OSError, ValueError, TypeError):
+        pass
+    return result
+
+
+def wireguard_summary(info):
+    if not info:
+        return "Not configured"
+    text = info["state"]
+    if info["age"] is not None:
+        text += f" | handshake age {info['age']}s"
+    if info["rx"] is not None:
+        text += f" | RX {info['rx']} B, TX {info['tx']} B"
+    if info["probe"] is not None:
+        text += " | echo 3/3" if info["probe"] else " | echo incomplete"
+    return text
+
+
 def web_container_summary():
     result = {}
     try:
@@ -2954,6 +3011,7 @@ def web_status_payload(s, token, server):
             "panel_url": f"https://{s['panel']}{s['panel_path']}",
             "safari_url": safari_test_url(s),
             "client_uri": client_uri(s), "containers": web_container_summary(),
+            "wireguard": wireguard_status(),
             "csrf": web_csrf(s, token), "job": server.job, "xhttp": xhttp_payload,
             "ios": ios_payload, "last_device_test": device,
             "device_reports": web_device_reports_read(),
@@ -3041,6 +3099,10 @@ def web_run_job(server, kind):
             except (Failure, OSError, ValueError) as exc:
                 checks.append({"name": "Cloudflare VLESS data", "ok": False, "detail": redact(str(exc))})
             checks.append({"name": "Origin guard", "ok": origin_guard_status()})
+            link = wireguard_status(probe=True)
+            if link:
+                checks.append({"name": "WireGuard", "ok": link["probe"] is True and link["state"] == "recent",
+                               "detail": wireguard_summary(link)})
             checks.extend({"name": row["label"], "ok": row["running"], "detail": row["state"]}
                           for row in web_container_summary().values())
             web_job_update(server, state="done", progress=100, message="آزمایش سرور کامل شد.",
@@ -3278,7 +3340,9 @@ def web_dashboard_html():
 <section id="profiles" class="card"><div class="between"><div><h2>۲. پروفایل‌های WebSocket مخصوص آیفون</h2><p class="muted">هر پروفایل UUID مستقل دارد؛ بنابراین ترافیک واقعی همان تست جداگانه اندازه‌گیری می‌شود.</p></div><div class="row"><button data-job="ios-start">ساخت/بررسی پروفایل‌های WS</button><button data-job="ios-cleanup" class="red">حذف پروفایل‌های WS</button></div></div><div id="iosProfiles"><p class="muted">هنوز پروفایل آزمایشی ساخته نشده است.</p></div></section>
 <section class="card"><div class="between"><div><h2>۳. پروفایل جایگزین XHTTP برای آیفون</h2><p class="muted">HTTP/2 + packet-up، با UUID معتبر و پورت کاملاً داخلی. مبدا عمومی نمی‌شود.</p></div><div class="row"><button data-job="xhttp">ساخت/بررسی XHTTP</button><button data-job="xhttp-cleanup" class="red">حذف XHTTP</button></div></div><div id="xhttp"><p class="muted">هنوز پروفایل XHTTP ساخته نشده است.</p></div></section>
 <section class="card"><h2>روش تست ساده‌شده</h2><div class="notice">این پنل مدیریتی فقط روی لپ‌تاپ باز می‌ماند. یک‌بار QR پنل Safari را با آیفون باز کن؛ از آن پس آزمون، کانفیگ‌های تازه، ثبت نتیجه و مشاهدهٔ ترافیک همگی روی همان صفحهٔ آیفون انجام می‌شوند و گزارش کامل خودکار اینجا ذخیره می‌شود.</div></section>
-<section id="server" class="card"><div class="between"><div><h2>سلامت سرور و Cloudflare</h2><p class="muted">TLS، دادهٔ VLESS، کانتینرها و Origin Guard بدون تغییر تنظیمات بررسی می‌شوند.</p></div><button data-job="server">اجرای آزمایش کامل سرور</button></div><div id="services" class="metric"></div><div id="checks"></div></section>
+<section id="server" class="card"><div class="between"><div><h2>سلامت سرور و Cloudflare</h2><p class="muted">TLS، دادهٔ VLESS، کانتینرها و Origin Guard بدون تغییر تنظیمات بررسی می‌شوند.</p></div><button data-job="server">اجرای آزمایش کامل سرور</button></div><div id="services" class="metric"></div>
+<div id="wgLink" class="notice" hidden><div class="between"><b>ارتباط خصوصی دو سرور · WireGuard</b><span id="wgState"></span></div>
+<p id="wgStats" class="ltr"></p><p class="muted">شمارنده‌ها مربوط به کل تونل بین دو سرور هستند. برای بررسی رفت‌وبرگشت بسته‌ها، آزمایش کامل سرور را اجرا کنید.</p></div><div id="checks"></div></section>
 <section id="config" class="card"><div class="between"><div><h2>پنل و کانفیگ اصلی</h2><p class="muted">برای استفادهٔ روزمره؛ پروفایل‌های بالا فقط برای جداسازی عیب هستند.</p></div><div class="row"><a id="panelLink" class="btn" target="_blank" rel="noopener">باز کردن 3x-ui</a><button id="copyClient">کپی کانفیگ</button><button id="qrClient" class="alt">نمایش QR</button></div></div><textarea id="client" readonly rows="4"></textarea></section>
 <section id="operations" class="card jobbar"><div class="between"><h3>عملیات جاری</h3><span id="jobState" class="pill">آماده</span></div><div id="jobText" class="muted">آماده</div><progress id="progress" max="100" value="0"></progress><p id="jobError" class="bad"></p></section>
 </div></section></div><div id="toast"></div><div id="qrModal" class="modal"><div class="modalbox"><div class="between"><h2 id="qrTitle">QR کانفیگ</h2><button id="closeQr" class="alt">بستن</button></div><img id="qrImage" alt="QR کانفیگ"><p class="muted">با اسکنر داخلی برنامهٔ کلاینت اسکن کنید؛ دوربین معمولی ممکن است لینک VLESS را باز نکند.</p></div></div>
@@ -3295,7 +3359,13 @@ function renderSafariLink(url){
   if(url) $('#safariLink').href = url;
   else $('#safariLink').removeAttribute('href');
 }
-function render(d){$('#phase').innerHTML=yes(d.phase==='complete');$('#host').textContent=d.hostname;$('#guard').innerHTML=yes(d.origin_guard);$('#tls').innerHTML=yes(d.backend_tls);$('#security').textContent=d.security;$('#version').textContent='SERMAKE '+d.version;$('#panelLink').href=d.panel_url;$('#client').value=d.client_uri;renderSafariLink(d.safari_url);const report=d.device_reports?.[0]||d.last_device_test;$('#deviceReport').value=report?JSON.stringify(report,null,2):'هنوز گزارشی ثبت نشده است.';$('#services').innerHTML=Object.values(d.containers).map(x=>`<div><span class="dot ${x.running?'on':''}"></span> <b>${esc(x.label)}</b><div class="muted ltr">${esc(x.state)}</div></div>`).join('');renderJob(d.job);renderIos(d.ios);renderXhttp(d.xhttp);renderRecommendation(d.recommendation);if(d.last_device_test)renderDevice(d.last_device_test);else $('#deviceResult').innerHTML='<p class="muted">هنوز آزمونی از پنل Safari آیفون دریافت نشده است.</p>'}
+function renderLink(w){
+  $('#wgLink').hidden=!w;
+  if(!w)return;
+  $('#wgState').textContent=({recent:'دست‌دهی اخیر',waiting:'در انتظار اولین اتصال',stale:'دست‌دهی قدیمی',unavailable:'ارتباط قابل بررسی نیست'})[w.state]||'نامشخص';
+  $('#wgStats').textContent=w.rx==null?'':('RX '+fmt(w.rx)+' B  ·  TX '+fmt(w.tx)+' B'+(w.age==null?'':'  ·  '+fmt(w.age)+' s'));
+}
+function render(d){renderLink(d.wireguard);$('#phase').innerHTML=yes(d.phase==='complete');$('#host').textContent=d.hostname;$('#guard').innerHTML=yes(d.origin_guard);$('#tls').innerHTML=yes(d.backend_tls);$('#security').textContent=d.security;$('#version').textContent='SERMAKE '+d.version;$('#panelLink').href=d.panel_url;$('#client').value=d.client_uri;renderSafariLink(d.safari_url);const report=d.device_reports?.[0]||d.last_device_test;$('#deviceReport').value=report?JSON.stringify(report,null,2):'هنوز گزارشی ثبت نشده است.';$('#services').innerHTML=Object.values(d.containers).map(x=>`<div><span class="dot ${x.running?'on':''}"></span> <b>${esc(x.label)}</b><div class="muted ltr">${esc(x.state)}</div></div>`).join('');renderJob(d.job);renderIos(d.ios);renderXhttp(d.xhttp);renderRecommendation(d.recommendation);if(d.last_device_test)renderDevice(d.last_device_test);else $('#deviceResult').innerHTML='<p class="muted">هنوز آزمونی از پنل Safari آیفون دریافت نشده است.</p>'}
 function renderRecommendation(r){if(!r)return;const xhttpAction=['prefer-xhttp','edge-intermittent'].includes(r.code)?'<div class="row" style="margin-top:12px"><button data-job="xhttp">ساخت/بررسی XHTTP آیفون</button></div>':'';$('#recommendation').innerHTML=`<div class="recommend ${esc(r.tone)}"><h2>${esc(r.title)}</h2><div>${esc(r.detail)}</div>${xhttpAction}</div>`}
 function renderJob(j){if(!j)return;$('#progress').value=j.progress||0;$('#jobText').textContent=j.message||'آماده';$('#jobError').textContent=j.error||'';$('#jobState').textContent=j.state==='running'?'در حال اجرا':j.state==='error'?'خطا':'آماده';if(j.result?.checks)$('#checks').innerHTML=j.result.checks.map(x=>`<div class="line"><span class="${x.ok?'ok':'bad'}">${x.ok?'✓':'✗'}</span> ${esc(x.name)} <span class="muted ltr">${esc(x.detail||'')}</span></div>`).join('');if(j.state==='running'&&!poll)poll=setInterval(load,1500);if(j.state!=='running'&&poll){clearInterval(poll);poll=null}}
 function resultButtons(kind,key,current){return `<div class="row"><button class="good" data-record-kind="${kind}" data-record-key="${esc(key)}" data-record="works">پایدار</button><button class="warnbtn" data-record-kind="${kind}" data-record-key="${esc(key)}" data-record="unstable">ناپایدار</button><button class="red" data-record-kind="${kind}" data-record-key="${esc(key)}" data-record="fails">ناموفق</button><span class="pill">نتیجه: ${esc(labelResult(current))}</span></div>`}
@@ -6557,6 +6627,9 @@ def host_status(s):
         running = row.get("State") == "running" and row.get("Health") != "unhealthy"
         field(label, style("● Running" if running else "● " + str(row.get("State") or "Unknown").title(), "green" if running else "yellow"))
     field("UFW / SSH", security_label())
+    link = wireguard_status()
+    if link:
+        field("WireGuard", wireguard_summary(link))
     field("Fail2ban", "Active" if ok("systemctl", "is-active", "--quiet", "fail2ban") else "Inactive / unknown")
     field("Backend TLS", "Enabled" if s.get("backend_tls") else "Reverse proxy only")
     field("Origin guard", "Installed (Cloudflare only)" if origin_guard_status() else "Missing / unverified")
@@ -7046,6 +7119,7 @@ def main():
     modes.add_argument("--origin-guard", action="store_true", help=argparse.SUPPRESS)
     modes.add_argument("--refresh-origin-guard", action="store_true", help=argparse.SUPPRESS)
     modes.add_argument("--mobile-diagnostics", action="store_true", help="test Cloudflare DNS/TLS/WS and authenticated VLESS data")
+    modes.add_argument("--wireguard-check", action="store_true", help="test only the private sm-pair link")
     modes.add_argument("--protect-origin", action="store_true", help="apply Cloudflare-only ingress and mobile settings to existing stack")
     modes.add_argument("--ios-compatibility", action="store_true", help="open physical-iPhone compatibility test")
     modes.add_argument("--web-daemon", action="store_true", help=argparse.SUPPRESS)
@@ -7102,6 +7176,12 @@ def main():
         except Failure as exc:
             if "Another SERMAKE process" not in str(exc):
                 raise
+        return
+    if args.wireguard_check:
+        link = wireguard_status(probe=True)
+        print("WireGuard: " + wireguard_summary(link))
+        if not link or link["state"] != "recent" or link["probe"] is not True:
+            raise SystemExit(1)
         return
     release = check_os(require_resources=not (args.reset or args.uninstall))
     if args.check:

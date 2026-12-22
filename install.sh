@@ -7,7 +7,7 @@ __sermake_install() (
     set -euo pipefail
     umask 077
     local base="https://raw.githubusercontent.com/bacherostam/servermaker/main"
-    local release="3.3.3"
+    local release="3.4.0"
     local cache_key
     cache_key="${release}-$(date +%s%N)-$$"
     local tmp
@@ -44,7 +44,7 @@ compile(source, "servermaker.py", "exec")
 print("  Verified SERMAKE " + sys.argv[2] + " SHA256 " + expected[0])
 PY
     # Explicit noninteractive management operations need no terminal or input.
-    if [[ "${1:-}" == "--reset" || "${1:-}" == "--uninstall" || "${1:-}" == "--check" || "${1:-}" == "--self-test" || "${1:-}" == "--mobile-diagnostics" || "${1:-}" == "--ios-compatibility" ]]; then
+    if [[ "${1:-}" == "--reset" || "${1:-}" == "--uninstall" || "${1:-}" == "--check" || "${1:-}" == "--self-test" || "${1:-}" == "--mobile-diagnostics" || "${1:-}" == "--wireguard-check" || "${1:-}" == "--ios-compatibility" ]]; then
         "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" "SERMAKE_CLOUDFLARE_MANUAL=${SERMAKE_CLOUDFLARE_MANUAL:-0}" python3 "$tmp/servermaker.py" "$@"
     elif [[ -t 0 ]]; then
         "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" "SERMAKE_CLOUDFLARE_MANUAL=${SERMAKE_CLOUDFLARE_MANUAL:-0}" python3 "$tmp/servermaker.py" "$@"
