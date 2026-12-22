@@ -44,7 +44,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.7.0"
+VERSION = "2.7.1"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -3273,8 +3273,12 @@ def verify_xhttp_public(s, session):
     status = run("curl", "--silent", "--show-error", "--max-time", "20", "--noproxy", "*",
                  "--resolve", f"{s['proxy']}:443:{ip}", "-o", "/dev/null", "-w", "%{http_code}",
                  f"https://{s['proxy']}{session['path']}", capture=True, quiet=True).strip()
-    require(status == "400",
-            f"Cloudflare/XHTTP route preflight returned unexpected HTTP {status}; expected 400 before authentication.")
+    # Different Xray/Nginx releases can reject the deliberately unauthenticated
+    # request with a different client-error status.  This is only a routing
+    # preflight; the real UUID-authenticated Xray client below is authoritative.
+    require(status in {"400", "405", "415"},
+            f"Cloudflare/XHTTP route preflight returned unexpected HTTP {status}; "
+            "expected an unauthenticated protocol rejection (400, 405 or 415).")
     session["edge_status"] = status
     session["edge_reachable"] = True
 
@@ -3283,8 +3287,8 @@ def xhttp_edge_status(session):
     status = str(session.get("edge_status") or "-")
     if not session.get("edge_reachable"):
         return f"Not verified (HTTP {status})"
-    if status == "400":
-        return "Route preflight reached Xray (expected unauthenticated HTTP 400)"
+    if status in {"400", "405", "415"}:
+        return f"Route preflight reached Xray (expected unauthenticated HTTP {status})"
     return f"Reached through Cloudflare (HTTP {status})"
 
 
@@ -3399,7 +3403,9 @@ def start_xhttp_test(s):
     token = npm_auth(s)
     cloudflare_token, zone_id = dns_token_for(s["zone"])
     try:
-        ensure_cloudflare_xhttp(cloudflare_token, zone_id)
+        cloudflare_features = ensure_cloudflare_xhttp(cloudflare_token, zone_id)
+        session["cloudflare_grpc_api"] = cloudflare_features["grpc_api"]
+        write_xhttp_test(session)
         xhttp_inbound(s, session)
         xhttp_npm_route(s, token, session, install=True)
         verify_xhttp_public(s, session)
@@ -3441,6 +3447,10 @@ def show_xhttp_test(s, session, mode="ios-h2"):
     field("End-to-end test", "Passed with this UUID" if session.get("synthetic_verified") else "Not verified")
     field("MTU", "1280")
     field("Mux", "Off")
+    if mode == "stream-h2" and session.get("cloudflare_grpc_api") is False:
+        note("Cloudflare no longer exposes the gRPC toggle through Zone Settings API. "
+             "This stream-up profile is experimental; packet-up is the verified compatibility profile.",
+             important=True)
     print("\n  Import link:\n  " + uri)
     print_qr(uri)
     copy_items_menu([("XHTTP import link", uri)], back_label="Continue")
@@ -4523,13 +4533,30 @@ def ensure_cloudflare_setting(token, zone_id, setting_name, expected, label):
             f"Cloudflare did not persist the required {label} setting.")
 
 
+def ensure_cloudflare_optional_setting(token, zone_id, setting_name, expected, label):
+    """Best-effort a documented dashboard feature absent from the Zone Settings API."""
+    try:
+        ensure_cloudflare_setting(token, zone_id, setting_name, expected, label)
+    except Failure as exc:
+        detail = str(exc.detail or "")
+        unavailable = (exc.http_status in (400, 404)
+                       and re.search(r"undefined zone setting|not found", detail, re.I))
+        if not unavailable:
+            raise
+        note(f"Cloudflare does not expose the {label} toggle through this zone API; "
+             "continuing with the authenticated XHTTP end-to-end test.", important=True)
+        return False
+    return True
+
+
 def ensure_cloudflare_xhttp(token, zone_id):
-    """Enable every Cloudflare protocol needed by the managed XHTTP profiles."""
+    """Enable API-backed XHTTP features; validate packet-up with a real client later."""
     ensure_cloudflare_setting(token, zone_id, "http2", "on", "HTTP/2")
     ensure_cloudflare_setting(token, zone_id, "http3", "on", "HTTP/3")
-    ensure_cloudflare_setting(token, zone_id, "grpc", "on", "gRPC")
+    grpc_api = ensure_cloudflare_optional_setting(token, zone_id, "grpc", "on", "gRPC")
     ensure_cloudflare_setting(token, zone_id, "origin_max_http_version", 2,
                               "HTTP/2 to Origin")
+    return {"grpc_api": grpc_api}
 
 
 def secure_mobile_migration(s):

@@ -1776,9 +1776,33 @@ class OriginMobileTests(unittest.TestCase):
                 writes.append((name,body["value"]));values[name]=body["value"]
             return {"value":values[name],"editable":True}
         with patch.object(sm,"cf",side_effect=cf):
-            sm.ensure_cloudflare_xhttp("fake","zone")
+            result=sm.ensure_cloudflare_xhttp("fake","zone")
         self.assertEqual(writes,[("http2","on"),("http3","on"),("grpc","on"),
                                  ("origin_max_http_version",2)])
+        self.assertTrue(result["grpc_api"])
+
+    def test_cloudflare_xhttp_tolerates_undefined_grpc_zone_setting(self):
+        values={"http2":"on","http3":"on","origin_max_http_version":2}
+        def cf(token,path,method="GET",body=None):
+            name=path.rsplit("/",1)[-1]
+            if name=="grpc":
+                raise sm.Failure("GET settings/grpc: HTTP 400",
+                                 detail="Undefined zone setting: grpc",http_status=400)
+            return {"value":values[name],"editable":True}
+        with patch.object(sm,"cf",side_effect=cf),patch.object(sm,"note"):
+            result=sm.ensure_cloudflare_xhttp("fake","zone")
+        self.assertFalse(result["grpc_api"])
+
+    def test_cloudflare_xhttp_does_not_hide_grpc_permission_error(self):
+        def cf(token,path,method="GET",body=None):
+            name=path.rsplit("/",1)[-1]
+            if name=="grpc":
+                raise sm.Failure("GET settings/grpc: HTTP 403",
+                                 detail="Permission denied",http_status=403)
+            return {"value":"on","editable":True}
+        with patch.object(sm,"cf",side_effect=cf):
+            with self.assertRaises(sm.Failure):
+                sm.ensure_cloudflare_xhttp("fake","zone")
 
 
 if __name__ == "__main__":
