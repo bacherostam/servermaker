@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.1.4"
+VERSION = "3.2.0"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -2677,6 +2677,13 @@ def web_container_summary():
     return result
 
 
+def traffic_since_baseline(up, down, baseline=None):
+    baseline = baseline if isinstance(baseline, dict) else {}
+    base_up = int(baseline.get("up") or 0)
+    base_down = int(baseline.get("down") or 0)
+    return max(0, int(up or 0) - base_up), max(0, int(down or 0) - base_down)
+
+
 def web_ios_payload(s):
     session = read_ios_test()
     if not session or session.get("phase") != "active":
@@ -2688,7 +2695,8 @@ def web_ios_payload(s):
     profiles = []
     for profile in session["profiles"]:
         traffic = stats.get(profile["email"], {})
-        up, down = int(traffic.get("up") or 0), int(traffic.get("down") or 0)
+        up, down = traffic_since_baseline(traffic.get("up"), traffic.get("down"),
+                                          profile.get("traffic_baseline"))
         profiles.append({
             "key": profile["key"], "title": profile["title"], "mtu": profile["mtu"],
             "fingerprint": profile.get("fingerprint") or "پیش‌فرض برنامه",
@@ -2776,7 +2784,8 @@ def web_status_payload(s, token, server):
     traffic = None
     if xhttp and xhttp.get("phase") == "active":
         try:
-            up, down = xhttp_stats(s, xhttp)
+            up, down = traffic_since_baseline(*xhttp_stats(s, xhttp),
+                                              xhttp.get("traffic_baseline"))
             traffic = {"up": up, "down": down, "total": up + down}
         except (Failure, OSError, ValueError):
             traffic = {"up": 0, "down": 0, "total": 0}
@@ -2804,6 +2813,30 @@ def web_status_payload(s, token, server):
 def web_job_update(server, **values):
     with server.job_lock:
         server.job.update(values)
+
+
+def web_reset_test_results(s, server):
+    """Clear observations while preserving every test UUID, route and client."""
+    ios = read_ios_test()
+    xhttp = read_xhttp_test()
+    ios_stats = ios_live_stats(s) if ios and ios.get("phase") == "active" else {}
+    xhttp_current = xhttp_stats(s, xhttp) if xhttp and xhttp.get("phase") == "active" else None
+    if ios and ios.get("phase") == "active":
+        for profile in ios["profiles"]:
+            current = ios_stats.get(profile["email"], {})
+            profile["result"] = "not-tested"
+            profile["note"] = ""
+            profile["traffic_baseline"] = {
+                "up": int(current.get("up") or 0), "down": int(current.get("down") or 0),
+            }
+        write_ios_test(ios)
+    if xhttp and xhttp.get("phase") == "active":
+        xhttp["result"] = "not-tested"
+        xhttp["note"] = ""
+        xhttp["traffic_baseline"] = {"up": xhttp_current[0], "down": xhttp_current[1]}
+        write_xhttp_test(xhttp)
+    WEB_DEVICE_RESULT.unlink(missing_ok=True)
+    server.device_result = None
 
 
 def web_run_job(server, kind):
@@ -2870,6 +2903,13 @@ def web_run_job(server, kind):
                 verify_public(s, data=True)
             web_job_update(server, state="done", progress=100,
                            message="تعمیر امن انجام و مسیر عمومی دوباره تأیید شد.", result={"repaired": True})
+        elif kind == "results-reset":
+            web_job_update(server, progress=35, message="پاک‌کردن نتایج و ثبت مبنای تازهٔ ترافیک…")
+            with web_operation_lock():
+                web_reset_test_results(s, server)
+            web_job_update(server, state="done", progress=100,
+                           message="نتایج پاک شد؛ پروفایل‌ها و UUIDها بدون تغییر باقی ماندند.",
+                           result={"results_reset": True})
         else:
             raise Failure("Unsupported web job.")
     except BaseException as exc:
@@ -2892,7 +2932,7 @@ def web_dashboard_html():
 <section id="login" class="card" style="max-width:440px;margin:9vh auto"><h1>ورود به مدیریت SERMAKE</h1><p class="muted">این حساب مستقل از 3x-ui و NPM است.</p><input id="user" autocomplete="username" placeholder="نام کاربری"><input id="pass" type="password" autocomplete="current-password" placeholder="رمز عبور"><button id="loginBtn">ورود امن</button><p id="loginError" class="bad"></p></section>
 <section id="app" class="layout"><nav class="side"><a class="focus" href="#iphone">دستیار اتصال آیفون</a><a href="#profiles">پروفایل‌های آزمایشی</a><a href="#server">سلامت سرور</a><a href="#config">کانفیگ اصلی</a><a href="#operations">عملیات جاری</a></nav><div class="content">
 <div class="grid"><div class="card stat"><h3>وضعیت نصب</h3><div id="phase" class="value"></div><p id="host" class="muted ltr"></p></div><div class="card stat"><h3>محافظت مبدا</h3><div id="guard" class="value"></div><p class="muted">فقط از Cloudflare</p></div><div class="card stat"><h3>TLS سرتاسری</h3><div id="tls" class="value"></div><p class="muted">Cloudflare ← NPM ← Xray</p></div><div class="card stat"><h3>امنیت میزبان</h3><div id="security" class="value"></div><p id="version" class="muted ltr"></p></div></div>
-<section id="iphone" class="card"><div class="between"><div><span class="pill">پیشنهاد ویژهٔ آیفون</span><h1>دستیار تشخیص اتصال</h1><p class="muted">از لبهٔ Cloudflare تا ترافیک احرازشدهٔ Xray را مرحله‌به‌مرحله بررسی می‌کند.</p></div><button data-job="repair-mobile" class="alt">اعمال تعمیر امن مسیر موبایل</button></div><div class="stepper"><div class="step active">۱. آزمون Safari</div><div class="step">۲. ساخت پروفایل</div><div class="step">۳. اتصال یک‌دقیقه‌ای</div><div class="step">۴. ثبت نتیجه</div></div><div id="recommendation"></div></section>
+<section id="iphone" class="card"><div class="between"><div><span class="pill">پیشنهاد ویژهٔ آیفون</span><h1>دستیار تشخیص اتصال</h1><p class="muted">از لبهٔ Cloudflare تا ترافیک احرازشدهٔ Xray را مرحله‌به‌مرحله بررسی می‌کند.</p></div><div class="row"><button data-job="repair-mobile" class="alt">اعمال تعمیر امن مسیر موبایل</button><button data-job="results-reset" class="red">پاک‌کردن نتایج آزمون‌ها</button></div></div><div class="stepper"><div class="step active">۱. آزمون Safari</div><div class="step">۲. ساخت پروفایل</div><div class="step">۳. اتصال یک‌دقیقه‌ای</div><div class="step">۴. ثبت نتیجه</div></div><div id="recommendation"></div></section>
 <section class="card"><div class="between"><div><h2>۱. آزمون واقعی از خود آیفون</h2><p class="muted">این صفحه را در Safari آیفون باز کن. چهار بارگیری HTTPS و ۲۰ رفت‌وبرگشت WebSocket طی حدود ۲۵ ثانیه انجام می‌شود.</p></div><button id="deviceTest">شروع آزمون ۲۵ ثانیه‌ای</button></div><progress id="deviceProgress" max="24" value="0"></progress><div id="deviceLive" class="muted"></div><div id="deviceResult"></div></section>
 <section id="profiles" class="card"><div class="between"><div><h2>۲. پروفایل‌های WebSocket مخصوص آیفون</h2><p class="muted">هر پروفایل UUID مستقل دارد؛ بنابراین ترافیک واقعی همان تست جداگانه اندازه‌گیری می‌شود.</p></div><div class="row"><button data-job="ios-start">ساخت/بررسی پروفایل‌های WS</button><button data-job="ios-cleanup" class="red">حذف پروفایل‌های WS</button></div></div><div id="iosProfiles"><p class="muted">هنوز پروفایل آزمایشی ساخته نشده است.</p></div></section>
 <section class="card"><div class="between"><div><h2>۳. پروفایل جایگزین XHTTP برای آیفون</h2><p class="muted">HTTP/2 + packet-up، با UUID معتبر و پورت کاملاً داخلی. مبدا عمومی نمی‌شود.</p></div><div class="row"><button data-job="xhttp">ساخت/بررسی XHTTP</button><button data-job="xhttp-cleanup" class="red">حذف XHTTP</button></div></div><div id="xhttp"><p class="muted">هنوز پروفایل XHTTP ساخته نشده است.</p></div></section>
@@ -2919,7 +2959,7 @@ async function copy(v){try{await navigator.clipboard.writeText(v);toast('در ک
 async function showQr(value,title){try{const r=await fetch('api/qr',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify({value})});if(!r.ok){const d=await r.json().catch(()=>({}));throw Error(d.error||'ساخت QR ناموفق بود.')}const blob=await r.blob();if(qrUrl)URL.revokeObjectURL(qrUrl);qrUrl=URL.createObjectURL(blob);$('#qrImage').src=qrUrl;$('#qrTitle').textContent=title;$('#qrModal').classList.add('open')}catch(e){toast(e.message)}}
 async function startJob(kind){try{await api('api/job',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind})});toast('عملیات شروع شد.');load()}catch(e){toast(e.message)}}
 async function record(kind,key,result){try{const path=kind==='ios'?'api/ios-result':'api/xhttp-result';await api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,result,note:''})});toast('نتیجه ثبت شد.');load()}catch(e){toast(e.message)}}
-document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.copyId)copy($('#'+b.dataset.copyId).value);if(b.dataset.qrId)showQr($('#'+b.dataset.qrId).value,b.dataset.qrTitle||'QR کانفیگ');if(b.dataset.job)startJob(b.dataset.job);if(b.dataset.record)record(b.dataset.recordKind,b.dataset.recordKey,b.dataset.record)});$('#copyClient').onclick=()=>copy($('#client').value);$('#qrClient').onclick=()=>showQr($('#client').value,'کانفیگ اصلی');$('#closeQr').onclick=()=>$('#qrModal').classList.remove('open');$('#qrModal').onclick=e=>{if(e.target.id==='qrModal')$('#qrModal').classList.remove('open')};
+document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.copyId)copy($('#'+b.dataset.copyId).value);if(b.dataset.qrId)showQr($('#'+b.dataset.qrId).value,b.dataset.qrTitle||'QR کانفیگ');if(b.dataset.job){if(b.dataset.job==='results-reset'&&!confirm('فقط نتایج و شمارندهٔ این دور پاک شوند؟ پروفایل‌ها و UUIDها باقی می‌مانند.'))return;startJob(b.dataset.job)}if(b.dataset.record)record(b.dataset.recordKind,b.dataset.recordKey,b.dataset.record)});$('#copyClient').onclick=()=>copy($('#client').value);$('#qrClient').onclick=()=>showQr($('#client').value,'کانفیگ اصلی');$('#closeQr').onclick=()=>$('#qrModal').classList.remove('open');$('#qrModal').onclick=e=>{if(e.target.id==='qrModal')$('#qrModal').classList.remove('open')};
 $('#loginBtn').onclick=async()=>{try{const r=await fetch('api/login',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('#user').value,password:$('#pass').value})});const d=await r.json();if(!r.ok)throw Error(d.error||'ورود ناموفق');$('#pass').value='';load()}catch(e){$('#loginError').textContent=e.message}};$('#pass').addEventListener('keydown',e=>{if(e.key==='Enter')$('#loginBtn').click()});$('#logout').onclick=async()=>{try{await api('api/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})}catch(e){}showLogin()};
 function renderDevice(d){const stable=d.ok&&d.echoes>=18&&d.close_code===1000,httpsOk=Math.min(4,Math.floor(Number(d.bytes||0)/262144));$('#deviceResult').innerHTML=`<div class="metric"><div><b>HTTPS</b><div class="ltr">${fmt(httpsOk)}/4 · ${fmt(d.bytes)} bytes · ${fmt(d.http_ms)} ms</div><div class="muted">${fmt(d.http_errors||0)} خطا</div></div><div><b>WebSocket</b><div class="ltr">${fmt(d.echoes)}/20 · ${fmt(d.rtt_ms||0)} ms</div></div><div><b>بسته‌شدن</b><div class="ltr">${esc(d.close_code||'-')} · clean=${esc(Boolean(d.clean))}</div></div></div><div class="line ${stable?'ok':'bad'}">${stable?'مسیر Safari → Cloudflare → NPM پایدار بود.':'اتصال ناپایدار یا ناقص بازتولید شد.'}</div>`}
 $('#deviceTest').onclick=async()=>{const b=$('#deviceTest'),live=$('#deviceLive'),bar=$('#deviceProgress'),started=performance.now(),out={schema:2,ua:navigator.userAgent,bytes:0,http_ms:0,http_errors:0,echoes:0,rtt_ms:0,close_code:0,clean:false,duration_ms:0,ok:false};b.disabled=true;bar.value=0;live.textContent='در حال آزمون HTTPS…';try{for(let i=0;i<4;i++){const t=performance.now();try{const r=await fetch('api/payload?n='+Math.random(),{cache:'no-store'});if(!r.ok)throw Error();const buf=await r.arrayBuffer();out.bytes+=buf.byteLength;out.http_ms+=Math.round(performance.now()-t)}catch(e){out.http_errors++}bar.value++}live.textContent='WebSocket وصل شد؛ Safari را حدود ۲۰ ثانیه باز نگه دارید…';await new Promise(resolve=>{const ws=new WebSocket(new URL('ws',location.href).href.replace(/^http/,'ws'));let sent=0,sum=0,done=false,timer=null,kill=null,pending=new Map();const finish=()=>{if(done)return;done=true;clearInterval(timer);clearTimeout(kill);out.rtt_ms=Math.round(sum/Math.max(1,out.echoes));resolve()};kill=setTimeout(()=>{try{ws.close()}catch(e){}finish()},30000);ws.onopen=()=>{timer=setInterval(()=>{if(sent>=20){clearInterval(timer);setTimeout(()=>{try{ws.close(1000,'complete')}catch(e){}},1200);return}const value='sermake-'+sent+'-'+Date.now();pending.set(value,performance.now());ws.send(value);sent++;bar.value=4+sent;live.textContent=`پاسخ WebSocket: ${out.echoes}/20`},1000)};ws.onmessage=e=>{const t=pending.get(String(e.data));if(t!==undefined){sum+=performance.now()-t;pending.delete(String(e.data));out.echoes++}};ws.onerror=()=>{};ws.onclose=e=>{out.close_code=e.code;out.clean=e.wasClean;finish()}})}catch(e){}out.duration_ms=Math.round(performance.now()-started);out.ok=out.bytes>=1048576&&out.http_errors===0&&out.echoes>=18&&out.close_code===1000;live.textContent=out.ok?'آزمون کامل شد.':'آزمون با خطا یا قطع اتصال تمام شد.';renderDevice(out);try{await api('api/device-result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});await load()}catch(e){toast('نتیجه روی صفحه مشخص است، اما ارسال آن به سرور ناموفق بود.')}b.disabled=false};
@@ -3124,7 +3164,8 @@ class SermakeWebHandler(http.server.BaseHTTPRequestHandler):
             return self.json_response(400, {"error": "درخواست نامعتبر است."})
         if path == "/api/job":
             kind = body.get("kind")
-            if kind not in ("server", "xhttp", "xhttp-cleanup", "ios-start", "ios-cleanup", "repair-mobile"):
+            if kind not in ("server", "xhttp", "xhttp-cleanup", "ios-start", "ios-cleanup",
+                            "repair-mobile", "results-reset"):
                 return self.json_response(400, {"error": "عملیات نامعتبر است."})
             with self.server.job_lock:
                 if self.server.job.get("state") == "running":

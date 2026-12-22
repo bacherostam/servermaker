@@ -1550,6 +1550,8 @@ class WebDashboardTests(unittest.TestCase):
         self.assertIn("آزمون ۲۵ ثانیه‌ای",page)
         self.assertIn('data-job="ios-start"',page)
         self.assertIn('data-job="repair-mobile"',page)
+        self.assertIn('data-job="results-reset"',page)
+        self.assertIn("فقط نتایج و شمارندهٔ این دور پاک شوند؟",page)
         self.assertIn("edge-intermittent",page)
         self.assertIn("Math.floor(Number(d.bytes||0)/262144)",page)
         self.assertNotIn("fonts.googleapis.com",page)
@@ -1613,6 +1615,41 @@ class WebDashboardTests(unittest.TestCase):
             self.assertEqual(saved["echoes"],20)
             self.assertEqual(saved["close_code"],1000)
             self.assertTrue(saved["ok"])
+
+    def test_dashboard_reset_clears_observations_without_deleting_profiles(self):
+        import tempfile
+        server=self.server();server.device_result={"ok":False,"echoes":15}
+        ios={"schema":1,"phase":"active","profiles":[{
+            "key":"safe-1280","id":"ios-uuid","email":"ios@example",
+            "result":"unstable","note":"old result",
+        }]}
+        xhttp={"schema":2,"phase":"active","client_id":"xhttp-uuid",
+               "email":"xhttp@example","result":"fails","note":"old result"}
+        with tempfile.TemporaryDirectory() as d:
+            result_path=Path(d)/"device.json";result_path.write_text("{}")
+            with patch.object(sm,"WEB_DEVICE_RESULT",result_path), \
+                 patch.object(sm,"read_ios_test",return_value=ios), \
+                 patch.object(sm,"read_xhttp_test",return_value=xhttp), \
+                 patch.object(sm,"ios_live_stats",return_value={"ios@example":{"up":120,"down":880}}), \
+                 patch.object(sm,"xhttp_stats",return_value=(300,1700)), \
+                 patch.object(sm,"write_ios_test") as save_ios, \
+                 patch.object(sm,"write_xhttp_test") as save_xhttp:
+                sm.web_reset_test_results(server.state,server)
+        self.assertEqual(ios["profiles"][0]["id"],"ios-uuid")
+        self.assertEqual(xhttp["client_id"],"xhttp-uuid")
+        self.assertEqual(ios["profiles"][0]["result"],"not-tested")
+        self.assertEqual(ios["profiles"][0]["note"],"")
+        self.assertEqual(ios["profiles"][0]["traffic_baseline"],{"up":120,"down":880})
+        self.assertEqual(xhttp["result"],"not-tested")
+        self.assertEqual(xhttp["note"],"")
+        self.assertEqual(xhttp["traffic_baseline"],{"up":300,"down":1700})
+        self.assertIsNone(server.device_result)
+        self.assertFalse(result_path.exists())
+        save_ios.assert_called_once_with(ios);save_xhttp.assert_called_once_with(xhttp)
+
+    def test_dashboard_reset_traffic_baseline_never_goes_negative(self):
+        self.assertEqual(sm.traffic_since_baseline(100,50,{"up":60,"down":40}),(40,10))
+        self.assertEqual(sm.traffic_since_baseline(5,2,{"up":60,"down":40}),(0,0))
 
     def test_dashboard_records_ios_profile_result_without_touching_uuid(self):
         server=self.server();token=sm.web_session_token(server.state);cookie="sermake_web="+token

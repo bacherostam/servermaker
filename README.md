@@ -124,6 +124,8 @@ Version 3.1.3 replaces the dashboard installer’s fragile translated-text asser
 
 Version 3.1.4 classifies partial physical-iPhone results separately from a total Cloudflare/HTTPS failure. The dashboard now reports completed HTTPS samples out of four, preserves WebSocket evidence, labels mixed results as an intermittent edge/mobile path, and offers the iPhone HTTP/2 XHTTP profile directly instead of incorrectly recommending repeated server repair.
 
+Version 3.2.0 adds a dashboard action that clears physical-Safari and recorded profile outcomes without deleting test clients, UUIDs, routes or configuration. It snapshots current per-client Xray counters as a new baseline, so subsequent traffic starts visually from zero and belongs to the new test round.
+
 ### Repair, update and cleanup
 
 - **Reinstall / repair:** pulls the pinned images and recreates only the managed containers, retaining configuration, databases, clients, passwords and certificates. Brief interruption is expected.
