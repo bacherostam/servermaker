@@ -1513,6 +1513,14 @@ class WebDashboardTests(unittest.TestCase):
         self.assertNotIn("ListenStream=",unit)
         self.assertNotIn("0.0.0.0",unit)
 
+    def test_dashboard_update_restarts_resident_daemon(self):
+        import inspect
+        source=inspect.getsource(sm.ensure_web_dashboard)
+        self.assertIn('run("systemctl", "restart", WEB_UNIT.name',source)
+        self.assertNotIn('run("systemctl", "enable", "--now", WEB_UNIT.name',source)
+        main_source=inspect.getsource(sm.main)
+        self.assertIn("args.install or not current.get(\"web_ready\")",main_source)
+
     def test_dashboard_is_vazirmatn_rtl_and_iphone_first(self):
         page=sm.web_dashboard_html()
         self.assertIn('lang="fa" dir="rtl"',page)

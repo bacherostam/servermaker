@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -3249,7 +3249,13 @@ def ensure_web_dashboard(s):
             "Existing SERMAKE web service conflicts.")
     atomic_text(WEB_UNIT, unit, 0o644)
     run("systemctl", "daemon-reload", quiet=True)
-    run("systemctl", "enable", "--now", WEB_UNIT.name, quiet=True)
+    # `enable --now` does not restart an already running daemon.  That left the
+    # old Python process (and its embedded HTML/CSS) alive after a SERMAKE
+    # update, so the browser kept receiving the previous dashboard and fonts.
+    # A deliberate restart is safe here: NPM reconnects to the private Unix
+    # socket, while no public listener or client tunnel is changed.
+    run("systemctl", "enable", WEB_UNIT.name, quiet=True)
+    run("systemctl", "restart", WEB_UNIT.name, quiet=True)
     socket_path = ROOT / "npm/data" / WEB_SOCKET
     def socket_ready():
         require(socket_path.is_socket(), "SERMAKE web socket is not ready.")
@@ -6483,8 +6489,10 @@ def menu(release, public_ip=None):
             elif choice == "17":
                 xhttp_compatibility_menu(s)
             elif choice == "18":
-                if not s.get("web_ready"):
-                    ensure_web_dashboard(s)
+                # Always reconcile and restart the persistent daemon.  This
+                # makes option 18 a self-healing entry point after upgrades,
+                # even when older state already says `web_ready`.
+                ensure_web_dashboard(s)
                 web_dashboard_details(s)
             elif choice == "10":
                 logs = sorted(LOG_DIR.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True)
@@ -6651,7 +6659,8 @@ def main():
                 return
         if STATE.exists():
             current = read_state()
-            if current.get("phase") == "complete" and not current.get("cleanup_started") and not current.get("web_ready"):
+            if (current.get("phase") == "complete" and not current.get("cleanup_started")
+                    and (args.install or not current.get("web_ready"))):
                 configure_runtime(current)
                 register_secrets(current)
                 with stage(1, 1, "Enabling SERMAKE web dashboard"):

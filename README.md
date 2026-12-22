@@ -116,6 +116,8 @@ Version 3.0.2 recognizes exact SERMAKE-generated XHTTP and physical-iPhone probe
 
 Version 3.1.0 turns the persistent dashboard into an iPhone-first troubleshooting center. It bundles the Vazirmatn font locally, runs a sustained physical-Safari HTTPS/WebSocket test, creates isolated WebSocket and XHTTP profiles, reads authenticated per-UUID Xray traffic, renders local QR codes, records device outcomes, and explains whether a failure is before Cloudflare, on WebSocket, before Xray authentication, or after the tunnel reaches Xray. A deliberate repair action reapplies only the managed mobile/origin settings and retains the existing fail-closed protection for unrelated custom NPM configuration. No new public origin port is opened.
 
+Version 3.1.1 restarts the persistent web daemon after every install or update instead of merely enabling an already-running service. This guarantees that the new dashboard, bundled Vazirmatn assets, lock diagnostics, and iPhone workflow are actually served. Opening the dashboard from menu option 18 also reconciles and restarts the service as a self-healing action.
+
 ### Repair, update and cleanup
 
 - **Reinstall / repair:** pulls the pinned images and recreates only the managed containers, retaining configuration, databases, clients, passwords and certificates. Brief interruption is expected.
