@@ -1362,9 +1362,60 @@ class QuickLoginTests(unittest.TestCase):
              patch.object(sm,"copy_public_link",return_value="requested"), \
              patch.object(sm,"note") as note:
             sm.copy_items_menu([("import link","vless://example")])
-        message=note.call_args.args[0]
-        self.assertIn("request sent",message)
-        self.assertNotIn("copied",message)
+        messages=" ".join(call.args[0] for call in note.call_args_list)
+        self.assertIn("request sent",messages)
+        self.assertNotIn(" copied "," "+messages+" ")
+
+    def test_clipboard_menu_uses_browser_fallback_for_blocking_ssh_client(self):
+        s=state();s.update(phase="complete",backend_tls=True)
+        with patch.object(sm,"live_terminal",return_value=True), \
+             patch.object(sm,"choose",return_value="1"), \
+             patch.object(sm,"copy_public_link",return_value="requested"), \
+             patch.object(sm,"browser_clipboard_copy") as browser:
+            sm.copy_items_menu([("import link","vless://example")],browser_state=s)
+        browser.assert_called_once_with(s,"import link","vless://example")
+
+    def test_browser_clipboard_page_never_receives_fragment_value(self):
+        import http.client
+        import io
+        import threading
+        import time
+        from types import SimpleNamespace
+        server=SimpleNamespace(panel="panel.example.com",deadline=time.monotonic()+60,
+                               copied=False,finished=threading.Event())
+        def exchange(method, *, origin=None, body=b""):
+            headers={"Host":"panel.example.com","Connection":"close"}
+            if origin is not None: headers["Origin"]=origin
+            if body:
+                headers["Content-Type"]="application/json"
+                headers["Content-Length"]=str(len(body))
+            wire=(f"{method} /copy HTTP/1.1\r\n"+"".join(f"{k}: {v}\r\n" for k,v in headers.items())+"\r\n").encode()+body
+            class MemorySocket:
+                def __init__(self): self.output=io.BytesIO()
+                def makefile(self,mode,*args): return io.BytesIO(wire)
+                def sendall(self,data): self.output.write(data)
+            sock=MemorySocket();sm.BrowserClipboardHandler(sock,"",server)
+            class ResponseSocket:
+                def makefile(self,mode,*args): return io.BytesIO(sock.output.getvalue())
+            res=http.client.HTTPResponse(ResponseSocket());res.begin()
+            return res.status,res.read().decode()
+        secret="vless://secret-value"
+        code,page=exchange("GET")
+        self.assertEqual(code,200)
+        self.assertNotIn(secret,page)
+        self.assertIn("location.hash.slice(1)",page)
+        self.assertIn("history.replaceState",page)
+        self.assertEqual(exchange("POST",origin="https://evil.example",body=b'{"done":true}')[0],403)
+        self.assertEqual(exchange("POST",origin="https://panel.example.com",body=b'{"done":true}')[0],204)
+        self.assertTrue(server.copied)
+        self.assertTrue(server.finished.is_set())
+
+    def test_browser_clipboard_proxy_is_private_unix_route(self):
+        s=state()
+        config=sm.browser_clipboard_config(s)
+        self.assertIn("access_log off",config)
+        self.assertIn("unix:/data/.sermake-clipboard.sock:/copy",config)
+        self.assertNotIn(s["public_ip"],config)
 
 
     def test_ios_profile_matrix_is_safe_standard_ws(self):

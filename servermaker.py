@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shutil
 import socket
 import sqlite3
@@ -44,7 +45,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "2.7.2"
+VERSION = "2.8.0"
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
 LOCK_HANDLE = None
 PROMPT_ACTIVE = False
@@ -1112,7 +1113,7 @@ def copy_public_link(url):
     return "requested"
 
 
-def copy_items_menu(items, *, back_label="Continue"):
+def copy_items_menu(items, *, back_label="Continue", browser_state=None):
     """Offer explicit numbered clipboard actions without logging payloads."""
     if not live_terminal():
         return
@@ -1130,10 +1131,18 @@ def copy_items_menu(items, *, back_label="Continue"):
     if result == "copied":
         note(f"{label} copied to the terminal clipboard.")
     elif result == "requested" or result is True:  # True keeps external callers backward-compatible.
-        note("Clipboard request sent to the SSH terminal. Try Paste now. "
-             "If the value is absent, this terminal blocks OSC 52 and a server program cannot override it; "
-             "use the displayed value/QR or enable remote clipboard access in the terminal settings.",
+        note("Clipboard request sent to the SSH terminal. If Paste is empty, the terminal did not accept OSC 52.",
              important=True)
+        if browser_state is not None:
+            try:
+                browser_clipboard_copy(browser_state, label, value)
+            except (Failure, OSError, ValueError) as exc:
+                log("Browser clipboard fallback unavailable: " + redact(str(exc)))
+                note("The secure browser-copy fallback could not be opened; use the displayed value/QR.",
+                     important=True)
+        else:
+            note("This stage cannot publish the browser fallback yet; use the displayed value/QR or enable "
+                 "remote clipboard access in the terminal settings.", important=True)
     else:
         note("No usable clipboard channel is available; copy the displayed value manually or scan its QR.",
              important=True)
@@ -2077,6 +2086,8 @@ def npm_auth(s):
 # ---- One-time 3x-ui browser login (no password or session cookie in the URL) ----
 QUICK_LOGIN_TTL = 120
 QUICK_LOGIN_SOCKET = ".sermake-login.sock"
+CLIPBOARD_TTL = 180
+CLIPBOARD_SOCKET = ".sermake-clipboard.sock"
 
 
 def quick_login_path(s):
@@ -2104,6 +2115,50 @@ location = {path} {{
     proxy_read_timeout 45s;
     proxy_pass http://unix:/data/{QUICK_LOGIN_SOCKET}:/login;
 }}"""
+
+
+def browser_clipboard_path(s):
+    base = s["panel_path"]
+    require(isinstance(base, str) and re.fullmatch(r"/[A-Za-z0-9_-]+/", base),
+            "The panel URL path is not a supported managed path.")
+    return base + "sermake-copy"
+
+
+def browser_clipboard_config(s):
+    path = browser_clipboard_path(s)
+    return upstream_tls_config(s, PANEL_PORT) + f"""
+
+# Temporary SERMAKE browser clipboard endpoint. The copied value stays in the URL fragment.
+location = {path} {{
+    access_log off;
+    client_max_body_size 1k;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Origin $http_origin;
+    proxy_set_header Cookie "";
+    proxy_set_header Authorization "";
+    proxy_set_header Connection "";
+    proxy_set_header Upgrade "";
+    proxy_read_timeout 45s;
+    proxy_pass http://unix:/data/{CLIPBOARD_SOCKET}:/copy;
+}}"""
+
+
+def browser_clipboard_proxy(s, token):
+    rows = [r for r in npm_call("/nginx/proxy-hosts", token)
+            if s["panel"] in r.get("domain_names", [])]
+    require(len(rows) == 1, "Could not uniquely identify the managed panel proxy.")
+    row = rows[0]
+    config = upstream_tls_config(s, PANEL_PORT)
+    require(type(row.get("id")) is int and row["id"] > 0
+            and row.get("domain_names") == [s["panel"]]
+            and row.get("forward_host") == "xui" and row.get("forward_port") == PANEL_PORT
+            and row.get("forward_scheme") == "https" and row.get("ssl_forced")
+            and row.get("enabled") and row.get("access_list_id") == 0
+            and not row.get("locations")
+            and row.get("advanced_config") in (config, browser_clipboard_config(s)),
+            "Browser clipboard requires the unmodified managed HTTPS panel proxy.")
+    return f"/nginx/proxy-hosts/{row['id']}"
 
 
 def quick_login_proxy(s, token):
@@ -2261,22 +2316,168 @@ class QuickLoginServer(socketserver.UnixStreamServer):
         log("Temporary login request did not complete.")
 
 
-def quick_login_socket():
+def temporary_npm_socket(name, description):
+    require(re.fullmatch(r"\.sermake-[a-z-]+\.sock", name), "Invalid temporary socket name.")
     private_directory(ROOT)
     parent = ROOT / "npm/data"
     require(parent.is_dir() and not parent.is_symlink() and not parent.parent.is_symlink(),
             "Managed NPM data directory is unsafe or missing.")
-    path = parent / QUICK_LOGIN_SOCKET
+    path = parent / name
     if path.exists() or path.is_symlink():
         info = path.lstat()
         require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid(),
-                "Unexpected file at the temporary login socket path.")
+                f"Unexpected file at the temporary {description} socket path.")
         with socket.socket(socket.AF_UNIX) as probe:
             probe.settimeout(1)
             result = probe.connect_ex(str(path))
-        require(result == errno.ECONNREFUSED, "An existing one-time login listener or unsafe socket is present.")
+        require(result == errno.ECONNREFUSED,
+                f"An existing temporary {description} listener or unsafe socket is present.")
         path.unlink()
     return path
+
+
+def quick_login_socket():
+    return temporary_npm_socket(QUICK_LOGIN_SOCKET, "login")
+
+
+class BrowserClipboardHandler(http.server.BaseHTTPRequestHandler):
+    """Serve a copy button while keeping the clipboard value out of HTTP requests."""
+    def log_message(self, fmt, *args):
+        pass
+
+    def address_string(self):
+        return "local-proxy"
+
+    def respond(self, status, body=b"", *, nonce=None):
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8" if nonce else "text/plain; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        if nonce:
+            self.send_header("Content-Security-Policy",
+                             f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+                             "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def valid_target(self):
+        return self.path == "/copy" and self.headers.get("Host") == self.server.panel
+
+    def do_GET(self):
+        if not self.valid_target() or time.monotonic() >= self.server.deadline:
+            return self.respond(404, b"Not found.")
+        nonce = secrets.token_urlsafe(24)
+        html = """<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SERMAKE · Browser clipboard</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#101827;color:#e5edf7;font:16px system-ui}
+main{width:min(520px,calc(100% - 40px));padding:28px;border:1px solid #334155;border-radius:20px;background:#172337;box-sizing:border-box}
+h1{font-size:25px}p{color:#a7b9cd;line-height:1.55}textarea{width:100%;height:130px;box-sizing:border-box;background:#0d1523;color:#dbeafe;border:1px solid #475569;border-radius:10px;padding:12px;resize:vertical}
+button{width:100%;margin-top:14px;padding:14px;border:0;border-radius:10px;background:#38bdf8;color:#082f49;font-weight:800;font-size:17px}</style>
+<main><strong>SERMAKE</strong><h1>Copy to this device</h1>
+<p id="status">Preparing the value locally in your browser…</p><textarea id="value" readonly></textarea>
+<button id="copy" type="button">Copy</button></main>
+<script nonce="NONCE">const statusText=document.getElementById('status'),box=document.getElementById('value'),button=document.getElementById('copy');
+const raw=location.hash.slice(1);history.replaceState(null,'',location.pathname);
+function decode(v){if(!/^[A-Za-z0-9_-]{1,65536}$/.test(v))throw Error();let b=v.replace(/-/g,'+').replace(/_/g,'/');b+='='.repeat((4-b.length%4)%4);const bytes=Uint8Array.from(atob(b),c=>c.charCodeAt(0));return new TextDecoder('utf-8',{fatal:true}).decode(bytes)}
+let value='';try{value=decode(raw);box.value=value;statusText.textContent='The value stayed in the URL fragment and was not sent to the server.'}catch(e){statusText.textContent='Open a new browser-copy link from SERMAKE.';button.disabled=true}
+async function copied(){try{await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',cache:'no-store',body:'{"done":true}'})}catch(e){}}
+button.addEventListener('click',async()=>{let ok=false;try{await navigator.clipboard.writeText(value);ok=true}catch(e){box.focus();box.select();try{ok=document.execCommand('copy')}catch(x){}}
+if(ok){statusText.textContent='Copied. Return to your SSH app and paste it.';button.textContent='Copied';button.disabled=true;copied()}else{statusText.textContent='Automatic copy was blocked. Select the text above and copy it manually.'}});
+</script></html>""".replace("NONCE", nonce)
+        self.respond(200, html.encode("utf-8"), nonce=nonce)
+
+    def do_POST(self):
+        if (not self.valid_target() or time.monotonic() >= self.server.deadline
+                or self.headers.get("Origin") != "https://" + self.server.panel
+                or self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json"):
+            return self.respond(403, b"Forbidden.")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length)) if 1 <= length <= 64 else None
+        except (ValueError, OSError):
+            body = None
+        if body != {"done": True}:
+            return self.respond(400, b"Invalid request.")
+        self.server.copied = True
+        self.server.finished.set()
+        self.respond(204)
+
+
+class BrowserClipboardServer(socketserver.UnixStreamServer):
+    def get_request(self):
+        conn, addr = super().get_request()
+        conn.settimeout(4)
+        return conn, addr
+
+    def handle_error(self, request, client_address):
+        log("Temporary browser clipboard request did not complete.")
+
+
+def browser_clipboard_copy(s, label, value):
+    require(s.get("backend_tls") and s.get("phase") == "complete" and not PENDING.exists(),
+            "Complete managed end-to-end TLS before using browser clipboard.")
+    encoded = base64.urlsafe_b64encode(value.encode("utf-8")).decode("ascii").rstrip("=")
+    require(1 <= len(encoded) <= 65536, "The selected value is too large for browser clipboard.")
+    REDACTIONS.add(encoded)
+    host = fqdn(s["panel"])
+    public_path = browser_clipboard_path(s)
+    socket_path = temporary_npm_socket(CLIPBOARD_SOCKET, "clipboard")
+    server = BrowserClipboardServer(str(socket_path), BrowserClipboardHandler)
+    server.panel = host
+    server.deadline = time.monotonic() + CLIPBOARD_TTL
+    server.finished = threading.Event()
+    server.copied = False
+    os.chmod(socket_path, 0o666)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    token = route = None
+    base, temporary = upstream_tls_config(s, PANEL_PORT), browser_clipboard_config(s)
+    try:
+        token = npm_auth(s)
+        route = browser_clipboard_proxy(s, token)
+        change_quick_login_proxy(route, token, base, temporary)
+        compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
+        page = run("curl", "--fail", "--silent", "--show-error", "--max-time", "10",
+                   "--noproxy", "*", "--resolve", f"{host}:443:127.0.0.1",
+                   f"https://{host}{public_path}", capture=True, quiet=True)
+        require("Copy to this device" in page, "Browser clipboard route failed its HTTPS check.")
+        link = f"https://{host}{public_path}#{encoded}"
+        print("\n  " + style("Browser clipboard fallback", "green"))
+        print("  Open this temporary link on the device where you want to paste, then tap Copy:")
+        print("  " + link)
+        print(f"  It expires in {CLIPBOARD_TTL} seconds. Press Enter to cancel waiting.")
+        with interactive_prompt():
+            while not server.finished.wait(0.25) and time.monotonic() < server.deadline:
+                try:
+                    readable, _writeable, _errors = select.select([sys.stdin], [], [], 0)
+                except (OSError, ValueError):
+                    readable = []
+                if readable:
+                    sys.stdin.readline()
+                    break
+        if server.copied:
+            note(f"{label} copied by the browser on this device.")
+        elif time.monotonic() >= server.deadline:
+            note("Browser-copy link expired; the displayed value remains available.", important=True)
+        else:
+            note("Browser-copy waiting cancelled.")
+    finally:
+        server.shutdown()
+        worker.join(timeout=5)
+        server.server_close()
+        socket_path.unlink(missing_ok=True)
+        if route is not None:
+            try:
+                change_quick_login_proxy(route, token, temporary, base)
+                compose("exec", "-T", "npm", "nginx", "-t", quiet=True)
+                verify_panel(s, host)
+            except (Failure, OSError):
+                note("Temporary browser-copy route could not be removed. Its private socket is closed.", important=True)
 
 
 def quick_panel_login(s):
@@ -2984,7 +3185,7 @@ def physical_iphone_probe(s):
         print("  " + link)
         prepare_qr()
         print_qr(link)
-        copy_items_menu([("physical iPhone test link", link)], back_label="Start test")
+        copy_items_menu([("physical iPhone test link", link)], back_label="Start test", browser_state=s)
         server.deadline = time.monotonic() + IPHONE_PROBE_TTL
         announced = False
         with interactive_prompt():
@@ -3498,7 +3699,7 @@ def show_xhttp_test(s, session, mode="ios-h2"):
              important=True)
     print("\n  Import link:\n  " + uri)
     print_qr(uri)
-    copy_items_menu([("XHTTP import link", uri)], back_label="Continue")
+    copy_items_menu([("XHTTP import link", uri)], back_label="Continue", browser_state=s)
     print("  Import this one profile, set MTU 1280 and Mux off, then browse for at least one minute.")
 
 
@@ -3727,7 +3928,7 @@ def show_ios_profile(s,session):
     p=session["profiles"][int(choice)-1];uri=ios_profile_uri(s,p,p["id"]);prepare_qr();banner(p["title"])
     field("MTU",p["mtu"]);field("Mux","Off");field("Early data","Off");field("TLS fingerprint",p.get("fingerprint") or "Client default");field("ALPN",p.get("alpn") or "Automatic")
     print("\n  Import link:\n  "+uri);print_qr(uri)
-    copy_items_menu([("iOS import link", uri)], back_label="Continue")
+    copy_items_menu([("iOS import link", uri)], back_label="Continue", browser_state=s)
     print("  Set this MTU in SNI Tunnel, keep Mux off, connect and browse,\n  then record the result before the next profile.")
 def record_ios_result(session):
     choice=choose([(str(i),p["title"]) for i,p in enumerate(session["profiles"],1)]+[("0","Back")],"Profile tested")
@@ -4860,7 +5061,7 @@ def provision(release, public_ip=None):
     print("  A changed server hostname will refresh the interactive shell after exiting setup.")
     copy_items_menu([("panel URL", f"https://{s['panel']}{s['panel_path']}"),
                      ("VLESS import link", client_uri(s)),
-                     ("SERMAKE command", "sermake")], back_label="Finish")
+                     ("SERMAKE command", "sermake")], back_label="Finish", browser_state=s)
     return True
 
 
@@ -4934,7 +5135,7 @@ def details(s, target):
     actions.append(("0", "Back"))
     action = choose(actions, default="0")
     if action == "1":
-        copy_items_menu(copyable, back_label="Back")
+        copy_items_menu(copyable, back_label="Back", browser_state=s)
     elif action == "2":
         quick_panel_login(s)
         prompt_input("\n  Press Enter to return to the menu...")
@@ -5062,7 +5263,7 @@ def xui_menu(s):
             # Native binary output may contain private credentials; display only, never log it.
             settings_output = compose("exec", "-T", "xui", "/app/x-ui", "setting", "-show", capture=True)
             print(settings_output)
-            copy_items_menu([("displayed 3x-ui settings", settings_output)], back_label="Back")
+            copy_items_menu([("displayed 3x-ui settings", settings_output)], back_label="Back", browser_state=s)
         elif choice in {"3", "4", "5"}:
             require(not PENDING.exists(), "Wait for SSH security confirmation or rollback.")
             action = {"3": "start", "4": "stop", "5": "restart"}[choice]
