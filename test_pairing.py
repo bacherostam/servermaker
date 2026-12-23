@@ -123,6 +123,36 @@ class Roles(unittest.TestCase):
 
 
 class Enrollment(unittest.TestCase):
+    def test_old_channel_packet_recovered_on_expected_peer(self):
+        with patch.object(p, 'verify') as probe, patch.object(p, 'cmd') as command, \
+                patch.object(p, 'out', side_effect=['key 127.0.0.1:30274', 'key 127.0.0.1:30277']), \
+                patch('relay_parallel.endpoint') as activate:
+            p.confirm_parallel({}, 'key')
+        self.assertEqual(probe.call_count, 2)
+        command.assert_called_once_with('systemctl', 'is-active', 'sermake-parallel.service')
+        activate.assert_called_once_with(True)
+
+    def test_parallel_recovery_refuses_wrong_or_extra_peers(self):
+        for value in ('wrong 127.0.0.1:30274', 'key 127.0.0.1:123', 'key 127.0.0.1:30277 extra', ''):
+            with patch.object(p, 'verify'), patch.object(p, 'out', return_value=value), \
+                    patch('relay_parallel.endpoint') as activate, self.assertRaises(p.PairError):
+                p.confirm_parallel({}, 'key')
+            activate.assert_not_called()
+
+    def test_parallel_recovery_bounded(self):
+        with patch.object(p, 'verify'), patch.object(p, 'cmd'), \
+                patch.object(p, 'out', return_value='key 127.0.0.1:30274'), \
+                patch('relay_parallel.endpoint') as activate, self.assertRaises(p.PairError):
+            p.confirm_parallel({}, 'key')
+        self.assertEqual(activate.call_count, 2)
+
+    def test_status_checks_actual_endpoint(self):
+        for port, expected in ((30274, False), (30277, True)):
+            with patch.object(sm, 'wireguard_status', return_value=dict(state='recent', probe=True)), \
+                    patch.object(sm, 'wireguard_summary', return_value='ok'), \
+                    patch.object(sm, 'run', return_value='key 127.0.0.1:' + str(port)):
+                self.assertEqual(sm.pair_status(dict(role='iran', phase='connected')), expected)
+
     def test_code_round_trip_and_expiry(self):
         pin, secret = secrets.token_bytes(32), secrets.token_bytes(32)
         code = p.invitation('1.1.1.1', pin, secret, 1510, True)

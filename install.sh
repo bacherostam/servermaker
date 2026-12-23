@@ -7,7 +7,7 @@ __sermake_install() (
     set -euo pipefail
     umask 077
     local base="https://raw.githubusercontent.com/bacherostam/servermaker/pairing-beta-3.9"
-    local release="3.9.0"
+    local release="3.9.1"
     local cache_key
     cache_key="${release}-$(date +%s%N)-$$"
     local tmp

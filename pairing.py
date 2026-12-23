@@ -538,7 +538,22 @@ def verify(s):
     raise PairError('WireGuard handshake or private data probe failed.')
 
 
-def parallel(s):
+def confirm_parallel(s, peerkey):
+    """A late authenticated packet on the old socket can move the WG endpoint back."""
+    import relay_parallel as distributor
+    for attempt in range(3):
+        verify(s)
+        endpoint = out('wg', 'show', 'sm-pair', 'endpoints').split()
+        if endpoint == [peerkey, distributor.PARALLEL]:
+            return
+        check(endpoint == [peerkey, distributor.ORIGINAL], 'Unexpected WireGuard peer or endpoint.')
+        check(attempt < 2, 'The private endpoint would not stay on the parallel channels.')
+        cmd('systemctl', 'is-active', 'sermake-parallel.service')
+        # Reuse the privileged hook's peer, route and socket checks.
+        distributor.endpoint(True)
+
+
+def parallel(s, peerkey):
     base = Path('/usr/local/lib/sermake-parallel')
     own(s, base, mode=0o755)
     put(base / 'relay_parallel.py', (HOME / 'relay_parallel.py').read_bytes(), 0o644)
@@ -546,14 +561,14 @@ def parallel(s):
     for name in ('sermake-parallel-link.service', 'sermake-parallel.service'):
         unit(s, name, (HOME / name).read_bytes())
     up(s, 'sermake-parallel.service')
-    verify(s)
-    check(out('wg', 'show', 'sm-pair', 'endpoints').endswith('127.0.0.1:30277'))
+    confirm_parallel(s, peerkey)
     counts = Path('/run/sermake-parallel/counts.json')
     for _ in range(8):
         cmd('ping', '-n', '-c', 5, '-i', '0.25', '-w', 3, '-I', 'sm-pair', addresses(s)[1], optional=True)
         if counts.is_file():
             state = json.loads(counts.read_bytes())
             if state['down1'] and state['down2'] and state['peak'] <= 16384:
+                confirm_parallel(s, peerkey)
                 return
         time.sleep(1)
     raise PairError('Both parallel channels must return private traffic.')
@@ -581,9 +596,13 @@ def exchange(s, sock, route, sm):
     check(recv(sock) == {'step': 'ready'})
     verify(s)
     if iran:
-        parallel(s)
-    send(sock, {'step': 'verified'})
-    check(recv(sock) == {'step': 'verified'})
+        # Let the exit finish its single-channel probes before changing the endpoint.
+        check(recv(sock) == {'step': 'verified'})
+        parallel(s, offer['pub'])
+        send(sock, {'step': 'verified'})
+    else:
+        send(sock, {'step': 'verified'})
+        check(recv(sock) == {'step': 'verified'})
     if s['full']:
         route.activate(s, sock, sm)
     verify(s)

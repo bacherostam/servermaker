@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.9.0"
+VERSION = "3.9.1"
 WG_LINK = "sm-pair"
 WG_LINK_CONFIG = Path("/etc/wireguard") / (WG_LINK + ".conf")
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
@@ -6669,7 +6669,7 @@ def geographic_name(country, city, identity):
 PAIR_HOME = Path("/var/lib/sermake-pair")
 PAIR_STATE = PAIR_HOME / "pair.json"
 PAIR_ASSETS = {
-    "pairing.py": "a8fe5761527dbce1b14da0df9c66e89e4377bbf826c76c811aad2552d9285ed2",
+    "pairing.py": "6d2f80f1af82af4b730d78e49d7e18a34663a117ae52f34f802c3293152d7556",
     "pair_route.py": "da64d4b2a8ae08bc85dea372f095d66a714bf12a24166e51a73d8363f0e90adf",
     "pair-warp.Dockerfile": "69c69b5ae140de41bda326ffc7020583e0148863c5fbdfc50ae2b04e91d8a993",
     "relay_issue.py": "57130f26ada0886c328bc45edde6f6193ee61f8bd9fd4946ec9dcb36c32c05d0",
@@ -6787,6 +6787,11 @@ def pair_status(current):
     link = wireguard_status(probe=True)
     print("  WireGuard: " + wireguard_summary(link))
     ok = bool(link and link["state"] == "recent" and link["probe"])
+    if current["role"] == "iran" and link and link.get("probe"):
+        peers = run("wg", "show", "sm-pair", "endpoints", capture=True, quiet=True, timeout=4).split()
+        parallel = len(peers) == 2 and peers[1] == "127.0.0.1:30277"
+        print("  WireGuard endpoint: " + ("parallel" if parallel else "parallel inactive"))
+        ok = ok and parallel
     for name in current.get("started", []):
         require(re.fullmatch(r"(?:wg-quick@sm-pair|sermake-[a-z0-9-]+)\.(service|timer)", name),
                 "Unknown service name.")
