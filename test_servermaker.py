@@ -232,6 +232,16 @@ class WireGuardTests(unittest.TestCase):
         self.assertFalse(self.observe(ping="3 packets transmitted, 2 received,")[0]["probe"])
         self.assertEqual(self.observe(transfer="different 1 2")[0]["state"],"unavailable")
 
+    def test_explicit_rtt_summary_does_not_copy_addresses(self):
+        body = ("from 10.1.2.3\n3 packets transmitted, 3 received, 0% packet loss\n"
+                "rtt min/avg/max/mdev = 86.224/152.950/371.945/21.543 ms")
+        status, _ = self.observe(ping=body)
+        self.assertTrue(status["probe"])
+        self.assertIn("RTT min/avg/max 86.2/152.9/371.9 ms", sm.wireguard_summary(status))
+        self.assertNotIn("10.1.2.3", str(status))
+        self.assertFalse(self.observe(ping="13 packets transmitted, 3 received,")[0]["probe"])
+        self.assertNotIn("rtt_ms", self.observe(ping=body.replace("371.945", "15"))[0])
+
     def test_no_public_or_default_route_probes(self):
         for item in ({"address":"0.0.0.0/0"},{"address":"203.0.113.8/32"},
                      {"address":"10.1.2.0/24"},{"address":"10.1.2.3/32\nsecond 10.1.2.4/32"},
@@ -247,6 +257,55 @@ class WireGuardTests(unittest.TestCase):
             call.assert_not_called()
         self.assertIn("renderLink(d.wireguard)",sm.web_dashboard_html())
         self.assertNotIn("wireguard",sm.safari_test_html().lower())
+
+
+class InstagramCheckTests(unittest.TestCase):
+    def check_exit(self, output="200 0.125000 512 0", bad_rule=False, active=True, guard=True):
+        calls = []
+
+        def fake(*args, **kwargs):
+            self.assertTrue(kwargs["capture"] and kwargs["quiet"])
+            self.assertEqual(args[0], "docker")
+            calls.append(args)
+            if args[1] == "inspect":
+                return "b" * 64
+            self.assertIn("b" * 64, args)
+            if "nft" in args:
+                return 'meta skuid 63387 oifname "CloudflareWARP" accept\nmeta skuid 63387 reject' if guard else ""
+            if "ip" in args:
+                return ("" if bad_rule and "-6" in args else
+                        "11700: from all uidrange 63387-63387 lookup 65743\n"
+                        "11710: from all uidrange 63387-63387 unreachable")
+            self.assertEqual(args[2:4], ("--user", "63387:63387"))
+            self.assertEqual(args[-1], "https://www.instagram.com/")
+            self.assertIn("if!CloudflareWARP", args)
+            self.assertIn("--doh-url", args)
+            self.assertFalse({"--location", "-L", "--insecure", "-k"} & set(args))
+            if output is None:
+                raise sm.Failure("private detail")
+            return output
+        with patch.object(sm, "run", side_effect=fake), patch.object(
+                sm, "warp_service_state", return_value="active" if active else "stopped"):
+            row = sm.instagram_exit_check({"warp_only": True})
+        return row, calls
+
+    def test_inactive_or_unprotected_never_opens_connections(self):
+        self.assertIsNone(sm.instagram_exit_check(None))
+        self.assertIsNone(sm.instagram_exit_check({"warp_only": False}))
+        for kwargs in ({"bad_rule": True}, {"guard": False}, {"active": False}):
+            row, calls = self.check_exit(**kwargs)
+            self.assertFalse(row["ok"])
+            self.assertFalse(any("curl" in c for c in calls))
+
+    def test_page_and_non_page_results(self):
+        row, _ = self.check_exit()
+        self.assertTrue(row["ok"])
+        self.assertIn("125 ms", row["detail"])
+        for result in ("302 0.120000 0 0", "200 0.100000 0 0", "200 0.100000 12 1",
+                       "429 0.200000 45 0", "private detail", None):
+            row, _ = self.check_exit(result)
+            self.assertFalse(row["ok"])
+            self.assertNotIn("private detail", str(row))
 
 
 class OfflineTests(unittest.TestCase):

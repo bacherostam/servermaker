@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.8.0"
+VERSION = "3.8.1"
 WG_LINK = "sm-pair"
 WG_LINK_CONFIG = Path("/etc/wireguard") / (WG_LINK + ".conf")
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
@@ -2838,7 +2838,12 @@ def wireguard_status(*, probe=False):
                 # Bind to this interface and require the complete echo series.
                 data = run("ping", "-n", "-I", WG_LINK, "-M", "do", "-s", "1200",
                            "-c", "3", "-i", "0.5", "-w", "6", peer, capture=True, quiet=True, timeout=8)
-                result["probe"] = bool(re.search(r"3 packets transmitted, 3 received,", data))
+                result["probe"] = bool(re.search(r"(?m)^3 packets transmitted, 3 received,", data))
+                stats = re.search(r"(?m)^rtt min/avg/max/mdev = ([0-9.]+)/([0-9.]+)/([0-9.]+)/[0-9.]+ ms", data)
+                if stats:
+                    low, avg, high = map(float, stats.groups())
+                    if 0 <= low <= avg <= high <= 6000:
+                        result["rtt_ms"] = [round(v, 1) for v in (low, avg, high)]
             except Failure:
                 pass
         hkey, timestamp = single_peer("latest-handshakes")
@@ -2863,7 +2868,53 @@ def wireguard_summary(info):
         text += f" | RX {info['rx']} B, TX {info['tx']} B"
     if info["probe"] is not None:
         text += " | echo 3/3" if info["probe"] else " | echo incomplete"
+        if info.get("rtt_ms"):
+            text += " | RTT min/avg/max " + "/".join(map(str, info["rtt_ms"])) + " ms"
     return text
+
+
+def instagram_exit_check(relay):
+    """Explicit admin test only. Never fall back to host networking or follow redirects."""
+    if not relay or relay.get("warp_only") is not True:
+        return None
+    result = {"name": "Instagram (HTTPS via WARP)", "ok": False, "detail": "Protected exit unavailable"}
+    if warp_service_state(relay) != "active":
+        return result
+    tunnel = "sermake-warp-full"
+    try:
+        # Pin the container instance for all checks and for the request.
+        cid = run("docker", "inspect", "-f", '{{if and .State.Running (eq (index .Config.Labels '
+                  '"org.sermake.component") "sermake-warp-full")}}{{.Id}}{{end}}', tunnel,
+                  capture=True, quiet=True, timeout=4).strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", cid):
+            return result
+        guard = run("docker", "exec", cid, "nft", "-n", "list", "table", "inet", "sm_guard",
+                    capture=True, quiet=True, timeout=4)
+        if not all(token in guard for token in ('oifname "CloudflareWARP"', "63387", "reject")):
+            return result
+        for family in ("-4", "-6"):
+            rules = run("docker", "exec", cid, "ip", family, "rule", capture=True, quiet=True, timeout=4)
+            for priority, action in (("11700:", "lookup 65743"), ("11710:", "unreachable")):
+                if not any(line.startswith(priority) and "63387-63387" in line and action in line
+                           for line in rules.splitlines()):
+                    return result
+        result["detail"] = "No verified HTTPS response"
+        data = run("docker", "exec", "--user", "63387:63387", cid, "curl", "-q", "--silent",
+                   "--interface", "if!CloudflareWARP", "--noproxy", "*", "--proto", "=https",
+                   "--doh-url", "https://1.1.1.1/dns-query", "--connect-timeout", "5",
+                   "--max-time", "12", "--max-filesize", "2097152", "--output", "/dev/null",
+                   "--write-out", "%{http_code} %{time_starttransfer} %{size_download} %{ssl_verify_result}",
+                   "https://www.instagram.com/", capture=True, quiet=True, timeout=16)
+        match = re.fullmatch(r"([1-5]\d\d) (\d{1,2}\.\d{1,9}) (\d{1,8}) 0", data.strip())
+        if match:
+            status, first, size = match.groups()
+            result["ok"] = status == "200" and 0 < int(size) <= 2097152
+            result["detail"] = f"HTTP {status} | first byte {round(float(first)*1000)} ms | {size} B"
+            if status.startswith("3"):
+                result["detail"] += " | redirect, page not verified"
+    except (Failure, OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return result
 
 
 def web_container_summary():
@@ -3306,6 +3357,9 @@ def web_run_job(server, kind):
             if link:
                 checks.append({"name": "WireGuard", "ok": link["probe"] is True and link["state"] == "recent",
                                "detail": wireguard_summary(link)})
+            instagram = instagram_exit_check(relay_profile(s))
+            if instagram:
+                checks.append(instagram)
             checks.extend({"name": row["label"], "ok": row["running"], "detail": row["state"]}
                           for row in web_container_summary().values())
             web_job_update(server, state="done", progress=100, message="آزمایش سرور کامل شد.",
@@ -3560,7 +3614,7 @@ def web_dashboard_html():
 <section class="card"><h2>روش تست ساده‌شده</h2><div class="notice">این پنل مدیریتی فقط روی لپ‌تاپ باز می‌ماند. یک‌بار QR پنل Safari را با آیفون باز کن؛ از آن پس آزمون، کانفیگ‌های تازه، ثبت نتیجه و مشاهدهٔ ترافیک همگی روی همان صفحهٔ آیفون انجام می‌شوند و گزارش کامل خودکار اینجا ذخیره می‌شود.</div></section>
 <section id="server" class="card"><div class="between"><div><h2>سلامت سرور و Cloudflare</h2><p class="muted">TLS، دادهٔ VLESS، کانتینرها و Origin Guard بدون تغییر تنظیمات بررسی می‌شوند.</p></div><button data-job="server">اجرای آزمایش کامل سرور</button></div><div id="services" class="metric"></div>
 <div id="wgLink" class="notice" hidden><div class="between"><b>ارتباط خصوصی دو سرور · WireGuard</b><span id="wgState"></span></div>
-<p id="wgStats" class="ltr"></p><p class="muted">شمارنده‌ها مربوط به کل تونل بین دو سرور هستند. برای بررسی رفت‌وبرگشت بسته‌ها، آزمایش کامل سرور را اجرا کنید.</p></div><div id="checks"></div></section>
+<p id="wgStats" class="ltr"></p><p class="muted">آزمایش کامل سرور زمان رفت‌وبرگشت تونل را می‌سنجد. اگر خروجی WARP برای این پروفایل تنظیم شده باشد، پاسخ وب اینستاگرام را هم از همان خروجی بررسی می‌کند.</p></div><div id="checks"></div></section>
 <section id="relayCard" class="card" hidden>
 <div class="between"><div><h2>کانفیگ مشترک اندروید و آیفون</h2><p class="muted">ایران به آلمان · VLESS · WebSocket · TLS</p></div>
 <div class="row"><button data-qr-id="relayUri" data-qr-title="Android + iPhone · VLESS">نمایش QR مشترک</button><button class="alt" data-copy-id="relayUri">کپی کانفیگ</button></div></div>
@@ -4916,6 +4970,9 @@ def mobile_diagnostics(s):
     except (Failure, OSError, ValueError) as exc:
         failure = exc
         note("Connection diagnostic failed: " + str(exc), important=True)
+    instagram = instagram_exit_check(relay_profile(s))
+    if instagram:
+        field(instagram["name"], instagram["detail"])
     note("This is a server-side protocol/data test; an actual iPhone/Android network test is still required.")
     # Print only status summaries, not client identifiers, URLs, or IP addresses.
     for path in sorted((ROOT / "npm/data/logs").glob("proxy-host-*_access.log")):
