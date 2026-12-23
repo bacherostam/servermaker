@@ -1,0 +1,38 @@
+[Unit]
+Description=SERMAKE two private WSS transports
+BindsTo=wg-quick@sm-pair.service
+After=network-online.target wg-quick@sm-pair.service
+StopWhenUnneeded=yes
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=sermake-dual
+EnvironmentFile=/usr/local/lib/sermake-link/carrier.env
+LoadCredential=ca.crt:/usr/local/lib/sermake-link/tls/ca.pem
+LoadCredential=host.crt:/usr/local/lib/sermake-link/tls/host.pem
+LoadCredential=host.key:/usr/local/lib/sermake-link/tls/host.key
+Environment=SSL_CERT_FILE=%d/ca.crt
+Environment=SSL_CERT_DIR=/run/sermake-dual/empty
+Environment=RUST_LOG=error
+RuntimeDirectory=sermake-dual/empty
+ExecStart=/opt/sermake-link/wstunnel client --tls-verify-certificate --connection-retry-max-backoff 10s --websocket-ping-frequency 20s -L udp://127.0.0.1:30275:127.0.0.1:30273?timeout_sec=0 -L udp://127.0.0.1:30276:127.0.0.1:30273?timeout_sec=0 --log-lvl ERROR --tls-certificate %d/host.crt --tls-private-key %d/host.key ${WG_URL}
+Restart=no
+TimeoutStopSec=10
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+TasksMax=64
+MemoryMax=192M
+LimitCORE=0

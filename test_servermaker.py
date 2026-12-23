@@ -232,6 +232,18 @@ class WireGuardTests(unittest.TestCase):
         self.assertFalse(self.observe(ping="3 packets transmitted, 2 received,")[0]["probe"])
         self.assertEqual(self.observe(transfer="different 1 2")[0]["state"],"unavailable")
 
+    def test_timing_of_small_echoes_and_partial_responses(self):
+        body = "3 packets transmitted, 3 received,\n" + "\n".join(
+            "reply from 10.1.2.3 time=" + value + " ms" for value in ("86.2", "86.4", "700", "200"))
+        row, calls = self.observe(ping=body)
+        self.assertEqual(row["small_echo"], {"received": 4, "median": 143.2, "max": 700.0})
+        self.assertIn("small echo 4/12", sm.wireguard_summary(row))
+        self.assertNotIn("10.1.2.3", str(row))
+        self.assertEqual(sum(call[0] == "ping" for call in calls), 2)
+        failed, calls = self.observe(ping="3 packets transmitted, 1 received,")
+        self.assertFalse(failed["probe"])
+        self.assertEqual(sum(call[0] == "ping" for call in calls), 1)
+
     def test_explicit_rtt_summary_does_not_copy_addresses(self):
         body = ("from 10.1.2.3\n3 packets transmitted, 3 received, 0% packet loss\n"
                 "rtt min/avg/max/mdev = 86.224/152.950/371.945/21.543 ms")

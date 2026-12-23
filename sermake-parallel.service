@@ -1,0 +1,43 @@
+[Unit]
+Description=SERMAKE capped parallel loopback channels
+BindsTo=sermake-parallel-link.service wg-quick@sm-pair.service
+After=network-online.target wg-quick@sm-pair.service sermake-carrier.service sermake-parallel-link.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+DynamicUser=yes
+User=sermake-parallel
+RuntimeDirectory=sermake-parallel
+RuntimeDirectoryMode=0700
+StateDirectory=sermake-parallel
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/sermake-parallel/relay_parallel.py run
+ExecStartPost=+/usr/bin/python3 -I -B /usr/local/lib/sermake-parallel/relay_parallel.py activate
+ExecStopPost=+/usr/bin/python3 -I -B /usr/local/lib/sermake-parallel/relay_parallel.py reset
+Restart=no
+WatchdogSec=15
+TimeoutStartSec=30
+TimeoutStopSec=15
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+RestrictSUIDSGID=yes
+LockPersonality=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+TasksMax=8
+MemoryMax=48M
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

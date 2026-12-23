@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.8.1"
+VERSION = "3.8.2"
 WG_LINK = "sm-pair"
 WG_LINK_CONFIG = Path("/etc/wireguard") / (WG_LINK + ".conf")
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
@@ -2846,6 +2846,19 @@ def wireguard_status(*, probe=False):
                         result["rtt_ms"] = [round(v, 1) for v in (low, avg, high)]
             except Failure:
                 pass
+            if result["probe"]:
+                try:
+                    small = run("ping", "-n", "-I", WG_LINK, "-s", "56", "-c", "12",
+                                "-i", "0.25", "-W", "2", peer, capture=True, quiet=True, timeout=7)
+                    times = sorted(float(v) for v in re.findall(
+                        r"\btime=([0-9]+(?:\.[0-9]+)?)\s*ms\b", small))
+                    if 0 < len(times) <= 12 and times[-1] <= 7000:
+                        mid = len(times) // 2
+                        result["small_echo"] = {"received": len(times),
+                            "median": round((times[mid] + times[(len(times)-1)//2]) / 2, 1),
+                            "max": round(times[-1], 1)}
+                except Failure:
+                    result["small_echo"] = None
         hkey, timestamp = single_peer("latest-handshakes")
         tkey, rx, tx = single_peer("transfer")
         require(key == hkey == tkey and all(x.isdecimal() for x in (timestamp, rx, tx)),
@@ -2870,6 +2883,12 @@ def wireguard_summary(info):
         text += " | echo 3/3" if info["probe"] else " | echo incomplete"
         if info.get("rtt_ms"):
             text += " | RTT min/avg/max " + "/".join(map(str, info["rtt_ms"])) + " ms"
+        small = info.get("small_echo")
+        if small:
+            text += (f" | small echo {small['received']}/12"
+                     f" | median {small['median']} ms | max {small['max']} ms")
+        elif "small_echo" in info:
+            text += " | small echo unavailable"
     return text
 
 
