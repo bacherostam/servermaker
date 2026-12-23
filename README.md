@@ -1,8 +1,12 @@
 # SERMAKE — ServerMaker
 
+> **3.9 pairing beta** · [راهنمای نصب آزمایشی روی دو سرور خام](PAIRING.md)
+>
+> Use the [two-host instructions](PAIRING.md) to test country detection, a single-use invitation and the shared mobile profile. This branch is experimental. Keep existing installations on their current release. The standalone command below downloads stable `main`.
+
 A reusable one-command installer and secure web/terminal manager for a **fresh Ubuntu VPS**. It provisions Docker Engine/Compose, 3x-ui, Nginx Proxy Manager (NPM), a VLESS/WebSocket inbound and initial client, HTTPS, Cloudflare DNS records, additional domains after installation, timed-rollback SSH/UFW/Docker hardening, and a Bash clear-screen alias.
 
-## Quick start
+## Stable standalone quick start
 
 Requirements:
 

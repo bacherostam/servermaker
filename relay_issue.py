@@ -40,12 +40,13 @@ def request_chain():
         call(*cmd, "rm", "-rf", "--", tmp)
 
 
-def issue():
+def issue(host=None):
     os.umask(0o077)
     check(os.geteuid() == 0 and not BASE.is_symlink() and BASE.stat().st_mode & 0o077 == 0)
     with (BASE / "issue.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        host = json.loads(Path("/etc/sermake/relay.json").read_text())["sni"]
+        if host is None:
+            host = json.loads(Path("/etc/sermake/relay.json").read_text())["sni"]
         check(re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,251}[a-z0-9]", host))
         check(CSR.is_file() and CSR.stat().st_uid == 0 and not CSR.is_symlink())
         call("openssl", "req", "-in", str(CSR), "-noout", "-verify")

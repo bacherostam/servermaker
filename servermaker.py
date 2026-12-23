@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.8.2"
+VERSION = "3.9.0"
 WG_LINK = "sm-pair"
 WG_LINK_CONFIG = Path("/etc/wireguard") / (WG_LINK + ".conf")
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
@@ -55,7 +55,7 @@ PROMPT_ACTIVE = False
 STOP_REQUESTED = False
 TOKEN_DIR = Path("/etc/sermake")
 TOKEN_FILE = TOKEN_DIR / "cloudflare.json"
-REPO_RAW = "https://raw.githubusercontent.com/bacherostam/servermaker/main/"
+REPO_RAW = "https://raw.githubusercontent.com/bacherostam/servermaker/pairing-beta-3.9/"
 LOG_DIR = Path("/var/log/sermake")
 ARCHIVE_DIR = Path("/var/backups/sermake")
 LOG_FILE = None
@@ -377,6 +377,7 @@ def start_log():
 
 def redact(value):
     value = str(value)
+    value = re.sub(r"\bSM1-[A-Za-z0-9_-]{80,}", "[redacted invitation]", value)
     for secret in sorted(REDACTIONS, key=len, reverse=True):
         if secret:
             value = value.replace(secret, "[redacted]")
@@ -3202,7 +3203,8 @@ def relay_profile(s, export=None, *, require_udp=False):
         name = "SERMAKE-Mobile" if row.get("split") is True else "SERMAKE-IR-DE"
         uri = f"vless://{secret}@{entry}:{port}?{query}#{name}"
         REDACTIONS.update((secret, address, path, uri))
-        title = "ایران به آلمان · SERMAKE-IR-DE"
+        title = ("ایران به خارج · SERMAKE-Mobile" if row.get("automatic_pair") is True
+                 else "ایران به آلمان · SERMAKE-IR-DE")
         if row.get("split") is True:
             row["networks"] = relay_routes(row.get("networks", []))
             links = relay_links(s, direct_udp=direct_udp)
@@ -6664,6 +6666,237 @@ def geographic_name(country, city, identity):
     require(bool(code), "Unknown location city.")
     return f"{country}-{code}-{hashlib.sha256(identity.encode()).hexdigest()[:6]}"
 
+PAIR_HOME = Path("/var/lib/sermake-pair")
+PAIR_STATE = PAIR_HOME / "pair.json"
+PAIR_ASSETS = {
+    "pairing.py": "a8fe5761527dbce1b14da0df9c66e89e4377bbf826c76c811aad2552d9285ed2",
+    "pair_route.py": "da64d4b2a8ae08bc85dea372f095d66a714bf12a24166e51a73d8363f0e90adf",
+    "pair-warp.Dockerfile": "69c69b5ae140de41bda326ffc7020583e0148863c5fbdfc50ae2b04e91d8a993",
+    "relay_issue.py": "57130f26ada0886c328bc45edde6f6193ee61f8bd9fd4946ec9dcb36c32c05d0",
+    "relay_maintenance.py": "01556901a0ba4f8acf5560b25555646f1fc045cd03a723b7c6e1683dc35bb0f0",
+    "relay_policy.py": "847e5d0925eba5ed64d947e706dbec6931b0fd75f4278cf1801ea20bc2ab0788",
+    "relay_warp.py": "266f55a8196a927e6cb2677ace7f198e64dde859335eea1c59fd016383651600",
+    "relay_parallel.py": "4891e137361aede2e8158942c863cdcb224de094e0706bb4b021a959a924ccf2",
+    "relay_warp_entry.sh": "4c69f3a2a4456cea5ee1966d808d44722946a7161ba0687584fcbe5eb11996cf",
+    "sermake-parallel-link.service": "c65af8b973c6d8f32bb9e660ecbce0e9ba13ada4d67c0ad860ad507aeb09a08e",
+    "sermake-parallel.service": "aada32c227824c74306880431075fa5a8fa6619ae8dfe868d9c079b30932fb88",
+    "sermake-relay-core.warp.service": "51d3b62ab5badac01f13335027d212daca882437478b032e24ad2c9937e5be99",
+    "sermake-warp-full.service": "7d4735a6cec330960fd173880e32644523ab74fb8e559489af734135fff12adf",
+}
+PAIR_BASE = ("pairing.py", "relay_parallel.py", "sermake-parallel-link.service", "sermake-parallel.service")
+
+
+def country_role(address):
+    """Use country agreement only, independent of city naming and the host locale."""
+    address = valid_public_ipv4(address)
+    require(address, "Invalid public IPv4.")
+    votes = []
+    for url, field in ((f"https://ipwho.is/{address}", "country_code"),
+                       (f"https://ipinfo.io/{address}/json", "country"),
+                       (f"https://ipapi.co/{address}/json/", "country_code")):
+        try:
+            record = request(url, timeout=6)
+        except (Failure, OSError, ValueError):
+            continue
+        if not isinstance(record, dict) or record.get("error") or record.get("success", True) is not True:
+            continue
+        country = record.get(field)
+        if (record.get("ip", address) == address and isinstance(country, str)
+                and re.fullmatch("[a-zA-Z]{2}", country) and country.upper() not in ("XX", "ZZ")):
+            votes.append(country.upper())
+    for country in votes:
+        if votes.count(country) >= 2:
+            return ("iran" if country == "IR" else "exit"), country
+    return None, None
+
+
+def choose_role(ip, pair_only=False):
+    role, country = country_role(ip)
+    banner("Choose this server's role")
+    if role:
+        note(f"Estimated country {country}. Suggested role: {role}. Override if needed.")
+    else:
+        note("Country unavailable or conflicting. Select the role explicitly.", important=True)
+    options = [("1", "Iran gateway  /  receive a one-time invitation"),
+               ("2", "Foreign exit  /  issue a one-time invitation")]
+    if not pair_only:
+        options.append(("3", "Standalone Cloudflare installation"))
+    options.append(("0", "Cancel"))
+    return {"1": "iran", "2": "exit", "3": "standalone", "0": None}[
+        choose(options, default={"iran": "1", "exit": "2"}.get(role))]
+
+
+def pair_preflight(address, override="auto"):
+    suggested, country = country_role(address)
+    role = suggested if override == "auto" else override
+    require(role in (None, "iran", "exit"), "Unknown pair role.")
+    assigned = json.loads(run("ip", "-j", "-4", "address", "show", capture=True, timeout=8))
+    local = any(x.get("local") == address for dev in assigned for x in dev.get("addr_info", []))
+    busy = set()
+    for row in run("ss", "-Hltun", capture=True, timeout=8).splitlines():
+        parts = row.split()
+        if len(parts) >= 5 and parts[4].split(":")[-1].isdigit():
+            busy.add(int(parts[4].split(":")[-1]))
+    ports = {"iran": {24443, 24445, 24446, *range(30273, 30280)},
+             "exit": {18443, 19443, 19444, 28473, 28474, 30273}}
+    if role == "exit" and not STATE.exists():
+        ports["exit"].update({80, 443, 81, 2053})
+    conflicts = sorted(busy.intersection(ports.get(role, set())))
+    occupied = any(p.exists() or p.is_symlink() for p in (
+        WG_LINK_CONFIG, Path("/sys/class/net/sm-pair"), Path("/opt/sermake-relay"),
+        Path("/etc/sermake-split"), Path("/usr/local/lib/sermake-link"), TOKEN_DIR / "relay.json"))
+    blockers = []
+    if not role:
+        blockers.append("role requires manual selection")
+    if not local:
+        blockers.append("public IPv4 not assigned to a local interface")
+    if occupied or PAIR_STATE.exists():
+        blockers.append("existing pair or relay")
+    if conflicts:
+        blockers.append("pair port conflict")
+    if role == "iran" and ROOT.exists():
+        blockers.append("existing primary installation")
+    if os.uname().machine != "x86_64":
+        blockers.append("amd64 required for pair helpers")
+    if role == "exit" and not Path("/dev/net/tun").exists():
+        blockers.append("WARP needs /dev/net/tun")
+    if PENDING.exists():
+        blockers.append("security transaction pending")
+    return dict(country=country, suggested=suggested, role=role, locally_assigned=local,
+                occupied=occupied, conflicts=conflicts, blockers=blockers)
+
+
+def pair_state():
+    require(not PAIR_HOME.is_symlink() and PAIR_HOME.resolve() == PAIR_HOME, "Unsafe pair directory.")
+    if not PAIR_STATE.exists() and not PAIR_STATE.is_symlink():
+        return None
+    private_directory(PAIR_HOME)
+    obj = json.loads(read_private_text(PAIR_STATE))
+    require(isinstance(obj, dict) and obj.get("version") == 1 and obj.get("role") in ("iran", "exit")
+            and type(obj.get("full")) is bool and obj.get("phase") in
+            ("preparing", "waiting", "connecting", "connected"), "Unrecognized pair state.")
+    return obj
+
+
+def pair_status(current):
+    require(current, "No automatic pair on this host.")
+    print("  Role: " + current["role"] + "   Enrollment: " + current["phase"])
+    if current["phase"] != "connected":
+        note("Interrupted setup. Run sermake --unpair on this host before retrying.", important=True)
+        return False
+    link = wireguard_status(probe=True)
+    print("  WireGuard: " + wireguard_summary(link))
+    ok = bool(link and link["state"] == "recent" and link["probe"])
+    for name in current.get("started", []):
+        require(re.fullmatch(r"(?:wg-quick@sm-pair|sermake-[a-z0-9-]+)\.(service|timer)", name),
+                "Unknown service name.")
+        p = subprocess.run(["systemctl", "is-active", "--quiet", name], timeout=10)
+        print(f"  {name}: " + ("active" if p.returncode == 0 else "inactive"))
+        ok = ok and p.returncode == 0
+    return ok
+
+
+def pair_modules(full, download=True):
+    import importlib
+    private_directory(PAIR_HOME)
+    names = tuple(PAIR_ASSETS) if full else PAIR_BASE
+    for name in names:
+        path = PAIR_HOME / name
+        require(not path.is_symlink(), "Unsafe pair helper.")
+        if path.exists():
+            require(path.is_file() and path.stat().st_uid == os.geteuid()
+                    and not path.stat().st_mode & 0o022, "Unsafe pair helper.")
+            if hashlib.sha256(path.read_bytes()).hexdigest() == PAIR_ASSETS[name]:
+                continue
+        require(download, "Unexpected pair helper. Use the same verified release to unpair.")
+        with tempfile.TemporaryDirectory(dir=PAIR_HOME) as tmp:
+            candidate = Path(tmp) / name
+            run("curl", "-q", "--proto", "=https", "-fsS", "--max-time", "50",
+                "--max-filesize", "500000", REPO_RAW + name + "?v=" + VERSION, "-o", candidate, quiet=True)
+            blob = candidate.read_bytes()
+            require(hashlib.sha256(blob).hexdigest() == PAIR_ASSETS[name],
+                    f"Checksum mismatch for {name}. Fetch the matching SERMAKE release.")
+            if name.endswith(".py"):
+                compile(blob, name, "exec")
+            atomic_bytes(path, blob)
+    sys.path.insert(0, str(PAIR_HOME))
+    sys.dont_write_bytecode = True
+    return importlib.import_module("pairing"), importlib.import_module("pair_route") if full else None
+
+
+def pair_action(release, role, address, full=True, remove=False):
+    require(sys.stdin.isatty() and sys.stdout.isatty(), "Use a private interactive terminal for pairing.")
+    require(not PENDING.exists(), "A security transaction is pending.")
+    existing = pair_state()
+    if existing and not remove:
+        require(existing["role"] == role and existing["full"] == full,
+                "This server already has a different role or pair. No changes were made.")
+        require(pair_status(existing), "Pair not ready. Check the existing services before retrying.")
+        return
+    if remove:
+        require(existing, "No automatic pair on this host.")
+        if not yes("Stop and remove only this host's automatic pair, including its private keys and mobile profile?"):
+            return
+        full = existing["full"]
+    else:
+        require(role in ("iran", "exit") and valid_public_ipv4(address), "Invalid pair role or address.")
+        require(os.uname().machine == "x86_64", "Automatic pairs currently require Ubuntu amd64.")
+        if full:
+            plan = pair_preflight(address, role)
+            require(not plan["blockers"], "Cannot pair this host: " + ", ".join(plan["blockers"]))
+        require(not WG_LINK_CONFIG.exists() and not WG_LINK_CONFIG.is_symlink()
+                and not Path("/sys/class/net/sm-pair").exists()
+                and not (TOKEN_DIR / "relay.json").exists(), "A private pair already exists. It will not be replaced.")
+        if role == "iran":
+            require(not STATE.exists() and not ROOT.exists(), "Use a separate Iran entry without a primary stack.")
+        if full and role == "exit":
+            if not STATE.exists() or read_state().get("phase") != "complete":
+                note("Complete the Cloudflare setup first. Choose Finish in its copy menu to continue pairing.")
+                if not provision(release, address):
+                    return
+            s = read_state()
+            configure_runtime(s)
+            register_secrets(s)
+            require(s["public_ip"] == address and not s.get("cleanup_started") and not PENDING.exists()
+                    and origin_guard_status(), "Complete origin protection before pairing.")
+            verify_origin(s)
+            verify_public(s, data=True)
+            require(yes("Accept https://www.cloudflare.com/application/terms/ and register a separate personal WARP exit?"),
+                    "No WARP registration or direct fallback was created.")
+        check_launcher_paths()
+        install_local_command()
+        install_alias()
+    module, route = pair_modules(full, download=not remove)
+    try:
+        if remove:
+            module.remove(existing)
+            note("Local pair removed. Unpair the other host separately. The primary stack is unchanged.")
+            return
+        code = None
+        if role == "iran":
+            require(os.isatty(sys.stdin.fileno()), "A secure terminal is required.")
+            code = prompt_secret("  Paste the foreign server's SM1 invitation (hidden): ").strip()
+            REDACTIONS.add(code)
+            endpoint, _, _, _, kind = module.parse_code(code, time.time())
+            require(kind == full and endpoint != address, "Wrong pairing mode or same server.")
+        def display(value):
+            REDACTIONS.add(value)
+            print("\n  Private one-time invitation. Expires in 15 minutes. Keep this terminal open.\n")
+            print(value, flush=True)
+            print("\n  Waiting for the Iran server on TCP 28474 ...", flush=True)
+        note("Preparing the isolated pair. Existing host routes and other services will be preserved.")
+        module.setup(dict(role=role, ip=address, full=full), code, display, route, sys.modules[__name__])
+        note("Pair connected. Both sides verified the private data path.")
+        if full:
+            note("SERMAKE-Mobile is ready in the foreign server's authenticated dashboard.")
+    except module.PairError as exc:
+        raise Failure(str(exc)) from None
+    except Exception as exc:
+        raise Failure(f"Pair setup stopped ({type(exc).__name__}). Check sermake --pair-status on both hosts.") from None
+
+
+
+
 def configure_hostname(s):
     if s.get("hostname") == socket.gethostname():
         return
@@ -7217,6 +7450,7 @@ def cleanup_without_state(reset=False):
 
 
 def cleanup(s, reset=False, confirmed=False):
+    require(not pair_state(), "Run sermake --unpair before removing a paired installation.")
     require(not PENDING.exists(), "Security confirmation or rollback must finish before cleanup.")
     safe_cleanup_root()
     if COMPOSE.exists():
@@ -7308,7 +7542,7 @@ def cleanup(s, reset=False, confirmed=False):
 
 def update_program():
     require(not PENDING.exists(), "Wait for security confirmation or rollback before updating.")
-    if not yes("Download and execute the latest SERMAKE code from the public GitHub main branch?"):
+    if not yes("Download the latest SERMAKE build from pairing-beta-3.9?"):
         return False
     with tempfile.TemporaryDirectory(prefix="sermake-update-") as directory:
         folder = Path(directory)
@@ -7367,7 +7601,8 @@ def menu(release, public_ip=None):
                        ("12", "Reset managed setup"), ("13", "Apply origin protection / mobile compatibility"),
                        ("14", "Cloudflare / mobile diagnostics"), ("15", "iOS compatibility test"),
                        ("16", "Physical iPhone browser test"), ("17", "XHTTP iPhone / Android test"),
-                       ("18", "Open SERMAKE web dashboard"), ("0", "Exit")]
+                       ("18", "Open SERMAKE web dashboard"), ("19", "Pair an Iran gateway / check pair"),
+                       ("0", "Exit")]
         choice = choose(options)
         if choice == "0":
             return
@@ -7375,6 +7610,12 @@ def menu(release, public_ip=None):
             if choice == "9":
                 if update_program():
                     return
+            elif choice == "19" and s and s["phase"] == "complete":
+                current = pair_state()
+                if current:
+                    pair_status(current)
+                else:
+                    pair_action(release, "exit", s["public_ip"])
             elif choice in {"11", "12"}:
                 if cleanup(s, reset=choice == "12"):
                     if choice == "11":
@@ -7445,6 +7686,12 @@ def main():
     parser = argparse.ArgumentParser(description="SERMAKE — Ubuntu server provisioning and management")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--install", action="store_true", help="install, resume or migrate an existing setup")
+    modes.add_argument("--pair", action="store_true", help="pair a new Iran entry and foreign exit")
+    modes.add_argument("--pair-status", action="store_true", help="check the local pair and its private data path")
+    modes.add_argument("--pair-check", action="store_true", help="estimate role and identify conflicts without installing")
+    modes.add_argument("--unpair", action="store_true", help="remove only the local automatic pair after confirmation")
+    parser.add_argument("--role", choices=("auto", "iran", "exit", "standalone"), default="auto")
+    parser.add_argument("--link-only", action="store_true", help="explicitly pair only the private tunnel")
     modes.add_argument("--reset", action="store_true", help="delete managed stack and DNS without prompting; retain launcher and Cloudflare credentials")
     modes.add_argument("--uninstall", action="store_true", help="delete managed stack, DNS, launcher and stored Cloudflare credentials without prompting")
     modes.add_argument("--check", action="store_true", help="read-only host preflight")
@@ -7467,6 +7714,10 @@ def main():
     modes.add_argument("--web-daemon", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--public-ip", metavar="IP", help="explicit override only if IPv4 autodetection cannot work")
     args = parser.parse_args()
+    if args.role != "auto" and not (args.pair or args.install or args.pair_check):
+        parser.error("--role requires --install, --pair or --pair-check")
+    if ((args.pair or args.pair_check) and args.role == "standalone") or (args.link_only and not args.pair):
+        parser.error("Use --pair for --link-only and --install for standalone mode")
     if args.self_test:
         self_test()
         return
@@ -7525,7 +7776,33 @@ def main():
         if not link or link["state"] != "recent" or link["probe"] is not True:
             raise SystemExit(1)
         return
-    release = check_os(require_resources=not (args.reset or args.uninstall))
+    if args.pair_check:
+        check_os(require_resources=False)
+        report = pair_preflight(detect_public_ipv4(args.public_ip), args.role)
+        print("  Country estimate:", report["country"] or "unknown", " Role:", report["role"] or "undetermined")
+        for issue in report["blockers"]:
+            print("  -", issue)
+        if report["conflicts"]:
+            print("  Occupied ports:", ", ".join(map(str, report["conflicts"])))
+        if report["blockers"]:
+            raise SystemExit(1)
+        note("Pair host checks passed. No changes were made.")
+        return
+    if args.pair_status:
+        if not PAIR_STATE.exists() and WG_LINK_CONFIG.is_file():
+            print("  Independently provisioned pair. Automatic enrollment is disabled.")
+            link = wireguard_status(probe=True)
+            print("  WireGuard: " + wireguard_summary(link))
+            if not link or not link.get("probe"):
+                raise SystemExit(1)
+            return
+        if not pair_status(pair_state()):
+            raise SystemExit(1)
+        return
+    release = check_os(require_resources=not (args.reset or args.uninstall or args.unpair))
+    if (args.install or args.pair) and not PAIR_STATE.exists() and (
+            WG_LINK_CONFIG.exists() or (TOKEN_DIR / "relay.json").exists()):
+        raise Failure("An independently managed pair exists. Use --pair-check or --pair-status. No takeover.")
     if args.check:
         if STATE.exists():
             s = read_state()
@@ -7537,6 +7814,33 @@ def main():
         return
     start_log()
     with main_lock(takeover=args.reset or args.uninstall or args.security or args.install):
+        current_pair = pair_state()
+        if args.unpair:
+            pair_action(release, None, None, remove=True)
+            return
+        if current_pair and (args.reset or args.uninstall):
+            raise Failure("Unpair this host first with sermake --unpair.")
+        if current_pair and (args.pair or args.install or (len(sys.argv) == 1 and not STATE.exists())):
+            require(args.role in ("auto", current_pair["role"]), "This host is already paired in a different role.")
+            require(not args.pair or args.link_only != current_pair["full"],
+                    "This host is already paired in a different mode. Check --pair-status.")
+            if not pair_status(current_pair):
+                raise SystemExit(1)
+            return
+        fresh = not STATE.exists() and not ROOT.exists()
+        if args.pair or (args.install and (fresh or args.role in ("iran", "exit"))):
+            role = args.role
+            if role != "standalone":
+                managed = read_state() if STATE.exists() else None
+                address = managed["public_ip"] if managed else detect_public_ipv4(args.public_ip)
+                if role == "auto":
+                    role = "exit" if managed else choose_role(address, args.pair)
+                if role is None:
+                    return
+                if role in ("exit", "iran"):
+                    pair_action(release, role, address, full=not args.link_only)
+                    return
+                args.public_ip = address
         if args.reset or args.uninstall:
             if args.reset:
                 # The shell convenience must survive reset and any interrupted installation.
