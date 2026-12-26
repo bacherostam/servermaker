@@ -18,6 +18,7 @@ import uuid
 import pairing as p
 import panel_node as node
 import panel_certs as cert
+import panel_direct as direct
 import sermake_profiles as pf
 
 ROOT = cert.ROOT
@@ -86,15 +87,44 @@ def prepare(s, sm, params):
     ssh_guard(sm)
     install_worker()
     if s["role"] == "exit":
-        name, zone, zid, token, email = params
         p.put(p.HOME / "servermaker.py", Path(sm.__file__).read_bytes())
-        cfg = dict(name=name, public=s["ip"], zone=zone, zone_id=zid, email=email, role="exit")
-        s["direct"] = dict(name=name, zone=zone, zone_id=zid)
-        p.save(s)
+        s["direct_candidates"] = params
         (ROOT / "letsencrypt").mkdir(mode=0o700)
         p.cmd("docker", "pull", cert.IMAGE, timeout=600)
-        cert.refresh(cfg, initial=True)
+        cert.deploy(dict(role="exit", public=s["ip"], email=sm.read_state()["email"]), "ip", True)
+
+
+def select_direct(s, sock, sm):
+    if s["role"] == "iran":
+        direct.compare(s, sock, None)
+        return
+    candidates = s["direct_candidates"]
+    ordered = direct.compare(s, sock, list(candidates))
+    for name in ordered:
+        plan = candidates[name]
+        token = None
+        if plan.get("provider"):
+            try:
+                cert.provider_addresses(name, s["ip"])
+            except (OSError, p.PairError):
+                continue
+        else:
+            token, zid = sm.dns_token_for(plan["zone"], allow_prompt=False, expected_zone_id=plan["zone_id"])
+            if not token or zid != plan["zone_id"]:
+                continue
+            rows = cert.records(sm, token, zid, name)
+            if rows and not cert.exact(rows, name, s["ip"]):
+                continue
+        s["direct"] = dict(plan)
+        s["direct"].pop("existing", None)
+        del s["direct_candidates"]
+        p.save(s)
+        print("  Selected Direct:", name, "on TCP 31504", flush=True)
+        cfg = dict(plan, role="exit", public=s["ip"], email=sm.read_state()["email"])
+        cert.deploy(cfg, "domain", True)
         cert.publish(sm, s, token)
+        return
+    raise p.PairError("Direct DNS or credentials changed during measurement.")
 
 
 def app_config(s, row, name, shared):
@@ -110,6 +140,8 @@ def app_config(s, row, name, shared):
     )
     if not iran:
         cfg.update(zone=s["direct"]["zone"], zone_id=s["direct"]["zone_id"], email=row["email"])
+        if s["direct"].get("provider"):
+            cfg["provider"] = True
     keys = pf.new_keys()
     keys["9"] = shared
     side = "ir" if iran else "de"
@@ -442,7 +474,36 @@ def verify_links(call, plans):
     return links
 
 
-def smoke(cfg, n, ident):
+def instagram_check(port):
+    """Public page only. Keep redirect cookies in memory and never print response data."""
+    try:
+        result = p.cmd(
+            "curl", "-q", "--noproxy", "", "--proxy", f"socks5h://127.0.0.1:{port}",
+            "--proto", "=https", "--proto-redir", "=https", "--location", "--max-redirs", "3",
+            "--cookie", "", "--connect-timeout", "10", "--max-time", "25", "--max-filesize", "7500000",
+            "-sS", "-w", "%{stderr}\nSM-IG %{http_code} %{url_effective}",
+            "https://www.instagram.com/", timeout=30, optional=True,
+        )
+        status, url = result.stderr.rsplit(b"\nSM-IG ", 1)[-1].decode("ascii").split(" ", 1)
+        target = urllib.parse.urlsplit(url)
+        if target.scheme != "https" or target.hostname not in ("www.instagram.com", "instagram.com"):
+            return "unverified redirect"
+        login = target.path.startswith("/accounts/login")
+        if status == "429":
+            return "HTTP 429 at login" if login else "HTTP 429"
+        if result.returncode or not re.fullmatch(r"[1-5]\d\d", status):
+            return "incomplete transfer"
+        if status != "200":
+            return "HTTP " + status
+        html = result.stdout.lower()
+        if len(html) <= 1024 or b"<html" not in html or b"instagram" not in html:
+            return "unverified page"
+        return "login page only" if login else "public HTML received"
+    except (p.PairError, ValueError):
+        return "unverified"
+
+
+def smoke(cfg, n, ident, check_instagram=True):
     import subprocess
     import pair_route
 
@@ -496,15 +557,15 @@ def smoke(cfg, n, ident):
         if n in (6, 8):
             p.check(len(get("https://www.time.ir/").stdout) > 1024, "Iran route unavailable")
         pair_route.udp_probe(port)
-        insta = get("https://www.instagram.com/", True)
-        verified = insta.returncode == 0 and b"instagram" in insta.stdout.lower()
+        status = instagram_check(port) if check_instagram else "skipped after HTTP 429 on this exit"
         print(
             "  "
             + node.NAMES[n]
             + " TLS, exit, UDP verified. Instagram "
-            + ("OK" if verified else "unverified"),
+            + status,
             flush=True,
         )
+        return status
     finally:
         child.terminate()
         try:
@@ -519,6 +580,8 @@ def activate(s, sock, sm):
     if role == "iran":
         offer = p.recv(sock)
         ident = offer["handoff"]
+        selected = offer["direct"]
+        p.check(selected in s.pop("direct_choices"), "Exit announced an untested Direct name.")
         p.check(str(uuid.UUID(ident, version=4)) == ident)
         (target,) = [
             r
@@ -530,7 +593,7 @@ def activate(s, sock, sm):
         cert.refresh(cfg, initial=True)
     else:
         ident = node.secret()
-        p.send(sock, dict(handoff=ident))
+        p.send(sock, dict(handoff=ident, direct=s["direct"]["name"]))
         state = sm.read_state()
         cfg = app_config(s, state, s["direct"]["name"], ident)
         gateway = bridge(s, sm)
@@ -559,6 +622,7 @@ WantedBy=multi-user.target {p.WG_UNIT}
         p.send(sock, dict(node=info))
         ids = p.recv(sock)
         p.check(set(ids) == {"6", "8"})
+        direct.verify_live(selected, s["peer"])
         for n in (6, 8):
             p.check(str(uuid.UUID(ids[str(n)], version=4)) == ids[str(n)])
             smoke(cfg, n, ids[str(n)])
@@ -579,8 +643,8 @@ WantedBy=multi-user.target {p.WG_UNIT}
                 node.advertise(call, csrf, plan, rows)
             ids = verify_links(call, plans)
             p.send(sock, {str(k): ids[k] for k in (6, 8)})
-            for n in (4, 2):
-                smoke(cfg, n, ids[n])
+            status = smoke(cfg, 4, ids[4])
+            smoke(cfg, 2, ids[2], check_instagram=not status.startswith("HTTP 429"))
             p.check(p.recv(sock) == dict(verified=True))
         finally:
             call("/logout", "POST", {}, csrf)
@@ -599,6 +663,8 @@ def unregister(s, sm):
 
 
 def remove(s, sm):
+    if s.get("direct_probe"):
+        p.allow(direct.rule(s), False)
     if s.get("v4"):
         if "sermake-v4-refresh.timer" in s["units"]:
             p.cmd(
@@ -626,6 +692,11 @@ def remove(s, sm):
 
 def status(cfg):
     print("  Local 3x-ui node", cfg["role"], flush=True)
+    if cfg["role"] == "exit":
+        print("  Direct DNS/SNI:", cfg["name"])
+        state = json.loads(p.STATE.read_bytes())
+        if state.get("direct_ms"):
+            direct.ranking(list(state["direct_ms"]), state["direct_ms"])
     rows = node.rows(node.api(cfg))
     for n in node.ROLES[cfg["role"]]:
         (r,) = [r for r in rows if r["tag"] == node.tag(n)]

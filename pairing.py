@@ -601,9 +601,11 @@ def parallel(s, peerkey):
 def exchange(s, sock, route, sm):
     iran = s['role'] == 'iran'
     if s.get('panel4'):
-        send(sock, {'profiles': 4, 'role':s['role']})
-        check(recv(sock) == {'profiles': 4, 'role': 'exit' if iran else 'iran'},
-              'Use matching SERMAKE 4.0 installers on both servers.')
+        send(sock, {'profiles': 4, 'direct_test': 1, 'role':s['role']})
+        check(recv(sock) == {'profiles': 4, 'direct_test': 1, 'role': 'exit' if iran else 'iran'},
+              'Use matching SERMAKE 4.0.1 installers on both servers.')
+        import panel_setup
+        panel_setup.select_direct(s, sock, sm)
     tls = LINK / 'tls'
     private = key(out('wg', 'genkey'))
     pub = key(out('wg', 'pubkey', data=(private + '\n').encode()))

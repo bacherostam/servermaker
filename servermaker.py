@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "4.0.0"
+VERSION = "4.0.1"
 WG_LINK = "sm-pair"
 WG_LINK_CONFIG = Path("/etc/wireguard") / (WG_LINK + ".conf")
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
@@ -55,7 +55,7 @@ PROMPT_ACTIVE = False
 STOP_REQUESTED = False
 TOKEN_DIR = Path("/etc/sermake")
 TOKEN_FILE = TOKEN_DIR / "cloudflare.json"
-REPO_RAW = "https://raw.githubusercontent.com/bacherostam/servermaker/v4.0.0/"
+REPO_RAW = "https://raw.githubusercontent.com/bacherostam/servermaker/v4.0.1/"
 LOG_DIR = Path("/var/log/sermake")
 ARCHIVE_DIR = Path("/var/backups/sermake")
 LOG_FILE = None
@@ -6678,7 +6678,7 @@ def geographic_name(country, city, identity):
 PAIR_HOME = Path("/var/lib/sermake-pair")
 PAIR_STATE = PAIR_HOME / "pair.json"
 PAIR_ASSETS = {
-    "pairing.py": "fcbafdd566c63cbda523203d57c67ab7854210d25361aa293706d08d365d93ed",
+    "pairing.py": "e7307bb53ea1f23323ac86c8c0c341d48bb419869cd47119e6f10ce5ecefcbfb",
     "pair_route.py": "da64d4b2a8ae08bc85dea372f095d66a714bf12a24166e51a73d8363f0e90adf",
     "pair-warp.Dockerfile": "69c69b5ae140de41bda326ffc7020583e0148863c5fbdfc50ae2b04e91d8a993",
     "relay_issue.py": "57130f26ada0886c328bc45edde6f6193ee61f8bd9fd4946ec9dcb36c32c05d0",
@@ -6692,8 +6692,9 @@ PAIR_ASSETS = {
     "sermake-relay-core.warp.service": "51d3b62ab5badac01f13335027d212daca882437478b032e24ad2c9937e5be99",
     "sermake-warp-full.service": "7d4735a6cec330960fd173880e32644523ab74fb8e559489af734135fff12adf",
     "panel_node.py": "5102e38aef7e50f6f7561d68aa1f3a44efcfd6f47fe791cce03248ac62599a5b",
-    "panel_setup.py": "cbab8677668f6de7d9d4c180f1a6c5b188a8d8edd9bcda42af724b9e512249b8",
-    "panel_certs.py": "21ced10d8dd0b7a6b6b395a2ac324d0ea5600be61a47a96c0e763c76eaaf6b32",
+    "panel_setup.py": "54dcb2f6ab64a3cd65fe66b37c37f3a7453b0e9a52c473e93dfe7c1ebd9345f4",
+    "panel_direct.py": "2434db4c97e02597adfbb915a4355e8e7d015205ca9dc8b3db3cafeb8330717a",
+    "panel_certs.py": "6cd93304fb3212384c5eca7aaffe03ee089b203cc20b9e7692631aea9c451a51",
     "sermake_profiles.py": "7358f530c6cc7fc0ad67540a99d87ad310e214498581d4b370b3dfeb17803a24",
 }
 PAIR_BASE = ("pairing.py", "relay_parallel.py", "sermake-parallel-link.service", "sermake-parallel.service")
@@ -7568,7 +7569,7 @@ def cleanup(s, reset=False, confirmed=False):
 
 def update_program():
     require(not PENDING.exists(), "Wait for security confirmation or rollback before updating.")
-    if not yes("Download the pinned SERMAKE v4.0.0 build?"):
+    if not yes("Download the pinned SERMAKE v4.0.1 build?"):
         return False
     with tempfile.TemporaryDirectory(prefix="sermake-update-") as directory:
         folder = Path(directory)
