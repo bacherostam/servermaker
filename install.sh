@@ -6,8 +6,8 @@
 __sermake_install() (
     set -euo pipefail
     umask 077
-    local base="https://raw.githubusercontent.com/bacherostam/servermaker/pairing-beta-3.9"
-    local release="3.9.1"
+    local base="https://raw.githubusercontent.com/bacherostam/servermaker/v4.0.0"
+    local release="4.0.0"
     local cache_key
     cache_key="${release}-$(date +%s%N)-$$"
     local tmp
@@ -26,7 +26,7 @@ __sermake_install() (
             return 1
         fi
     fi
-    echo "  Downloading SERMAKE pairing beta (pairing-beta-3.9) ..."
+    echo "  Downloading SERMAKE 4.0.0 ..."
     curl -fsS --proto '=https' --max-time 120 "$base/servermaker.py?v=$cache_key" -o "$tmp/servermaker.py" || return "$?"
     curl -fsS --proto '=https' --max-time 30 "$base/servermaker.sha256?v=$cache_key" -o "$tmp/servermaker.sha256" || return "$?"
     # Same-repository checksum detects partial/mixed releases, not a compromised repository.
@@ -44,7 +44,7 @@ compile(source, "servermaker.py", "exec")
 print("  Verified SERMAKE " + sys.argv[2] + " SHA256 " + expected[0])
 PY
     # Explicit noninteractive management operations need no terminal or input.
-    if [[ "${1:-}" == "--reset" || "${1:-}" == "--uninstall" || "${1:-}" == "--check" || "${1:-}" == "--self-test" || "${1:-}" == "--mobile-diagnostics" || "${1:-}" == "--wireguard-check" || "${1:-}" == "--pair-check" || "${1:-}" == "--pair-status" || "${1:-}" == "--ios-compatibility" ]]; then
+    if [[ "${1:-}" == "--reset" || "${1:-}" == "--uninstall" || "${1:-}" == "--check" || "${1:-}" == "--self-test" || "${1:-}" == "--mobile-diagnostics" || "${1:-}" == "--wireguard-check" || "${1:-}" == "--pair-check" || "${1:-}" == "--pair-status" || "${1:-}" == "--certificates" || "${1:-}" == "--ios-compatibility" ]]; then
         "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" "SERMAKE_CLOUDFLARE_MANUAL=${SERMAKE_CLOUDFLARE_MANUAL:-0}" python3 "$tmp/servermaker.py" "$@"
     elif [[ -t 0 ]]; then
         "${root[@]}" env "SSH_CONNECTION=${SSH_CONNECTION:-}" "SERMAKE_CLOUDFLARE_MANUAL=${SERMAKE_CLOUDFLARE_MANUAL:-0}" python3 "$tmp/servermaker.py" "$@"

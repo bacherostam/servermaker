@@ -1,8 +1,16 @@
-# SERMAKE — ServerMaker
+# SERMAKE 4.0.0 · پیش‌انتشار
 
-> **3.9 pairing beta** · [راهنمای نصب آزمایشی روی دو سرور خام](PAIRING.md)
->
-> Use the [two-host instructions](PAIRING.md) to test country detection, a single-use invitation and the shared mobile profile. This branch is experimental. Keep existing installations on their current release. The standalone command below downloads stable `main`.
+**[راهنمای فارسی نصب نسخهٔ ۴ روی دو سرور تازه](V4.md)**
+
+این نسخه چهار ورودی Direct، Direct IP، Relay و Relay WARP را در یک پنل 3x-ui مدیریت می‌کند. ابتدا روی هر دو ماشین تازه وضعیت را بررسی کنید.
+
+```bash
+source <(curl -fsSL https://raw.githubusercontent.com/bacherostam/servermaker/v4.0.0/install.sh) --pair-check
+```
+
+برای ادامه، [مراحل جفت‌سازی و مدیریت کاربران](V4.md) را دنبال کنید. آزمایش شبکهٔ محلی با هسته‌های واقعی انجام شده است. صدور عمومی گواهی و ثبت واقعی WARP در این نسخه هنوز روی دو سرور خام آزمایش نشده‌اند.
+
+The [4.0 paired installer](V4.md) targets two fresh hosts. It does not import an existing installation. The standalone command below downloads stable `main`. The [3.9 guide](PAIRING.md), [Windows profile installer](PROFILES.md) and [legacy renewal add-on](CERTIFICATES.md) apply to earlier deployments only.
 
 A reusable one-command installer and secure web/terminal manager for a **fresh Ubuntu VPS**. It provisions Docker Engine/Compose, 3x-ui, Nginx Proxy Manager (NPM), a VLESS/WebSocket inbound and initial client, HTTPS, Cloudflare DNS records, additional domains after installation, timed-rollback SSH/UFW/Docker hardening, and a Bash clear-screen alias.
 

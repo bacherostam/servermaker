@@ -308,10 +308,23 @@ def rules(s):
         text += prefix + f'ip daddr {host} tcp dport 28473 ip saddr != {peer} drop\n'
         if s['full']:
             text += prefix + match + ' tcp dport 18443 accept\n'
+            if s.get('panel4'):
+                text += prefix + match + ' tcp dport 31509 accept\n'
+                text += prefix + match + ' tcp sport 31620 ct state established accept\n'
+                text += prefix + f'ip daddr {here} tcp dport 31509 drop\n'
     elif s['full']:
         text += prefix + match + ' tcp sport 18443 ct state established accept\n'
+        if s.get('panel4'):
+            text += prefix + match + ' tcp sport 31509 ct state established accept\n'
+            text += prefix + match + ' tcp dport 31620 accept\n'
+            text += prefix + f'iifname != "lo" ip daddr {here} tcp dport 31620 drop\n'
         text += ('add chain inet sm_autopair output { type filter hook output priority -10; policy accept; }\n'
                  f'add rule inet sm_autopair output ip daddr {other} tcp dport 18443 oifname != "sm-pair" drop\n')
+    if s.get('panel4'):
+        if s['role']=='exit':
+            text += 'add chain inet sm_autopair output { type filter hook output priority -10; policy accept; }\n'
+        port=31620 if s['role']=='exit' else 31509
+        text += f'add rule inet sm_autopair output ip daddr {other} tcp dport {port} oifname != "sm-pair" drop\n'
     return text + prefix + 'iifname "sm-pair" drop\n'
 
 
@@ -402,7 +415,7 @@ def own(s, path, body=None, mode=0o600):
 
 
 def unit(s, name, content):
-    check(re.fullmatch(r'sermake-[a-z0-9-]+\.(service|timer)', name))
+    check(re.fullmatch(r'sermake-[a-z0-9-]+\.(service|timer|socket)', name))
     check(out('systemctl', 'show', '-p', 'LoadState', '--value', name, optional=True) == 'not-found',
           'A service with this name already exists.')
     own(s, UNITS / name, content, 0o644)
@@ -419,13 +432,16 @@ def up(s, name):
     cmd('systemctl', 'is-active', name)
 
 
-def remove(s):
+def remove(s, sm=None):
     check(s['version'] == VERSION and s['role'] in ('iran', 'exit'))
+    if s.get('panel4'):
+        import panel_setup
+        panel_setup.remove(s,sm)
     if 'sermake-pair-refresh.timer' in s['started']:
         cmd('systemctl', 'stop', 'sermake-pair-refresh.timer', 'sermake-pair-refresh.service',
             timeout=90, optional=True)
     for name in reversed(s['started']):
-        check(name == WG_UNIT or re.fullmatch(r'sermake-[a-z0-9-]+\.(service|timer)', name))
+        check(name == WG_UNIT or re.fullmatch(r'sermake-[a-z0-9-]+\.(service|timer|socket)', name))
         cmd('systemctl', 'disable', '--now', name, timeout=140, optional=True)
         check(cmd('systemctl', 'is-active', '--quiet', name, optional=True).returncode != 0,
               'A managed unit is still running. Files retained.')
@@ -453,8 +469,12 @@ def remove(s):
             else:
                 shutil.rmtree(p)
         elif p.exists():
-            check(p == WG or p.parent == UNITS and p.name in s['units'])
+            check(p == WG or p.parent == UNITS and p.name in s['units'] or
+                  s.get('panel4') and str(p) in ('/etc/fail2ban/jail.d/sermake-v4.local',
+                                                 '/etc/fail2ban/filter.d/sermake-v4.conf'))
             p.unlink()
+    if s.get('panel4') and shutil.which('fail2ban-client'):
+        cmd('fail2ban-client','reload',optional=True)
     cmd('systemctl', 'daemon-reload', timeout=60)
     STATE.unlink(missing_ok=True)
 
@@ -478,6 +498,9 @@ def prepare(s):
     ports = [30273, 30274, 30275, 30276, 30277, 30278, 30279] if iran else [30273, 28473, PAIR_PORT]
     if s['full']:
         ports += [24443, 24445, 24446] if iran else [18443, 19443, 19444]
+    if s.get('panel4'):
+        ports += [31620,31621] + ([31506,31508,31606,31608] if iran else
+                                 [31502,31504,31509,31604,31630,31631,31580])
     for port in ports:
         check(not out('ss', '-Hltun', 'sport', '=', port), f'Port {port} is already occupied.')
     if iran:
@@ -486,7 +509,8 @@ def prepare(s):
     env = dict(os.environ, DEBIAN_FRONTEND='noninteractive', NEEDRESTART_MODE='l')
     cmd('apt-get', 'update', timeout=400, env=env)
     cmd('apt-get', 'install', '-y', '--no-install-recommends', 'wireguard-tools', 'nftables',
-        'iptables', 'iproute2', 'iputils-ping', 'openssl', 'ca-certificates', timeout=420, env=env)
+        'iptables', 'iproute2', 'iputils-ping', 'openssl', 'ca-certificates',
+        *(['fail2ban','python3-systemd'] if s.get('panel4') else []), timeout=420, env=env)
     check(cmd('nft', 'list', 'table', 'inet', 'sm_autopair', optional=True).returncode != 0)
     cmd('systemctl', 'daemon-reload', timeout=60)
     check(out('systemctl', 'is-enabled', WG_UNIT, optional=True) == 'disabled',
@@ -576,6 +600,10 @@ def parallel(s, peerkey):
 
 def exchange(s, sock, route, sm):
     iran = s['role'] == 'iran'
+    if s.get('panel4'):
+        send(sock, {'profiles': 4, 'role':s['role']})
+        check(recv(sock) == {'profiles': 4, 'role': 'exit' if iran else 'iran'},
+              'Use matching SERMAKE 4.0 installers on both servers.')
     tls = LINK / 'tls'
     private = key(out('wg', 'genkey'))
     pub = key(out('wg', 'pubkey', data=(private + '\n').encode()))
@@ -605,6 +633,9 @@ def exchange(s, sock, route, sm):
         check(recv(sock) == {'step': 'verified'})
     if s['full']:
         route.activate(s, sock, sm)
+    if s.get('panel4'):
+        import panel_setup
+        panel_setup.activate(s,sock,sm)
     verify(s)
     for name in s['started']:
         # The socket adapter is a static dependency of the relay web unit.
@@ -623,18 +654,28 @@ def exchange(s, sock, route, sm):
 def setup(s, code, display, route, sm):
     check(not STATE.exists())
     try:
+        if s.get('panel4'):
+            import panel_setup
+            params=panel_setup.preview(s,sm)
         prepare(s)
         if s['full']:
             route.prepare_route(s, sm)
+        if s.get('panel4'):
+            panel_setup.prepare(s,sm,params)
         s['phase'] = 'waiting'
         save(s)
+        if s['role'] == 'iran' and callable(code):
+            code = code()
         with (issuer(s, display) if s['role'] == 'exit' else join(code, s)) as sock:
             s['phase'] = 'connecting'
             save(s)
             exchange(s, sock, route, sm)
     except BaseException:
         if s.get('version') == VERSION and STATE.exists():
-            remove(s)
+            if s.get("panel4"):
+                remove(s,sm)
+            else:
+                remove(s)
         raise
 
 

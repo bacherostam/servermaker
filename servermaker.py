@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "3.9.1"
+VERSION = "4.0.0"
 WG_LINK = "sm-pair"
 WG_LINK_CONFIG = Path("/etc/wireguard") / (WG_LINK + ".conf")
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
@@ -55,7 +55,7 @@ PROMPT_ACTIVE = False
 STOP_REQUESTED = False
 TOKEN_DIR = Path("/etc/sermake")
 TOKEN_FILE = TOKEN_DIR / "cloudflare.json"
-REPO_RAW = "https://raw.githubusercontent.com/bacherostam/servermaker/pairing-beta-3.9/"
+REPO_RAW = "https://raw.githubusercontent.com/bacherostam/servermaker/v4.0.0/"
 LOG_DIR = Path("/var/log/sermake")
 ARCHIVE_DIR = Path("/var/backups/sermake")
 LOG_FILE = None
@@ -1522,7 +1522,7 @@ def compose_spec(s):
                 "ports": [f"127.0.0.1:{PANEL_PORT}:{PANEL_PORT}"],
                 "volumes": ["./xui/db:/etc/x-ui", "./xui/cert:/root/cert",
                             "./xui/acme:/root/.acme.sh"],
-                "environment": {"XUI_ENABLE_FAIL2BAN": "false", "TZ": "UTC",
+                "environment": {"XUI_ENABLE_FAIL2BAN": "true" if s.get("panel4") else "false", "TZ": "UTC",
                                 "XUI_PORT": str(PANEL_PORT)},
                 "logging": logs},
     }}
@@ -1546,7 +1546,16 @@ def prepare_stack(s):
 
 
 FAIL2BAN_JAIL = Path("/etc/fail2ban/jail.d/servermaker-sshd.local")
-FAIL2BAN_CONFIG = "[sshd]\nenabled = true\nbackend = systemd\nmaxretry = 6\nfindtime = 10m\nbantime = 30m\n"
+FAIL2BAN_CONFIG = """[sshd]
+enabled = true
+backend = systemd
+journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session
+usedns = no
+maxretry = 6
+findtime = 10m
+bantime = 1h
+banaction = nftables[type=multiport]
+"""
 
 
 def fail2ban_ready():
@@ -6669,7 +6678,7 @@ def geographic_name(country, city, identity):
 PAIR_HOME = Path("/var/lib/sermake-pair")
 PAIR_STATE = PAIR_HOME / "pair.json"
 PAIR_ASSETS = {
-    "pairing.py": "6d2f80f1af82af4b730d78e49d7e18a34663a117ae52f34f802c3293152d7556",
+    "pairing.py": "fcbafdd566c63cbda523203d57c67ab7854210d25361aa293706d08d365d93ed",
     "pair_route.py": "da64d4b2a8ae08bc85dea372f095d66a714bf12a24166e51a73d8363f0e90adf",
     "pair-warp.Dockerfile": "69c69b5ae140de41bda326ffc7020583e0148863c5fbdfc50ae2b04e91d8a993",
     "relay_issue.py": "57130f26ada0886c328bc45edde6f6193ee61f8bd9fd4946ec9dcb36c32c05d0",
@@ -6682,6 +6691,10 @@ PAIR_ASSETS = {
     "sermake-parallel.service": "aada32c227824c74306880431075fa5a8fa6619ae8dfe868d9c079b30932fb88",
     "sermake-relay-core.warp.service": "51d3b62ab5badac01f13335027d212daca882437478b032e24ad2c9937e5be99",
     "sermake-warp-full.service": "7d4735a6cec330960fd173880e32644523ab74fb8e559489af734135fff12adf",
+    "panel_node.py": "5102e38aef7e50f6f7561d68aa1f3a44efcfd6f47fe791cce03248ac62599a5b",
+    "panel_setup.py": "cbab8677668f6de7d9d4c180f1a6c5b188a8d8edd9bcda42af724b9e512249b8",
+    "panel_certs.py": "21ced10d8dd0b7a6b6b395a2ac324d0ea5600be61a47a96c0e763c76eaaf6b32",
+    "sermake_profiles.py": "7358f530c6cc7fc0ad67540a99d87ad310e214498581d4b370b3dfeb17803a24",
 }
 PAIR_BASE = ("pairing.py", "relay_parallel.py", "sermake-parallel-link.service", "sermake-parallel.service")
 
@@ -6737,8 +6750,9 @@ def pair_preflight(address, override="auto"):
         parts = row.split()
         if len(parts) >= 5 and parts[4].split(":")[-1].isdigit():
             busy.add(int(parts[4].split(":")[-1]))
-    ports = {"iran": {24443, 24445, 24446, *range(30273, 30280)},
-             "exit": {18443, 19443, 19444, 28473, 28474, 30273}}
+    ports = {"iran": {24443, 24445, 24446, *range(30273, 30280), 31506, 31508, 31606, 31608, 31620, 31621},
+             "exit": {18443, 19443, 19444, 28473, 28474, 30273, 31502, 31504, 31509,
+                      31580, 31604, 31620, 31621, 31630, 31631}}
     if role == "exit" and not STATE.exists():
         ports["exit"].update({80, 443, 81, 2053})
     conflicts = sorted(busy.intersection(ports.get(role, set())))
@@ -6793,7 +6807,7 @@ def pair_status(current):
         print("  WireGuard endpoint: " + ("parallel" if parallel else "parallel inactive"))
         ok = ok and parallel
     for name in current.get("started", []):
-        require(re.fullmatch(r"(?:wg-quick@sm-pair|sermake-[a-z0-9-]+)\.(service|timer)", name),
+        require(re.fullmatch(r"(?:wg-quick@sm-pair|sermake-[a-z0-9-]+)\.(service|timer|socket)", name),
                 "Unknown service name.")
         p = subprocess.run(["systemctl", "is-active", "--quiet", name], timeout=10)
         print(f"  {name}: " + ("active" if p.returncode == 0 else "inactive"))
@@ -6840,7 +6854,9 @@ def pair_action(release, role, address, full=True, remove=False):
         return
     if remove:
         require(existing, "No automatic pair on this host.")
-        if not yes("Stop and remove only this host's automatic pair, including its private keys and mobile profile?"):
+        if existing.get("panel4"):
+            note("Unpairing deletes this worker, its users and keys. On the exit it also removes the four native inbounds from the central panel.",important=True)
+        if not yes("Stop and remove this host's automatic pair, including its private keys and mobile profile?"):
             return
         full = existing["full"]
     else:
@@ -6857,9 +6873,11 @@ def pair_action(release, role, address, full=True, remove=False):
         if full and role == "exit":
             if not STATE.exists() or read_state().get("phase") != "complete":
                 note("Complete the Cloudflare setup first. Choose Finish in its copy menu to continue pairing.")
-                if not provision(release, address):
+                if not provision(release, address, panel4=True):
                     return
             s = read_state()
+            require(s.get("panel4") and s["images"]["xui"] == XUI_IMAGE,
+                    "The four native profiles require a fresh 4.0 pair install. No migration of existing panels.")
             configure_runtime(s)
             register_secrets(s)
             require(s["public_ip"] == address and not s.get("cleanup_started") and not PENDING.exists()
@@ -6874,26 +6892,27 @@ def pair_action(release, role, address, full=True, remove=False):
     module, route = pair_modules(full, download=not remove)
     try:
         if remove:
-            module.remove(existing)
+            module.remove(existing,sys.modules[__name__])
             note("Local pair removed. Unpair the other host separately. The primary stack is unchanged.")
             return
-        code = None
-        if role == "iran":
+        def invitation():
             require(os.isatty(sys.stdin.fileno()), "A secure terminal is required.")
             code = prompt_secret("  Paste the foreign server's SM1 invitation (hidden): ").strip()
             REDACTIONS.add(code)
             endpoint, _, _, _, kind = module.parse_code(code, time.time())
             require(kind == full and endpoint != address, "Wrong pairing mode or same server.")
+            return code
         def display(value):
             REDACTIONS.add(value)
             print("\n  Private one-time invitation. Expires in 15 minutes. Keep this terminal open.\n")
             print(value, flush=True)
             print("\n  Waiting for the Iran server on TCP 28474 ...", flush=True)
         note("Preparing the isolated pair. Existing host routes and other services will be preserved.")
-        module.setup(dict(role=role, ip=address, full=full), code, display, route, sys.modules[__name__])
+        module.setup(dict(role=role, ip=address, full=full, panel4=full),
+                     invitation if role == "iran" else None, display, route, sys.modules[__name__])
         note("Pair connected. Both sides verified the private data path.")
         if full:
-            note("SERMAKE-Mobile is ready in the foreign server's authenticated dashboard.")
+            note("Manage Direct, Direct IP, Relay and Relay WARP in 3x-ui on the foreign server. Open Inbounds for clients and QR codes.")
     except module.PairError as exc:
         raise Failure(str(exc)) from None
     except Exception as exc:
@@ -6964,7 +6983,7 @@ def configure_hostname(s):
     save_state(s)
     note(f"Hostname: {name}")
 
-def provision(release, public_ip=None):
+def provision(release, public_ip=None, *, panel4=False):
     require(not PENDING.exists(), "A security transaction is pending. Wait for confirmation or rollback.")
     if STATE.exists():
         s = read_state()
@@ -7004,6 +7023,8 @@ def provision(release, public_ip=None):
         banner("Simple installation" if mode == "simple" else "Advanced installation")
         configure_runtime({})
         s = new_state(public_ip, mode)
+        if panel4:
+            s.update(panel4=True,ssh_guard=True)
         configure_runtime(s)
         register_secrets(s)
         check_ports()
@@ -7547,7 +7568,7 @@ def cleanup(s, reset=False, confirmed=False):
 
 def update_program():
     require(not PENDING.exists(), "Wait for security confirmation or rollback before updating.")
-    if not yes("Download the latest SERMAKE build from pairing-beta-3.9?"):
+    if not yes("Download the pinned SERMAKE v4.0.0 build?"):
         return False
     with tempfile.TemporaryDirectory(prefix="sermake-update-") as directory:
         folder = Path(directory)
@@ -7576,6 +7597,78 @@ def update_program():
             atomic_text(INSTALL, candidate.read_text(), 0o755)
     note("Update installed. Run sermake again; your containers and data were not modified.")
     return True
+
+
+PROFILE_PROGRAM = Path("/usr/local/sbin/sermake-profiles")
+PROFILE_HOME = Path("/etc/sermake-profiles")
+RENEW_PROGRAM = Path("/opt/sermake-renew/sermake_renew.py")
+RENEW_HOME = Path("/etc/sermake-renew")
+
+
+def native_profiles():
+    current = pair_state()
+    if not current or not current.get("panel4"):
+        return False
+    require(current["phase"] == "connected", "Pair incomplete. See sermake --pair-status.")
+    pair_modules(True, download=False)
+    require(subprocess.run(["/usr/bin/python3", "-B", str(PAIR_HOME / "panel_setup.py"), "status"],
+                           timeout=70).returncode == 0, "Review the local profile services and certificates.")
+    return True
+
+
+def certificate_overview():
+    """Inspect installed timers and the actual TLS listeners without starting a renewal."""
+    if native_profiles():
+        return
+    require(RENEW_HOME.is_dir(), "Profile renewal is not installed. See CERTIFICATES.md.")
+    for path in (RENEW_PROGRAM.parent, RENEW_PROGRAM, RENEW_HOME, RENEW_HOME / "scope.json"):
+        require(path.exists() and not path.is_symlink() and path.stat().st_uid == 0
+                and not path.stat().st_mode & 0o022, "Unsafe certificate manager path.")
+    expected = json.loads((RENEW_HOME / "scope.json").read_bytes()).get("digest")
+    require(RENEW_PROGRAM.is_file() and hashlib.sha256(RENEW_PROGRAM.read_bytes()).hexdigest() == expected,
+            "Certificate manager checksum mismatch.")
+    healthy = True
+    try:
+        for unit in ("sermake-renew", "sermake-profiles-refresh"):
+            timer = unit + ".timer"
+            for action in ("is-active", "is-enabled"):
+                healthy &= subprocess.run(["systemctl", action, "--quiet", timer], timeout=10).returncode == 0
+            print("  " + timer, flush=True)
+            healthy &= subprocess.run(["systemctl", "list-timers", "--all", "--no-pager", timer],
+                                      timeout=10).returncode == 0
+            last = subprocess.run(["systemctl", "show", "-p", "Result", "--value", unit + ".service"],
+                                  timeout=10, capture_output=True, text=True)
+            ok = last.returncode == 0 and last.stdout.strip() == "success"
+            print("  Service result " + ("OK" if ok else "unhealthy"), flush=True)
+            healthy &= ok
+        healthy &= subprocess.run(["/usr/bin/python3", "-I", "-B", str(RENEW_PROGRAM), "status"],
+                                  timeout=45).returncode == 0
+    except subprocess.TimeoutExpired as exc:
+        raise Failure("Certificate status timed out.") from exc
+    require(healthy, "Check the profile timers, services and TLS listeners. See CERTIFICATES.md.")
+
+
+def profile_overview(tests=False):
+    """Keep the management surface read-only. Secrets are exported only on the workstation."""
+    if tests:
+        print("  Diagnostics only / no TLS")
+        for n, label in ((1, "Direct IP"), (3, "Direct domain"), (5, "Relay"), (7, "Relay WARP")):
+            print(f"  {n}   {label}")
+        print("  Windows: route_lab_windows.py --test-routes --accept-plain-test (see PROFILES.md)")
+        return
+    print("  SERMAKE profiles / TLS")
+    if native_profiles():
+        return
+    for n, label in ((4, "Direct"), (2, "Direct IP"), (8, "Relay WARP"), (6, "Relay")):
+        print(f"  {n}   {label}")
+    if not PROFILE_HOME.is_dir():
+        print("  No local profile service. See PROFILES.md for the two-host setup.")
+        return
+    require(PROFILE_PROGRAM.is_file() and not PROFILE_PROGRAM.is_symlink() and
+            PROFILE_PROGRAM.stat().st_uid == 0 and not PROFILE_PROGRAM.stat().st_mode & 0o022,
+            "Profile manager is unavailable or has unsafe permissions.")
+    require(subprocess.run([str(PROFILE_PROGRAM), "status"], timeout=25).returncode == 0,
+            "Cannot read profile status.")
 
 
 def menu(release, public_ip=None):
@@ -7608,11 +7701,19 @@ def menu(release, public_ip=None):
                        ("16", "Physical iPhone browser test"), ("17", "XHTTP iPhone / Android test"),
                        ("18", "Open SERMAKE web dashboard"), ("19", "Pair an Iran gateway / check pair"),
                        ("0", "Exit")]
+        if PROFILE_HOME.is_dir():
+            options[-1:-1] = [("20", "Profiles / TLS"), ("21", "Diagnostics / test routes")]
+        if RENEW_HOME.is_dir():
+            options.insert(-1, ("22", "Certificates / renewal status"))
         choice = choose(options)
         if choice == "0":
             return
         try:
-            if choice == "9":
+            if choice in ("20", "21") and PROFILE_HOME.is_dir():
+                profile_overview(choice == "21")
+            elif choice == "22" and RENEW_HOME.is_dir():
+                certificate_overview()
+            elif choice == "9":
                 if update_program():
                     return
             elif choice == "19" and s and s["phase"] == "complete":
@@ -7693,6 +7794,9 @@ def main():
     modes.add_argument("--install", action="store_true", help="install, resume or migrate an existing setup")
     modes.add_argument("--pair", action="store_true", help="pair a new Iran entry and foreign exit")
     modes.add_argument("--pair-status", action="store_true", help="check the local pair and its private data path")
+    modes.add_argument("--profiles", action="store_true", help="show the four TLS profiles and local status")
+    modes.add_argument("--certificates", action="store_true", help="check the profile renewal timers and live TLS certificates")
+    modes.add_argument("--route-tests", action="store_true", help="list the four temporary tests without TLS")
     modes.add_argument("--pair-check", action="store_true", help="estimate role and identify conflicts without installing")
     modes.add_argument("--unpair", action="store_true", help="remove only the local automatic pair after confirmation")
     parser.add_argument("--role", choices=("auto", "iran", "exit", "standalone"), default="auto")
@@ -7726,6 +7830,9 @@ def main():
     if args.self_test:
         self_test()
         return
+    if args.route_tests:
+        profile_overview(True)
+        return
     if args.web_daemon:
         require(os.geteuid() == 0, "SERMAKE web daemon requires root.")
         web_daemon()
@@ -7735,6 +7842,14 @@ def main():
         os.execvp("sudo", ["sudo", "env", "SSH_CONNECTION=" + os.environ.get("SSH_CONNECTION", ""),
                           sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
     require(os.geteuid() == 0, "Run with sudo or as root.")
+    if args.profiles:
+        profile_overview()
+        return
+    if args.certificates:
+        certificate_overview()
+        return
+    if PROFILE_HOME.exists() and (args.reset or args.unpair or args.uninstall):
+        raise Failure("Remove the isolated profile services before removing their dependencies. See PROFILES.md.")
     if args.confirm_security:
         confirm_security(args.confirm_security)
         return
