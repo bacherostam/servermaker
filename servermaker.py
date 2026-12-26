@@ -46,7 +46,7 @@ STATE = ROOT / "state.json"
 COMPOSE = ROOT / "compose.json"  # JSON is a valid Compose file.
 INSTALL = Path("/usr/local/sbin/servermaker")
 MENU_COMMAND = Path("/usr/local/sbin/sermake")
-VERSION = "4.0.1"
+VERSION = "4.1.0"
 WG_LINK = "sm-pair"
 WG_LINK_CONFIG = Path("/etc/wireguard") / (WG_LINK + ".conf")
 MAIN_LOCK = Path("/run/lock/servermaker.lock")
@@ -55,7 +55,7 @@ PROMPT_ACTIVE = False
 STOP_REQUESTED = False
 TOKEN_DIR = Path("/etc/sermake")
 TOKEN_FILE = TOKEN_DIR / "cloudflare.json"
-REPO_RAW = "https://raw.githubusercontent.com/bacherostam/servermaker/v4.0.1/"
+REPO_RAW = "https://raw.githubusercontent.com/bacherostam/servermaker/v4.1.0/"
 LOG_DIR = Path("/var/log/sermake")
 ARCHIVE_DIR = Path("/var/backups/sermake")
 LOG_FILE = None
@@ -6677,8 +6677,13 @@ def geographic_name(country, city, identity):
 
 PAIR_HOME = Path("/var/lib/sermake-pair")
 PAIR_STATE = PAIR_HOME / "pair.json"
+FLEET_HOME = Path("/var/lib/sermake-panels")
 PAIR_ASSETS = {
-    "pairing.py": "e7307bb53ea1f23323ac86c8c0c341d48bb419869cd47119e6f10ce5ecefcbfb",
+    "panel_quality.py": "1d1df9f072a4ea94be8da37cdc77cbe15aa67751318a9c47406709d1d4051e89",
+    "fleet_runtime.py": "8a2a72649e4378768b53ac11ca848b6fe04335f10d930d5617957d67e1cfae47",
+    "fleet_panels.py": "48477eb723d3590c0b4f1ea624b2cc3a6b9ae054cf0e387e49d7d5e5ca7206b0",
+    "fleet_install.py": "cb756bfac0de8ecdeb10009995fff52c62eb6c1afb5cf67ccfe9c33a34e44c4b",
+    "pairing.py": "6696cdf678737783eeb029df5bc39e70c39c1e598732176731c92b42026feb7e",
     "pair_route.py": "da64d4b2a8ae08bc85dea372f095d66a714bf12a24166e51a73d8363f0e90adf",
     "pair-warp.Dockerfile": "69c69b5ae140de41bda326ffc7020583e0148863c5fbdfc50ae2b04e91d8a993",
     "relay_issue.py": "57130f26ada0886c328bc45edde6f6193ee61f8bd9fd4946ec9dcb36c32c05d0",
@@ -6692,7 +6697,7 @@ PAIR_ASSETS = {
     "sermake-relay-core.warp.service": "51d3b62ab5badac01f13335027d212daca882437478b032e24ad2c9937e5be99",
     "sermake-warp-full.service": "7d4735a6cec330960fd173880e32644523ab74fb8e559489af734135fff12adf",
     "panel_node.py": "5102e38aef7e50f6f7561d68aa1f3a44efcfd6f47fe791cce03248ac62599a5b",
-    "panel_setup.py": "54dcb2f6ab64a3cd65fe66b37c37f3a7453b0e9a52c473e93dfe7c1ebd9345f4",
+    "panel_setup.py": "1c147a82f6815eea1681a3e69f2104350f9401b99f0f443bda9c457cd8c03047",
     "panel_direct.py": "2434db4c97e02597adfbb915a4355e8e7d015205ca9dc8b3db3cafeb8330717a",
     "panel_certs.py": "6cd93304fb3212384c5eca7aaffe03ee089b203cc20b9e7692631aea9c451a51",
     "sermake_profiles.py": "7358f530c6cc7fc0ad67540a99d87ad310e214498581d4b370b3dfeb17803a24",
@@ -6735,8 +6740,9 @@ def choose_role(ip, pair_only=False):
                ("2", "Foreign exit  /  issue a one-time invitation")]
     if not pair_only:
         options.append(("3", "Standalone Cloudflare installation"))
+        options.append(("4", "Independent 3x-ui panels / automatic Direct and WARP selection"))
     options.append(("0", "Cancel"))
-    return {"1": "iran", "2": "exit", "3": "standalone", "0": None}[
+    return {"1": "iran", "2": "exit", "3": "standalone", "4": "panels", "0": None}[
         choose(options, default={"iran": "1", "exit": "2"}.get(role))]
 
 
@@ -6795,6 +6801,8 @@ def pair_state():
 
 def pair_status(current):
     require(current, "No automatic pair on this host.")
+    if current.get("recommended"):
+        print("  Recommended at installation:", current["recommended"])
     print("  Role: " + current["role"] + "   Enrollment: " + current["phase"])
     if current["phase"] != "connected":
         note("Interrupted setup. Run sermake --unpair on this host before retrying.", important=True)
@@ -6816,12 +6824,13 @@ def pair_status(current):
     return ok
 
 
-def pair_modules(full, download=True):
+def pair_modules(full, download=True, *, home=None):
     import importlib
-    private_directory(PAIR_HOME)
+    home = home or PAIR_HOME
+    private_directory(home)
     names = tuple(PAIR_ASSETS) if full else PAIR_BASE
     for name in names:
-        path = PAIR_HOME / name
+        path = home / name
         require(not path.is_symlink(), "Unsafe pair helper.")
         if path.exists():
             require(path.is_file() and path.stat().st_uid == os.geteuid()
@@ -6829,7 +6838,7 @@ def pair_modules(full, download=True):
             if hashlib.sha256(path.read_bytes()).hexdigest() == PAIR_ASSETS[name]:
                 continue
         require(download, "Unexpected pair helper. Use the same verified release to unpair.")
-        with tempfile.TemporaryDirectory(dir=PAIR_HOME) as tmp:
+        with tempfile.TemporaryDirectory(dir=home) as tmp:
             candidate = Path(tmp) / name
             run("curl", "-q", "--proto", "=https", "-fsS", "--max-time", "50",
                 "--max-filesize", "500000", REPO_RAW + name + "?v=" + VERSION, "-o", candidate, quiet=True)
@@ -6839,9 +6848,37 @@ def pair_modules(full, download=True):
             if name.endswith(".py"):
                 compile(blob, name, "exec")
             atomic_bytes(path, blob)
-    sys.path.insert(0, str(PAIR_HOME))
+    sys.path.insert(0, str(home))
     sys.dont_write_bytecode = True
     return importlib.import_module("pairing"), importlib.import_module("pair_route") if full else None
+
+
+def panels_action(release, address=None, *, status=False, sync=False):
+    require(os.uname().machine == "x86_64", "The pinned standalone panel build requires amd64.")
+    require(not any(x.exists() or x.is_symlink() for x in
+                    (ROOT, PAIR_STATE, WG_LINK_CONFIG, TOKEN_DIR / "relay.json", PENDING, PROFILE_HOME)),
+            "Use a fresh standalone server for independent panels. No migration of existing services.")
+    require(FLEET_HOME.resolve() == FLEET_HOME, "Unsafe panel directory.")
+    existing = (FLEET_HOME / "state.json").exists()
+    require(existing or not (status or sync), "No independent panels configured.")
+    private_directory(FLEET_HOME)
+    # The installed launcher has no .py suffix. Use the already verified module.
+    sys.modules.setdefault("servermaker", sys.modules[__name__])
+    module, _ = pair_modules(True, download=not existing, home=FLEET_HOME / "code")
+    import fleet_install as fleet
+    fleet.rt.ROOT = FLEET_HOME
+    fleet.rt.configure()
+    try:
+        if status:
+            fleet.show(fleet.load())
+        elif sync:
+            fleet.reconcile(fleet.load())
+        else:
+            fleet.interactive(release, address)
+    except module.PairError as exc:
+        raise Failure(str(exc)) from None
+    except (RuntimeError, ValueError, OSError, KeyError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+        raise Failure("Independent panel operation failed: " + type(exc).__name__) from None
 
 
 def pair_action(release, role, address, full=True, remove=False):
@@ -7569,7 +7606,7 @@ def cleanup(s, reset=False, confirmed=False):
 
 def update_program():
     require(not PENDING.exists(), "Wait for security confirmation or rollback before updating.")
-    if not yes("Download the pinned SERMAKE v4.0.1 build?"):
+    if not yes("Download the pinned SERMAKE v4.1.0 build?"):
         return False
     with tempfile.TemporaryDirectory(prefix="sermake-update-") as directory:
         folder = Path(directory)
@@ -7795,12 +7832,15 @@ def main():
     modes.add_argument("--install", action="store_true", help="install, resume or migrate an existing setup")
     modes.add_argument("--pair", action="store_true", help="pair a new Iran entry and foreign exit")
     modes.add_argument("--pair-status", action="store_true", help="check the local pair and its private data path")
+    modes.add_argument("--panels", action="store_true", help="set up and manage independent 3x-ui panels")
+    modes.add_argument("--panels-status", action="store_true", help="list panels and latest platform checks")
+    modes.add_argument("--panels-sync", action="store_true", help="maintain panel TLS and WARP connectivity")
     modes.add_argument("--profiles", action="store_true", help="show the four TLS profiles and local status")
     modes.add_argument("--certificates", action="store_true", help="check the profile renewal timers and live TLS certificates")
     modes.add_argument("--route-tests", action="store_true", help="list the four temporary tests without TLS")
     modes.add_argument("--pair-check", action="store_true", help="estimate role and identify conflicts without installing")
     modes.add_argument("--unpair", action="store_true", help="remove only the local automatic pair after confirmation")
-    parser.add_argument("--role", choices=("auto", "iran", "exit", "standalone"), default="auto")
+    parser.add_argument("--role", choices=("auto", "iran", "exit", "standalone", "panels"), default="auto")
     parser.add_argument("--link-only", action="store_true", help="explicitly pair only the private tunnel")
     modes.add_argument("--reset", action="store_true", help="delete managed stack and DNS without prompting; retain launcher and Cloudflare credentials")
     modes.add_argument("--uninstall", action="store_true", help="delete managed stack, DNS, launcher and stored Cloudflare credentials without prompting")
@@ -7826,7 +7866,7 @@ def main():
     args = parser.parse_args()
     if args.role != "auto" and not (args.pair or args.install or args.pair_check):
         parser.error("--role requires --install, --pair or --pair-check")
-    if ((args.pair or args.pair_check) and args.role == "standalone") or (args.link_only and not args.pair):
+    if ((args.pair or args.pair_check) and args.role in ("standalone", "panels")) or (args.link_only and not args.pair):
         parser.error("Use --pair for --link-only and --install for standalone mode")
     if args.self_test:
         self_test()
@@ -7843,6 +7883,18 @@ def main():
         os.execvp("sudo", ["sudo", "env", "SSH_CONNECTION=" + os.environ.get("SSH_CONNECTION", ""),
                           sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
     require(os.geteuid() == 0, "Run with sudo or as root.")
+    fleet_exists = (FLEET_HOME / "state.json").exists()
+    if fleet_exists and (args.reset or args.uninstall or args.pair or args.unpair
+                         or args.role not in ("auto", "panels") and args.install):
+        raise Failure("Independent panels configured. Use sermake --panels. No takeover.")
+    if (args.panels or args.panels_status or args.panels_sync or args.role == "panels"
+            or fleet_exists and (len(sys.argv) == 1 or args.install or args.status)):
+        with main_lock():
+            status = args.panels_status or args.status
+            release = check_os(require_resources=not (fleet_exists or status or args.panels_sync))
+            address = None if fleet_exists or status or args.panels_sync else detect_public_ipv4(args.public_ip)
+            panels_action(release, address, status=status, sync=args.panels_sync)
+        return
     if args.profiles:
         profile_overview()
         return
@@ -7957,6 +8009,9 @@ def main():
                 if role == "auto":
                     role = "exit" if managed else choose_role(address, args.pair)
                 if role is None:
+                    return
+                if role == "panels":
+                    panels_action(release, address)
                     return
                 if role in ("exit", "iran"):
                     pair_action(release, role, address, full=not args.link_only)

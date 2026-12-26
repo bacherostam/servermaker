@@ -19,6 +19,7 @@ import pairing as p
 import panel_node as node
 import panel_certs as cert
 import panel_direct as direct
+import panel_quality as quality
 import sermake_profiles as pf
 
 ROOT = cert.ROOT
@@ -503,9 +504,8 @@ def instagram_check(port):
         return "unverified"
 
 
-def smoke(cfg, n, ident, check_instagram=True):
+def smoke(cfg, n, ident, cooldown=()):
     import subprocess
-    import pair_route
 
     with socket.socket() as test:
         test.bind(("127.0.0.1", 0))
@@ -551,21 +551,12 @@ def smoke(cfg, n, ident, check_instagram=True):
                 optional=optional,
             )
 
-        trace = get("https://www.cloudflare.com/cdn-cgi/trace").stdout
-        expected = rb"(?m)^warp=(on|plus)\r?$" if n == 8 else rb"(?m)^warp=off\r?$"
-        p.check(re.search(expected, trace), "Unexpected WARP status for " + node.NAMES[n])
         if n in (6, 8):
             p.check(len(get("https://www.time.ir/").stdout) > 1024, "Iran route unavailable")
-        pair_route.udp_probe(port)
-        status = instagram_check(port) if check_instagram else "skipped after HTTP 429 on this exit"
-        print(
-            "  "
-            + node.NAMES[n]
-            + " TLS, exit, UDP verified. Instagram "
-            + status,
-            flush=True,
-        )
-        return status
+        report = quality.diagnose(port, n == 8, cooldown=cooldown)
+        quality.display(node.NAMES[n], report)
+        p.check(report["verified"] and report["udp"], "Exit or UDP failed for " + node.NAMES[n])
+        return report
     finally:
         child.terminate()
         try:
@@ -618,6 +609,7 @@ WantedBy=multi-user.target {p.WG_UNIT}
     )
     p.up(s, "sermake-v4-firewall.service")
     info = local_start(s, cfg)
+    reports = {}
     if role == "iran":
         p.send(sock, dict(node=info))
         ids = p.recv(sock)
@@ -625,8 +617,7 @@ WantedBy=multi-user.target {p.WG_UNIT}
         direct.verify_live(selected, s["peer"])
         for n in (6, 8):
             p.check(str(uuid.UUID(ids[str(n)], version=4)) == ids[str(n)])
-            smoke(cfg, n, ids[str(n)])
-        p.send(sock, dict(verified=True))
+            reports[str(n)] = smoke(cfg, n, ids[str(n)])
     else:
         remote = p.recv(sock)["node"]
         call, csrf = sm.xui_session(state)
@@ -643,11 +634,22 @@ WantedBy=multi-user.target {p.WG_UNIT}
                 node.advertise(call, csrf, plan, rows)
             ids = verify_links(call, plans)
             p.send(sock, {str(k): ids[k] for k in (6, 8)})
-            status = smoke(cfg, 4, ids[4])
-            smoke(cfg, 2, ids[2], check_instagram=not status.startswith("HTTP 429"))
-            p.check(p.recv(sock) == dict(verified=True))
+            reports["4"] = smoke(cfg, 4, ids[4])
+            limited = {k for k, results in reports["4"]["sites"].items() if results[-1]["status"] == 429}
+            reports["2"] = smoke(cfg, 2, ids[2], cooldown=limited)
         finally:
             call("/logout", "POST", {}, csrf)
+    scores = {k: quality.summary(v) for k, v in reports.items()}
+    p.send(sock, scores)
+    peer_scores = p.recv(sock)
+    p.check(set(peer_scores) == set("2468") - set(scores))
+    scores.update(peer_scores)
+    winner = quality.recommend(scores)
+    s["route_quality"] = reports
+    s["profile_scores"] = scores
+    s["recommended"] = node.NAMES[int(winner)] if winner else None
+    p.save(s)
+    print("  Recommended at installation:", s["recommended"] or "no eligible profile", flush=True)
 
 
 def unregister(s, sm):
@@ -692,9 +694,11 @@ def remove(s, sm):
 
 def status(cfg):
     print("  Local 3x-ui node", cfg["role"], flush=True)
+    state = json.loads(p.STATE.read_bytes())
+    for key, result in state.get("route_quality", {}).items():
+        quality.display(node.NAMES[int(key)] + " at installation", result)
     if cfg["role"] == "exit":
         print("  Direct DNS/SNI:", cfg["name"])
-        state = json.loads(p.STATE.read_bytes())
         if state.get("direct_ms"):
             direct.ranking(list(state["direct_ms"]), state["direct_ms"])
     rows = node.rows(node.api(cfg))
